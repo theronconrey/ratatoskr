@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/ratatoskr-logo.png" alt="Ratatoskr logo: a red squirrel holding a speech bubble under the northern lights" width="220">
+</p>
+
 # Ratatoskr
 
 A collaboration and mail server in Rust: the features of Google Wave, built with the simple agent framework and easy interface of Novell's Hula mail server, targeting Fedora Server.
