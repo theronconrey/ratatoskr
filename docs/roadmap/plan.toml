@@ -1,0 +1,285 @@
+# Ratatoskr rolling plan
+#
+# Read docs/roadmap/PROCESS.md before editing. In short:
+# - A goal is one small change with one outcome, finished, checked and
+#   reviewed in a single sitting.
+# - A goal with checks is workable. A goal without checks is a draft.
+# - `kind = "cmd"` checks run through `python3 scripts/gate.py check <goal>`.
+#   `kind = "manual"` checks need `gate.py attest` with written evidence.
+# - Goal state is worked out from receipts in docs/roadmap/receipts/. It is
+#   never written in this file.
+# - Checks are the spec. Change one only in a commit of its own, with the
+#   reason in the message, and never to make failing code pass.
+#
+# `run` is executed with `bash -c` from the repository root and passes when
+# its exit code equals `expect_exit` (0 unless stated).
+
+[meta]
+version = 1
+updated = "2026-12-17"
+context = "docs/foundations.md"
+
+# ============================================================== milestones
+# M1 to M4 follow the four phases of docs/feature-checklist.csv.
+
+[[milestone]]
+id = "M0"
+title = "Baseline: workspace, gate tooling, hosted checks, first decisions"
+status = "active"
+
+[[milestone]]
+id = "M1"
+title = "First milestone: two browsers edit one wave live, with playback and email out"
+status = "planned"
+
+[[milestone]]
+id = "M2"
+title = "Usable product: roles, folders, attachments, robots and the agent interface"
+status = "planned"
+
+[[milestone]]
+id = "M3"
+title = "Extensions: gadgets, embedding, templates, smart agents"
+status = "planned"
+
+[[milestone]]
+id = "M4"
+title = "Later: federation, extension gallery"
+status = "planned"
+
+# ============================================================== M0
+
+[[goal]]
+id = "G0.1"
+milestone = "M0"
+title = "Workspace builds, lints and tests"
+outcome = "The Cargo workspace with the toskr binary formats cleanly, passes clippy with warnings denied, and its tests pass from the lockfile, so later failures are attributable."
+review = "none"
+paths = ["Cargo.toml", "Cargo.lock", "crates"]
+
+  [[goal.check]]
+  id = "fmt"
+  desc = "code is formatted"
+  run = "cargo fmt --all --check"
+
+  [[goal.check]]
+  id = "clippy"
+  desc = "no clippy warnings"
+  run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "tests"
+  desc = "all tests pass from the lockfile"
+  run = "cargo test --workspace --locked"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "runs"
+  desc = "the binary runs and reports its version"
+  run = "cargo run --quiet --locked -p toskr -- --version | grep -q '^toskr '"
+  timeout = 1800
+
+[[goal]]
+id = "G0.2"
+milestone = "M0"
+title = "Gate tooling self-tested"
+outcome = "scripts/gate.py validates the plan, records receipts, enforces a clean tree, freshness and independent review, and its own tests pass."
+paths = ["scripts/gate.py", "scripts/test_gate.py"]
+
+  [[goal.check]]
+  id = "lint"
+  desc = "the plan is valid"
+  run = "python3 scripts/gate.py lint"
+
+  [[goal.check]]
+  id = "selftest"
+  desc = "the gate's own tests pass"
+  run = "python3 -m unittest discover -s scripts -p 'test_gate.py'"
+
+[[goal]]
+id = "G0.3"
+milestone = "M0"
+title = "Hosted checks run on every push"
+outcome = "A GitHub Actions workflow on a Fedora 45 container runs formatting, clippy, tests, the plan lint and the gate's self-tests on every push and pull request to main."
+review = "none"
+paths = [".github"]
+
+  [[goal.check]]
+  id = "workflow"
+  desc = "the workflow file exists and runs the plan lint"
+  run = "grep -q 'scripts/gate.py lint' .github/workflows/ci.yml"
+
+  [[goal.check]]
+  id = "green"
+  kind = "manual"
+  desc = "a workflow run on main finished green; evidence is the run URL and its commit"
+
+[[goal]]
+id = "G0.4"
+milestone = "M0"
+title = "Licence decided and applied"
+outcome = "The owner has chosen the project licence, the decision is recorded, and the LICENSE file and Cargo metadata match it."
+review = "none"
+paths = ["docs/roadmap/decisions/licence.md", "Cargo.toml"]
+
+  [[goal.check]]
+  id = "recorded"
+  desc = "the decision document is marked decided"
+  run = "grep -q '^Status: decided' docs/roadmap/decisions/licence.md"
+
+  [[goal.check]]
+  id = "file"
+  desc = "a LICENSE file exists"
+  run = "test -s LICENSE"
+
+  [[goal.check]]
+  id = "metadata"
+  desc = "the workspace declares its licence"
+  run = "grep -q '^license = ' Cargo.toml"
+
+  [[goal.check]]
+  id = "owner"
+  kind = "manual"
+  desc = "the owner confirms the licence choice in their own words"
+
+[[goal]]
+id = "G0.5"
+milestone = "M0"
+title = "Editing engine decided"
+outcome = "The owner has chosen between a CRDT engine and a port of Wave's operational transformation, and the decision is recorded with its reasons."
+review = "none"
+paths = ["docs/roadmap/decisions/editing-engine.md"]
+
+  [[goal.check]]
+  id = "recorded"
+  desc = "the decision document is marked decided"
+  run = "grep -q '^Status: decided' docs/roadmap/decisions/editing-engine.md"
+
+  [[goal.check]]
+  id = "owner"
+  kind = "manual"
+  desc = "the owner confirms the engine choice in their own words"
+
+[[goal]]
+id = "G0.6"
+milestone = "M0"
+title = "Milestone one detailed"
+outcome = "Every M1 draft has become a goal with concrete checks, written with the licence and engine decisions in hand, and M1 is marked active."
+depends = ["G0.4", "G0.5"]
+paths = ["docs/roadmap/plan.toml"]
+
+  [[goal.check]]
+  id = "no-drafts"
+  desc = "no M1 goal is still a draft"
+  run = "python3 scripts/gate.py lint --no-drafts-in M1"
+
+  [[goal.check]]
+  id = "owner"
+  kind = "manual"
+  desc = "the owner approves the detailed M1 plan"
+
+[[goal]]
+id = "G0.GATE"
+milestone = "M0"
+title = "M0 exit gate"
+outcome = "Every M0 goal is closed and a full regression sweep passes at one commit."
+review = "none"
+depends = ["G0.1", "G0.2", "G0.3", "G0.4", "G0.5", "G0.6"]
+paths = ["Cargo.toml", "Cargo.lock", "crates", "scripts"]
+
+  [[goal.check]]
+  id = "verify"
+  desc = "all other M0 goals are closed and none regressed"
+  run = "python3 scripts/gate.py verify --milestone M0 --exclude G0.GATE"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "all tests pass"
+  run = "cargo test --workspace --locked"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "selftest"
+  desc = "the gate's own tests pass"
+  run = "python3 -m unittest discover -s scripts -p 'test_gate.py'"
+
+# ============================================================== M1 (drafts)
+# Outcomes only. G0.6 turns these into goals with checks once the licence and
+# the editing engine are decided. Features are from docs/feature-checklist.csv,
+# phase "1 First milestone".
+
+[[goal]]
+id = "G1.1"
+milestone = "M1"
+title = "Store: accounts and wave metadata"
+outcome = "A single-file store holds accounts and wave metadata, with schema versioning from the first release."
+
+[[goal]]
+id = "G1.2"
+milestone = "M1"
+title = "Wave model: participants, blips, threads"
+outcome = "A wave is a participant list plus a shared document holding blips, threaded and inline replies, saved as an append-only change log with snapshots."
+
+[[goal]]
+id = "G1.3"
+milestone = "M1"
+title = "Live sync over WebSocket"
+outcome = "Two clients that authenticate, open a wave and submit changes converge on the same content."
+
+[[goal]]
+id = "G1.4"
+milestone = "M1"
+title = "Access: add, remove and read-only participants"
+outcome = "The server accepts changes only from participants allowed to make them, and participants can be added, removed and made read-only."
+
+[[goal]]
+id = "G1.5"
+milestone = "M1"
+title = "Web client: wave list and rich-text editor"
+outcome = "A browser shows the navigation, the wave list with unread state, and an open wave with live rich-text editing and author indicators."
+
+[[goal]]
+id = "G1.6"
+milestone = "M1"
+title = "Playback"
+outcome = "A participant can step back and forward through a wave's history."
+
+[[goal]]
+id = "G1.7"
+milestone = "M1"
+title = "Search and contacts"
+outcome = "Search over a user's waves updates as they type, from an index that can be rebuilt from the store, and a contacts list is available."
+
+[[goal]]
+id = "G1.8"
+milestone = "M1"
+title = "Email notifications"
+outcome = "A participant is told by email about changes to their waves, immediately, hourly or daily, with correctly signed mail."
+
+[[goal]]
+id = "G1.9"
+milestone = "M1"
+title = "Email-only participants"
+outcome = "A plain email address can be a participant: it receives the wave's updates as mail and its replies arrive in the wave."
+
+[[goal]]
+id = "G1.10"
+milestone = "M1"
+title = "Runs on Fedora 45"
+outcome = "One setup command with a domain argument brings the server up on Fedora Server 45 from a container with a Quadlet unit."
+
+# ============================================================== backlog
+# Work noticed along the way that belongs to no current goal.
+
+[[backlog]]
+note = "Mutation script for the gate: remove each rule in turn and require the self-tests to fail."
+
+[[backlog]]
+note = "Dependency licence check (cargo-deny or equivalent) once the licence is decided in G0.4."
+
+[[backlog]]
+note = "GitHub rulesets: block force-pushes and deletion of main and any change to v* tags; merge commits only."
+
+[[backlog]]
+note = "Locate the original Hula and Bongo C source; confirm whether Wave in a Box had playback."

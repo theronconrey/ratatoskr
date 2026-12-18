@@ -1,0 +1,14 @@
+# Rust build output
+/target/
+
+# Python cache from the gate tool
+__pycache__/
+*.py[oc]
+
+# Secrets
+.env
+*.key
+*.secret
+
+# Local agent settings
+.claude/settings.local.json

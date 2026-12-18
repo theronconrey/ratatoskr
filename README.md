@@ -10,17 +10,29 @@ In Norse myth, Ratatoskr is the squirrel that runs the length of the world tree 
 
 ## Status
 
-Research stage. There is no code yet.
+Milestone zero. The workspace, the plan and the process exist; the server does not yet. The `toskr` binary only reports its version.
 
-Two decisions are open and shape everything that follows:
+Two owner decisions are open and shape everything that follows. Each has a document with the options and a recommendation:
 
-1. **Licence.** AGPL allows building on the Stalwart mail server. A permissive licence means writing the mail session logic in this project on top of permissively licensed crates.
-2. **Editing engine.** A CRDT (Loro is the current recommendation) or a port of Wave's operational transformation.
+1. **Licence.** AGPL allows building on the Stalwart mail server. A permissive licence means writing the mail session logic in this project on top of permissively licensed crates. See [docs/roadmap/decisions/licence.md](docs/roadmap/decisions/licence.md).
+2. **Editing engine.** A CRDT (Loro is the current recommendation) or a port of Wave's operational transformation. See [docs/roadmap/decisions/editing-engine.md](docs/roadmap/decisions/editing-engine.md).
+
+## How work is done
+
+Work is planned as small goals with measurable checks, and a goal is closed only when a gate tool has recorded receipts for it. Start with [docs/roadmap/PROCESS.md](docs/roadmap/PROCESS.md).
+
+```bash
+python3 scripts/gate.py status -v   # every goal and what it is waiting on
+python3 scripts/gate.py next        # the next goal to work on
+```
 
 ## What is here
 
 | Path | Contents |
 |---|---|
+| [crates/toskr](crates/toskr) | The server binary |
+| [docs/roadmap/plan.toml](docs/roadmap/plan.toml) | The plan: milestones, goals and their checks |
+| [scripts/gate.py](scripts/gate.py) | The gate tool that records and verifies receipts |
 | [docs/foundations.md](docs/foundations.md) | The foundations report: what the Wave and Hula code does, the Fedora 45 target, the Rust ecosystem, and the decisions to make first |
 | [docs/feature-checklist.csv](docs/feature-checklist.csv) | 53 features of Google's hosted Wave service, with a proposed build phase, whether open-source Wave had each one, and code to lean on |
 | [docs/research/](docs/research/) | The five sets of research notes behind the report, with sources |
