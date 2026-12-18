@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/toskr"]
+members = ["crates/toskr", "crates/toskr-store"]
 
 [workspace.package]
 version = "0.0.0"
@@ -10,3 +10,11 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Licences are checked by hand until the dependency licence check in the
+# backlog exists: permissive only while the project licence is provisional.
+[workspace.dependencies]
+# Password hashing. MIT OR Apache-2.0.
+argon2 = { version = "0.5", features = ["std"] }
+# SQLite, compiled in so the server needs no external database. MIT.
+rusqlite = { version = "0.44", features = ["bundled"] }
