@@ -1,0 +1,54 @@
+Feature,Area,Phase,Status,In open-source Wave?,Code to leverage,Notes
+"Wave, wavelet and blip data model",Conversation,1 First milestone,Not started,Yes,Apache Wave wave.model and the conversation spec as reference; one Loro document per wavelet,"Blips and threads are conventions over generic documents, so they can be redesigned freely."
+Live per-character co-editing,Conversation,1 First milestone,Not started,Yes,"loro, loro-prosemirror, axum WebSocket","Assumes a CRDT core. If you port Wave OT instead, the reference is Apache Wave's document operation code."
+Author indicators on live edits,Conversation,1 First milestone,Not started,Yes,Ephemeral presence channel over the same WebSocket,Wave stored cursors in permanent history; send presence separately so history stays small.
+Inline replies anywhere inside a message,Conversation,1 First milestone,Not started,Yes,Conversation spec manifest as reference,
+Threaded blips,Conversation,1 First milestone,Not started,Yes,Conversation spec manifest as reference,
+Wiki-style editing of any message by any participant,Conversation,1 First milestone,Not started,Yes,loro,
+Rich text formatting,Conversation,1 First milestone,Not started,Yes,ProseMirror with loro-prosemirror,"Google open-sourced the Wave rich-text editor in May 2010, but it is GWT."
+Add participants to a wave,Conversation,1 First milestone,Not started,Yes,Wavelet participant list in the store,Hosted client did this by dragging a contact picture.
+Remove a participant,Conversation,1 First milestone,Not started,Not confirmed,New design,Missing at launch and widely criticised; added April 2010.
+Per-blip read and unread state,Conversation,1 First milestone,Not started,Not confirmed,"Per-user data document, as in Wave's architecture whitepaper",Wave kept this in a separate per-user wavelet that was never shared.
+Private replies to a subset of participants,Conversation,2 Usable product,Not started,Not confirmed,Separate wavelet with a shorter participant list,
+Links from one wave to another,Conversation,2 Usable product,Not started,Not confirmed,New design,
+Draft mode (hide typing until ready),Conversation,3 Extensions,Not started,Not confirmed,New design,Announced at launch; no evidence it shipped.
+"Three-pane client: navigation, wave list, open wave",Inbox,1 First milestone,Not started,Yes,Server-rendered pages (axum) plus a TypeScript editor bundle; Hula's Dragonfly as the layout model,Reviewers found Wave's layout confusing. Dragonfly's single summary view is the simpler model.
+Inbox with unread indicators and participant avatars,Inbox,1 First milestone,Not started,Partial,SQLite metadata via rusqlite,
+Live search that updates as you type,Inbox,1 First milestone,Not started,Partial,tantivy as a rebuildable index fed from committed changes,Open-source Wave had only a simple index over accessible waves.
+Contacts list,Inbox,1 First milestone,Not started,Not confirmed,Hula-style contacts in the store; calcard for vCard,
+Folders,Inbox,2 Usable product,Not started,Not confirmed,SQLite metadata,
+Saved searches,Inbox,2 Usable product,Not started,Not confirmed,tantivy queries stored per user,
+"Tags, mute and archive",Inbox,2 Usable product,Not started,Not confirmed,SQLite metadata,Unverified: no fetched source confirms these for the hosted client.
+Several waves open at once,Inbox,3 Extensions,Not started,Not confirmed,Client only,Reviewers found the tiling puzzling.
+Playback of a wave's history,History,1 First milestone,Not started,Not confirmed,Loro checkout and time travel,Believed absent from open-source Wave; check the repository.
+Restore an earlier state from playback,History,2 Usable product,Not started,Not confirmed,Loro; append the restored state so a restore is itself reversible,Added January 2010.
+Search history by type of change or by user,History,3 Extensions,Not started,Not confirmed,Change log metadata in SQLite,Sourced from Wikipedia only.
+File attachments with thumbnails,Media,2 Usable product,Not started,Yes,Files on disk or object_store,Open-source Wave attachments were not federated.
+Drag-and-drop upload from the desktop,Media,2 Usable product,Not started,Not confirmed,Native browser drag and drop,Needed Gears in 2009.
+Image gallery and slideshow,Media,3 Extensions,Not started,Not confirmed,Client only,
+Embedded video from a pasted URL,Media,3 Extensions,Not started,Not confirmed,Client only,
+Read-only participants,Access,1 First milestone,Not started,No,New design; the server gates which updates it accepts,Open-source Wave access was all or nothing. Useful for AI agents in suggest-only mode.
+Groups as participants,Access,2 Usable product,Not started,No,New design,
+Public waves through a public group,Access,2 Usable product,Not started,No,New design,
+"Creator-controlled permissions, individual overrides group",Access,2 Usable product,Not started,No,New design,
+Reply-only role,Access,3 Extensions,Not started,No,New design,Announced January 2010; no evidence it shipped.
+Accounts and sign-in,Platform,1 First milestone,Not started,Yes,Hula-style accounts in the store,Open-source Wave had basic authentication that could be delegated.
+"Email notifications: immediately, hourly or daily",Email,1 First milestone,Not started,Not confirmed,"mail-builder, mail-send, mail-auth; Hula-style staged queue",Arrived five months late in the hosted service and was a named cause of failure.
+Email-only participants in a wave,Email,1 First milestone,Not started,No,"mail-parser, smtp-proto, imap-codec",Never a Google feature: a third-party robot (Mr. Ray) did it. This is the bridge Wave lacked.
+Templates for new waves,Product,3 Extensions,Not started,Not confirmed,New design,Added April 2010.
+PDF export of a wave,Product,3 Extensions,Not started,Not confirmed,New design,
+Share-to-wave button for other sites (WaveThis),Product,4 Later,Not started,Not confirmed,New design,
+Link detection as you type (Linky),Smart agents,2 Usable product,Not started,No,Client-side autolink in the editor,
+Context-aware spell-check (Spelly),Smart agents,3 Extensions,Not started,No,An AI agent participant,Ran as a server-side agent in Google's service.
+Translation as you type (Rosy),Smart agents,3 Extensions,Not started,Not confirmed,An AI agent participant,Rougher in the preview than in the demo.
+"Robots as participants: events in, operations out",Extensions,2 Usable product,Not started,Partial,Apache Wave box.server robots code as reference; rmcp (MCP) plus webhooks,Open-source Wave had most of the Robots API.
+Robots that act without waiting for an event (Active API),Extensions,2 Usable product,Not started,Partial,Same operation surface over MCP and HTTP,
+Robot context levels and event filtering,Extensions,2 Usable product,Not started,Partial,New design,Context levels let a robot choose how much of the wave arrives per event; for AI agents this is token budget.
+Robots acting on behalf of a user (proxying-for),Extensions,2 Usable product,Not started,Partial,New design,
+Data API for alternative clients and notifiers,Extensions,2 Usable product,Not started,Partial,Same operation surface as robots,Google's Data API reused the robot operation set.
+Gadgets: mini-apps with shared state inside a wave,Extensions,3 Extensions,Not started,Yes,Sandboxed iframe or wasmtime; state in a Loro map,Open-source Wave needed an external Shindig server.
+Embed a wave in another web page,Extensions,3 Extensions,Not started,No,The normal client with other panels hidden,
+Attachments API,Extensions,3 Extensions,Not started,Not confirmed,Same operation surface as robots,
+Extension installer and gallery,Extensions,4 Later,Not started,Not confirmed,New design,
+Hosting for an organisation's own domain,Platform,3 Extensions,Not started,Yes,Hula-style one-command setup with a domain argument,Google offered Wave to Google Apps domains in May 2010.
+Federation between providers,Platform,4 Later,Not started,Partial,Deferred; candidates are Matrix (ruma) or a native protocol,XMPP code exists in open-source Wave but shipped switched off.

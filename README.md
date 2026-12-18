@@ -1,0 +1,37 @@
+# Ratatoskr
+
+A collaboration and mail server in Rust: the features of Google Wave, built with the simple agent framework and easy interface of Novell's Hula mail server, targeting Fedora Server.
+
+In Norse myth, Ratatoskr is the squirrel that runs the length of the world tree carrying messages between the eagle at its crown and the serpent at its root.
+
+## Status
+
+Research stage. There is no code yet.
+
+Two decisions are open and shape everything that follows:
+
+1. **Licence.** AGPL allows building on the Stalwart mail server. A permissive licence means writing the mail session logic in this project on top of permissively licensed crates.
+2. **Editing engine.** A CRDT (Loro is the current recommendation) or a port of Wave's operational transformation.
+
+## What is here
+
+| Path | Contents |
+|---|---|
+| [docs/foundations.md](docs/foundations.md) | The foundations report: what the Wave and Hula code does, the Fedora 45 target, the Rust ecosystem, and the decisions to make first |
+| [docs/feature-checklist.csv](docs/feature-checklist.csv) | 53 features of Google's hosted Wave service, with a proposed build phase, whether open-source Wave had each one, and code to lean on |
+| [docs/research/](docs/research/) | The five sets of research notes behind the report, with sources |
+
+The checklist's "Code to leverage" column assumes a CRDT core and permissively licensed mail crates. It needs revising if either open decision goes the other way.
+
+## Goals
+
+- Wave's live threaded documents, with history playback and robots as participants
+- Email from the first release: notifications, and participants who are plain email addresses
+- AI agents as first-class participants, reached through MCP and an event stream
+- Hula's ease of operation: one binary, one setup command, no external database
+
+## Known gaps in the research
+
+- The original Hula and Bongo C source has not been located. The `bongo-project/bongo` repository on GitHub now holds a 2026 Go rewrite.
+- Whether open-source Wave in a Box included history playback is unconfirmed.
+- Fedora's SELinux and firewalld guidance could not be read from Fedora's documentation and needs checking on a real host.
