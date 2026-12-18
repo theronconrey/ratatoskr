@@ -23,6 +23,20 @@ Work is planned as small goals with measurable checks in
 Branches: work on `main`. Never squash, rebase pushed work or force-push;
 receipts depend on commit ancestry.
 
+## Owner override in force (2026-12-17)
+
+To keep moving, the owner deferred independent reviews and their own sign-off
+on the licence and the editing engine until before the first release. Until
+milestone `MR` (release readiness) closes:
+
+- Goals are marked `review = "none"`. Command checks and manual checks still
+  apply in full.
+- Work proceeds on **Apache-2.0** and **Loro** as provisional choices. Do not
+  add AGPL or other copyleft dependencies.
+- Nothing is published or released.
+
+The deferred work is goals `R.1` to `R.4` in `docs/roadmap/plan.toml`.
+
 ## Owner decisions
 
 `docs/roadmap/decisions/` holds the choices only the owner makes. Do not mark

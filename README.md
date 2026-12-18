@@ -12,7 +12,7 @@ In Norse myth, Ratatoskr is the squirrel that runs the length of the world tree 
 
 Milestone zero. The workspace, the plan and the process exist; the server does not yet. The `toskr` binary only reports its version.
 
-Two owner decisions are open and shape everything that follows. Each has a document with the options and a recommendation:
+Two owner decisions shape everything that follows. Both are provisional: work proceeds on Apache-2.0 and Loro, and the owner confirms or changes them before the first release. Independent reviews are deferred to the same point. Until then nothing is published.
 
 1. **Licence.** AGPL allows building on the Stalwart mail server. A permissive licence means writing the mail session logic in this project on top of permissively licensed crates. See [docs/roadmap/decisions/licence.md](docs/roadmap/decisions/licence.md).
 2. **Editing engine.** A CRDT (Loro is the current recommendation) or a port of Wave's operational transformation. See [docs/roadmap/decisions/editing-engine.md](docs/roadmap/decisions/editing-engine.md).

@@ -1,6 +1,6 @@
 # Project licence
 
-Status: proposed
+Status: provisional
 
 Owner decision, needed by goal G0.4. Nothing here is legal advice.
 
@@ -25,9 +25,15 @@ building on Stalwart, and the option to adopt AGPL code later stays open.
 
 ## Decision
 
-Not yet made.
+**2026-12-17, provisional: Apache-2.0.** The owner did not choose between the
+options. Asked for a decision, they said: "go ahead and override for now, we
+need to move, before we release we'll clean up." Work therefore proceeds on
+the recommendation above.
 
-When it is made: record the choice and date here, change the status line to
-`Status: decided`, add the `LICENSE` file, set `license` under
-`[workspace.package]` in `Cargo.toml`, and have the owner attest G0.4's
-`owner` check.
+This is not the owner's sign-off. Goal R.1 in the release-readiness
+milestone holds that: the owner confirms or changes the choice, this file is
+marked `Status: decided`, and the follow-up steps are done then.
+
+Until then the repository carries no `LICENSE` file and no `license` field in
+`Cargo.toml`, and it must not be published or released. Do not add
+dependencies under AGPL or another copyleft licence while this is provisional.

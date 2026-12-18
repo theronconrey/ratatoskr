@@ -16,7 +16,7 @@
 
 [meta]
 version = 1
-updated = "2026-12-17"
+updated = "2026-12-17"  # owner override: reviews and decision sign-off deferred to MR
 context = "docs/foundations.md"
 
 # ============================================================== milestones
@@ -45,6 +45,14 @@ status = "planned"
 [[milestone]]
 id = "M4"
 title = "Later: federation, extension gallery"
+status = "planned"
+
+# Owner override, 2026-12-17: to keep moving, independent reviews and the
+# owner's sign-off on the licence and the editing engine are deferred to this
+# milestone. Nothing is released until it is closed.
+[[milestone]]
+id = "MR"
+title = "Release readiness: deferred reviews and decision sign-off"
 status = "planned"
 
 # ============================================================== M0
@@ -85,6 +93,7 @@ id = "G0.2"
 milestone = "M0"
 title = "Gate tooling self-tested"
 outcome = "scripts/gate.py validates the plan, records receipts, enforces a clean tree, freshness and independent review, and its own tests pass."
+review = "none"  # owner override 2026-12-17; the independent review is R.3
 paths = ["scripts/gate.py", "scripts/test_gate.py"]
 
   [[goal.check]]
@@ -120,6 +129,7 @@ id = "G0.4"
 milestone = "M0"
 title = "Licence decided and applied"
 outcome = "The owner has chosen the project licence, the decision is recorded, and the LICENSE file and Cargo metadata match it."
+dropped = "Owner override 2026-12-17: Apache-2.0 is adopted provisionally; sign-off moved to R.1."
 review = "none"
 paths = ["docs/roadmap/decisions/licence.md", "Cargo.toml"]
 
@@ -148,6 +158,7 @@ id = "G0.5"
 milestone = "M0"
 title = "Editing engine decided"
 outcome = "The owner has chosen between a CRDT engine and a port of Wave's operational transformation, and the decision is recorded with its reasons."
+dropped = "Owner override 2026-12-17: Loro is adopted provisionally; sign-off moved to R.2."
 review = "none"
 paths = ["docs/roadmap/decisions/editing-engine.md"]
 
@@ -166,6 +177,7 @@ id = "G0.6"
 milestone = "M0"
 title = "Milestone one detailed"
 outcome = "Every M1 draft has become a goal with concrete checks, written with the licence and engine decisions in hand, and M1 is marked active."
+review = "none"  # owner override 2026-12-17; M1 is reviewed as a whole in R.4
 depends = ["G0.4", "G0.5"]
 paths = ["docs/roadmap/plan.toml"]
 
@@ -268,6 +280,80 @@ id = "G1.10"
 milestone = "M1"
 title = "Runs on Fedora 45"
 outcome = "One setup command with a domain argument brings the server up on Fedora Server 45 from a container with a Quadlet unit."
+
+# ============================================================== MR
+# Release readiness. Created by the owner override of 2026-12-17.
+
+[[goal]]
+id = "R.1"
+milestone = "MR"
+title = "Licence decided and applied"
+outcome = "The owner has confirmed or changed the provisional licence, the decision is recorded, and the LICENSE file and Cargo metadata match it."
+review = "none"
+paths = ["docs/roadmap/decisions/licence.md", "Cargo.toml"]
+
+  [[goal.check]]
+  id = "recorded"
+  desc = "the decision document is marked decided"
+  run = "grep -q '^Status: decided' docs/roadmap/decisions/licence.md"
+
+  [[goal.check]]
+  id = "file"
+  desc = "a LICENSE file exists"
+  run = "test -s LICENSE"
+
+  [[goal.check]]
+  id = "metadata"
+  desc = "the workspace declares its licence"
+  run = "grep -q '^license = ' Cargo.toml"
+
+  [[goal.check]]
+  id = "owner"
+  kind = "manual"
+  desc = "the owner confirms the licence choice in their own words"
+
+[[goal]]
+id = "R.2"
+milestone = "MR"
+title = "Editing engine decided"
+outcome = "The owner has confirmed or changed the provisional editing engine, and the decision is recorded with its reasons."
+review = "none"
+paths = ["docs/roadmap/decisions/editing-engine.md"]
+
+  [[goal.check]]
+  id = "recorded"
+  desc = "the decision document is marked decided"
+  run = "grep -q '^Status: decided' docs/roadmap/decisions/editing-engine.md"
+
+  [[goal.check]]
+  id = "owner"
+  kind = "manual"
+  desc = "the owner confirms the engine choice in their own words"
+
+[[goal]]
+id = "R.3"
+milestone = "MR"
+title = "Gate tool independently reviewed"
+outcome = "Someone other than its implementer has reviewed scripts/gate.py and its tests from commit ee24689, and every finding is resolved."
+paths = ["scripts/gate.py", "scripts/test_gate.py"]
+
+  [[goal.check]]
+  id = "selftest"
+  desc = "the gate's own tests pass"
+  run = "python3 -m unittest discover -s scripts -p 'test_gate.py'"
+
+[[goal]]
+id = "R.4"
+milestone = "MR"
+title = "Milestone one code independently reviewed"
+outcome = "Someone other than its implementers has reviewed the code written for M1 while reviews were deferred, and every finding is resolved."
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
 
 # ============================================================== backlog
 # Work noticed along the way that belongs to no current goal.

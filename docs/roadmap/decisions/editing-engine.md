@@ -1,6 +1,6 @@
 # Editing engine
 
-Status: proposed
+Status: provisional
 
 Owner decision, needed by goal G0.5. Sources are in
 [`docs/foundations.md`](../../foundations.md) and
@@ -26,9 +26,14 @@ directly.
 
 ## Decision
 
-Not yet made.
+**2026-12-17, provisional: Loro.** The owner did not choose between the
+options. Asked for a decision, they said: "go ahead and override for now, we
+need to move, before we release we'll clean up." Work therefore proceeds on
+the recommendation above.
 
-When it is made: record the choice and date here, change the status line to
-`Status: decided`, revise the "Code to leverage" column of
-`docs/feature-checklist.csv` if the choice is not Loro, and have the owner
-attest G0.5's `owner` check.
+This is not the owner's sign-off. Goal R.2 in the release-readiness
+milestone holds that: the owner confirms or changes the choice, this file is
+marked `Status: decided`, and the follow-up steps are done then.
+
+If the choice changes, code written against Loro in the meantime is reworked,
+and the "Code to leverage" column of `docs/feature-checklist.csv` is revised.
