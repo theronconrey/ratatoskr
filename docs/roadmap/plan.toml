@@ -25,7 +25,7 @@ context = "docs/foundations.md"
 [[milestone]]
 id = "M0"
 title = "Baseline: workspace, gate tooling, hosted checks, first decisions"
-status = "active"
+status = "done"
 
 [[milestone]]
 id = "M1"
