@@ -30,7 +30,7 @@ status = "active"
 [[milestone]]
 id = "M1"
 title = "First milestone: two browsers edit one wave live, with playback and email out"
-status = "planned"
+status = "active"
 
 [[milestone]]
 id = "M2"
@@ -216,70 +216,387 @@ paths = ["Cargo.toml", "Cargo.lock", "crates", "scripts"]
   desc = "the gate's own tests pass"
   run = "python3 -m unittest discover -s scripts -p 'test_gate.py'"
 
-# ============================================================== M1 (drafts)
-# Outcomes only. G0.6 turns these into goals with checks once the licence and
-# the editing engine are decided. Features are from docs/feature-checklist.csv,
-# phase "1 First milestone".
+# ============================================================== M1
+# Detailed by G0.6 on 2026-12-17, on the provisional choices of Apache-2.0
+# and Loro. Features are phase "1 First milestone" of
+# docs/feature-checklist.csv. Reviews are deferred to R.4 (owner override).
+#
+# Test checks name tests that do not exist yet: write the named test first.
+# `cargo test` exits 0 when a filter matches nothing, so each such check also
+# requires at least one passing test. Crates: toskr-store, toskr-wave,
+# toskr-server, toskr-mail and the toskr binary.
 
 [[goal]]
 id = "G1.1"
 milestone = "M1"
 title = "Store: accounts and wave metadata"
-outcome = "A single-file store holds accounts and wave metadata, with schema versioning from the first release."
+outcome = "The toskr-store crate keeps accounts and wave metadata in one SQLite file, records a schema version from the first release, and refuses a file written by a newer schema."
+review = "none"
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "schema-version"
+  desc = "the schema version is recorded and a newer one is refused"
+  run = "set -o pipefail; cargo test -p toskr-store --locked schema_version 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "account-round-trip"
+  desc = "an account can be created and read back, with its password stored only as a hash"
+  run = "set -o pipefail; cargo test -p toskr-store --locked account_round_trip 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "wave-metadata-round-trip"
+  desc = "wave metadata survives closing and reopening the store"
+  run = "set -o pipefail; cargo test -p toskr-store --locked wave_metadata_round_trip 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
 
 [[goal]]
 id = "G1.2"
 milestone = "M1"
 title = "Wave model: participants, blips, threads"
-outcome = "A wave is a participant list plus a shared document holding blips, threaded and inline replies, saved as an append-only change log with snapshots."
+outcome = "The toskr-wave crate models a wave as a participant list plus a Loro document holding blips with threaded and inline replies, saved as an append-only change log with snapshots, and a wave rebuilt from its log equals the live one."
+review = "none"
+depends = ["G1.1"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "participants"
+  desc = "participants can be added and listed"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked participants 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "inline-reply"
+  desc = "a reply can be anchored inside a blip and under a blip"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked inline_reply 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "change-log-replay"
+  desc = "replaying the change log reproduces the document"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked change_log_replay 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "snapshot"
+  desc = "loading from a snapshot plus later changes equals a full replay"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked snapshot 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
 
 [[goal]]
 id = "G1.3"
 milestone = "M1"
 title = "Live sync over WebSocket"
-outcome = "Two clients that authenticate, open a wave and submit changes converge on the same content."
+outcome = "The toskr-server crate serves authenticate, open and submit over WebSocket: two clients editing one wave converge, and a client that opens later receives the current state."
+review = "none"
+depends = ["G1.2"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "two-clients-converge"
+  desc = "concurrent edits from two clients converge to the same text"
+  run = "set -o pipefail; cargo test -p toskr-server --locked two_clients_converge 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "late-joiner-gets-current-state"
+  desc = "a client opening later gets the current document"
+  run = "set -o pipefail; cargo test -p toskr-server --locked late_joiner_gets_current_state 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "unauthenticated-open-is-refused"
+  desc = "open without a valid session is refused"
+  run = "set -o pipefail; cargo test -p toskr-server --locked unauthenticated_open_is_refused 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
 
 [[goal]]
 id = "G1.4"
 milestone = "M1"
 title = "Access: add, remove and read-only participants"
-outcome = "The server accepts changes only from participants allowed to make them, and participants can be added, removed and made read-only."
+outcome = "The server accepts changes only from participants allowed to make them: a non-participant cannot open a wave, a read-only participant cannot change it, and a removed participant loses access at once."
+review = "none"
+depends = ["G1.3"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "non-participant-cannot-open"
+  desc = "a non-participant cannot open a wave"
+  run = "set -o pipefail; cargo test -p toskr-server --locked non_participant_cannot_open 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "read-only-participant-cannot-edit"
+  desc = "a read-only participant's change is rejected and not stored"
+  run = "set -o pipefail; cargo test -p toskr-server --locked read_only_participant_cannot_edit 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "removed-participant-loses-access"
+  desc = "a removed participant's open connection stops receiving changes"
+  run = "set -o pipefail; cargo test -p toskr-server --locked removed_participant_loses_access 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
 
 [[goal]]
 id = "G1.5"
 milestone = "M1"
 title = "Web client: wave list and rich-text editor"
-outcome = "A browser shows the navigation, the wave list with unread state, and an open wave with live rich-text editing and author indicators."
+outcome = "The binary serves a web client from embedded files: navigation, a wave list with unread state, and an open wave with live rich-text editing and author indicators."
+review = "none"
+depends = ["G1.4"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "web-assets-are-embedded"
+  desc = "the client's files are served from the binary with no files on disk"
+  run = "set -o pipefail; cargo test -p toskr-server --locked web_assets_are_embedded 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "unread-state"
+  desc = "a wave changed by someone else is unread until opened"
+  run = "set -o pipefail; cargo test -p toskr-server --locked unread_state 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+  [[goal.check]]
+  id = "two-browsers"
+  kind = "manual"
+  desc = "two browsers signed in as different users edit one wave and each sees the other's typing with an author indicator; evidence says who ran it, when and what was seen"
 
 [[goal]]
 id = "G1.6"
 milestone = "M1"
 title = "Playback"
-outcome = "A participant can step back and forward through a wave's history."
+outcome = "A participant can step back and forward through a wave's history, and stepping to the end shows the current wave."
+review = "none"
+depends = ["G1.5"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "history-checkout"
+  desc = "any earlier version can be read without changing the live document"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked history_checkout 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "playback-respects-access"
+  desc = "history is served only to participants"
+  run = "set -o pipefail; cargo test -p toskr-server --locked playback_respects_access 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+  [[goal.check]]
+  id = "slider"
+  kind = "manual"
+  desc = "in a browser, the playback control steps through at least three earlier states of a wave and returns to the current one"
 
 [[goal]]
 id = "G1.7"
 milestone = "M1"
 title = "Search and contacts"
-outcome = "Search over a user's waves updates as they type, from an index that can be rebuilt from the store, and a contacts list is available."
+outcome = "Search over a user's own waves updates as they type, from an index that can be deleted and rebuilt from the store, and each user has a contacts list."
+review = "none"
+depends = ["G1.4"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "search-finds-wave-text"
+  desc = "text typed into a wave is found by search"
+  run = "set -o pipefail; cargo test -p toskr-store --locked search_finds_wave_text 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "search-respects-access"
+  desc = "search never returns a wave the user is not a participant of"
+  run = "set -o pipefail; cargo test -p toskr-store --locked search_respects_access 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "index-rebuilds-from-store"
+  desc = "deleting the index and rebuilding gives the same results"
+  run = "set -o pipefail; cargo test -p toskr-store --locked index_rebuilds_from_store 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "contact-round-trip"
+  desc = "a contact can be added, listed and removed"
+  run = "set -o pipefail; cargo test -p toskr-store --locked contact_round_trip 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
 
 [[goal]]
 id = "G1.8"
 milestone = "M1"
 title = "Email notifications"
-outcome = "A participant is told by email about changes to their waves, immediately, hourly or daily, with correctly signed mail."
+outcome = "The toskr-mail crate tells a participant by email about changes to their waves, immediately, hourly or daily as they choose, with DKIM-signed mail, and never about a wave they have open or a change they made."
+review = "none"
+depends = ["G1.4"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "notification-modes"
+  desc = "immediate, hourly and daily settings each produce the right mail at the right time"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked notification_modes 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "own-and-open-changes-are-not-notified"
+  desc = "no mail for the user's own change or a wave they have open"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked own_and_open_changes_are_not_notified 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "message-is-dkim-signed"
+  desc = "outgoing mail carries a DKIM signature that verifies"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked message_is_dkim_signed 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+  [[goal.check]]
+  id = "delivered"
+  kind = "manual"
+  desc = "a notification reached a real mailbox on another provider; evidence gives the time, the provider and the authentication result shown there, with addresses redacted"
 
 [[goal]]
 id = "G1.9"
 milestone = "M1"
 title = "Email-only participants"
-outcome = "A plain email address can be a participant: it receives the wave's updates as mail and its replies arrive in the wave."
+outcome = "A plain email address can be a participant: it receives the wave's updates as mail, and a reply from that address arrives in the wave as a blip from that participant."
+review = "none"
+depends = ["G1.8"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "email-participant-receives-update"
+  desc = "a change to the wave is mailed to an email-only participant"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked email_participant_receives_update 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "reply-lands-in-wave"
+  desc = "a reply from the participant's address becomes a blip in the right thread"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked reply_lands_in_wave 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "reply-from-unknown-sender-is-rejected"
+  desc = "mail from any other address, or with a forged token, changes nothing"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked reply_from_unknown_sender_is_rejected 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+  [[goal.check]]
+  id = "round-trip"
+  kind = "manual"
+  desc = "from a real mailbox, a reply to a wave notification appeared in the wave; evidence gives the times, with addresses redacted"
 
 [[goal]]
 id = "G1.10"
 milestone = "M1"
 title = "Runs on Fedora 45"
-outcome = "One setup command with a domain argument brings the server up on Fedora Server 45 from a container with a Quadlet unit."
+outcome = "On Fedora Server 45, one setup command with a domain argument writes the configuration, and the server runs from a container under a Podman Quadlet unit with its data in one directory."
+review = "none"
+depends = ["G1.5", "G1.9"]
+paths = ["crates", "Cargo.toml"]
+
+  [[goal.check]]
+  id = "setup-writes-config"
+  desc = "toskr setup --domain writes a complete configuration and refuses to overwrite one"
+  run = "set -o pipefail; cargo test -p toskr --locked setup_writes_config 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "quadlet"
+  desc = "a Quadlet unit and a Containerfile are in the repository"
+  run = "grep -q '^Image=' deploy/toskr.container && test -s deploy/Containerfile"
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+  [[goal.check]]
+  id = "fedora-host"
+  kind = "manual"
+  desc = "on a Fedora Server 45 host: setup, start under the Quadlet unit, sign in from a browser, restart and find the wave still there; evidence gives the host's release and the commands run"
+
+[[goal]]
+id = "G1.GATE"
+milestone = "M1"
+title = "M1 exit gate"
+outcome = "Every M1 goal is closed and a full regression sweep passes at one commit: two browsers edit one wave live with playback, and an outside participant takes part by email."
+review = "none"
+depends = ["G1.1", "G1.2", "G1.3", "G1.4", "G1.5", "G1.6", "G1.7", "G1.8", "G1.9", "G1.10"]
+paths = ["crates", "Cargo.toml", "Cargo.lock"]
+
+  [[goal.check]]
+  id = "verify"
+  desc = "all other M1 goals are closed and none regressed"
+  run = "python3 scripts/gate.py verify --milestone M1 --exclude G1.GATE"
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+  [[goal.check]]
+  id = "roll"
+  kind = "manual"
+  desc = "M2 has been detailed: its drafts are goals with checks and M2 is marked active"
 
 # ============================================================== MR
 # Release readiness. Created by the owner override of 2026-12-17.
