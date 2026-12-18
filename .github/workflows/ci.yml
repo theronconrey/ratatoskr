@@ -11,17 +11,61 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+env:
+  TOOLS: git-core gcc rust cargo clippy rustfmt python3
 
 jobs:
+  # Cargo.lock can only be written where crates can be downloaded. When it is
+  # out of date this job writes it, offers it as an artifact to commit, and
+  # fails so nothing else runs against an unlocked tree.
+  lockfile:
+    name: Lockfile is current
+    runs-on: ubuntu-latest
+    container: fedora:45
+    timeout-minutes: 15
+    steps:
+      - name: Install tools
+        run: dnf install -y $TOOLS
+
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Check the lockfile
+        id: lock
+        run: |
+          if cargo metadata --locked --format-version 1 >/dev/null 2>lock-error.txt; then
+            echo "Cargo.lock is current"
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+          else
+            cat lock-error.txt
+            cargo metadata --format-version 1 >/dev/null
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Offer the updated lockfile
+        if: steps.lock.outputs.stale == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cargo.lock
+          path: Cargo.lock
+
+      - name: Fail when the lockfile was out of date
+        if: steps.lock.outputs.stale == 'true'
+        run: |
+          echo "Cargo.lock was out of date. Commit the Cargo.lock artifact from this run."
+          exit 1
+
   checks:
     name: Checks on Fedora 45
+    needs: lockfile
     runs-on: ubuntu-latest
     container: fedora:45
     timeout-minutes: 30
     steps:
       - name: Install tools
-        run: dnf install -y git-core rust cargo clippy rustfmt python3
+        run: dnf install -y $TOOLS
 
       - name: Check out
         uses: actions/checkout@v4
@@ -54,3 +98,53 @@ jobs:
 
       - name: Roadmap status
         run: python3 scripts/gate.py status -v
+
+  # Runs the gate's command checks for the goal named at the start of the
+  # pushed commit's subject ("G1.1: ...") and offers the receipt file as an
+  # artifact. A receipt recorded here is tied to this commit like any other;
+  # it is committed afterwards by whoever closes the goal.
+  gate:
+    name: Gate check for the goal in the commit subject
+    if: github.event_name == 'push'
+    needs: lockfile
+    runs-on: ubuntu-latest
+    container: fedora:45
+    timeout-minutes: 60
+    steps:
+      - name: Install tools
+        run: dnf install -y $TOOLS
+
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Find the goal
+        id: goal
+        run: |
+          subject=$(git log -1 --format=%s)
+          goal=$(printf '%s\n' "$subject" | sed -nE 's/^((G[0-9]+|R)\.[0-9A-Za-z]+): .*/\1/p')
+          case "$subject" in
+            *": receipts") goal="" ;;
+          esac
+          echo "subject: $subject"
+          echo "goal: ${goal:-none}"
+          echo "goal=$goal" >> "$GITHUB_OUTPUT"
+
+      - name: Run the goal's checks
+        if: steps.goal.outputs.goal != ''
+        env:
+          GATE_ACTOR: ci:github-actions
+          GOAL: ${{ steps.goal.outputs.goal }}
+        run: python3 scripts/gate.py check "$GOAL"
+
+      - name: Offer the receipts
+        if: always() && steps.goal.outputs.goal != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: receipts-${{ steps.goal.outputs.goal }}
+          path: docs/roadmap/receipts/${{ steps.goal.outputs.goal }}.jsonl
+          if-no-files-found: ignore

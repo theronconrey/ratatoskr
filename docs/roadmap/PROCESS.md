@@ -152,9 +152,23 @@ To end the override, remove `review = "none"` from goals not yet closed.
 ## Where checks run
 
 Receipts are produced wherever the code is built. A check that needs crates
-from the network cannot be recorded in a sandbox without network access. The
-hosted workflow in `.github/workflows/ci.yml` runs the same commands on every
-push; it reports pass or fail but does not write receipts.
+from the network cannot be run in a sandbox without network access, so the
+hosted workflow in `.github/workflows/ci.yml` can record them instead:
+
+- On every push, the `gate` job reads the goal id at the start of the pushed
+  commit's subject (`G1.1: ...`), runs `gate.py check` for that goal as actor
+  `ci:github-actions`, and offers the goal's receipt file as an artifact named
+  `receipts-<goal>`. Subjects ending in `: receipts` are skipped.
+- Whoever closes the goal downloads that file over
+  `docs/roadmap/receipts/<goal>.jsonl`
+  (`gh run download <run> -n receipts-<goal> -D docs/roadmap/receipts`),
+  runs `gate.py close`, and commits the receipts. The receipt is tied to the
+  commit the job ran at, so it goes stale like any other.
+- When `Cargo.lock` is out of date, the `lockfile` job writes it, offers it as
+  an artifact named `Cargo.lock`, and fails. Commit that file and push again.
+
+Only one goal's work should be pushed at a time, so the run that matters is
+the one for the last commit of that goal.
 
 ## Branches and releases
 
