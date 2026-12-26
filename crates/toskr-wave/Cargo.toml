@@ -1,0 +1,14 @@
+[package]
+name = "toskr-wave"
+description = "Ratatoskr's wave model: participants, blips and threads over a shared document"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+loro = { workspace = true }
+toskr-store = { path = "../toskr-store" }

@@ -1,0 +1,631 @@
+//! Ratatoskr's wave model.
+//!
+//! A wave is a participant list plus one shared document. The document holds
+//! a tree of blips: a blip is a message, a reply is a child of the blip it
+//! answers, and an inline reply is a child that is also anchored to a position
+//! inside its parent's text. The anchor follows the text as it is edited.
+//!
+//! The document is a Loro CRDT. Every change is appended to the wave's change
+//! log in the store, and a snapshot can be saved so that opening a wave does
+//! not have to replay its whole history. A wave rebuilt from its log is equal
+//! to the live one.
+//!
+//! The participant list is kept in the store, outside the shared document, so
+//! that the server and not the document decides who may take part.
+
+use std::fmt;
+
+use loro::cursor::{Cursor, Side};
+use loro::{
+    ExportMode, LoroDoc, LoroMap, LoroText, LoroTree, LoroValue, TreeID, TreeParentId,
+    VersionVector,
+};
+use toskr_store::{Store, StoreError};
+
+/// The document's root container holding the tree of blips.
+const BLIPS: &str = "blips";
+const AUTHOR: &str = "author";
+const TEXT: &str = "text";
+const ANCHOR: &str = "anchor";
+
+/// Why a wave operation failed.
+#[derive(Debug)]
+pub enum WaveError {
+    /// The store reported an error.
+    Store(StoreError),
+    /// The document engine reported an error.
+    Document(String),
+    /// The address is not a participant of this wave.
+    NotParticipant(String),
+    /// No blip has this id.
+    UnknownBlip(String),
+    /// The position is past the end of the blip's text.
+    OutOfRange { position: usize, length: usize },
+}
+
+impl fmt::Display for WaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(err) => err.fmt(f),
+            Self::Document(reason) => write!(f, "document error: {reason}"),
+            Self::NotParticipant(address) => {
+                write!(f, "{address} is not a participant of this wave")
+            }
+            Self::UnknownBlip(id) => write!(f, "there is no blip with id {id}"),
+            Self::OutOfRange { position, length } => write!(
+                f,
+                "position {position} is past the end of the text, which is {length} long"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WaveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Store(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<StoreError> for WaveError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+fn document<E: fmt::Display>(err: E) -> WaveError {
+    WaveError::Document(err.to_string())
+}
+
+/// The result of a wave operation.
+pub type Result<T> = std::result::Result<T, WaveError>;
+
+/// Identifies a blip within its wave. Stable for the life of the wave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlipId(TreeID);
+
+impl fmt::Display for BlipId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::str::FromStr for BlipId {
+    type Err = WaveError;
+
+    fn from_str(text: &str) -> Result<Self> {
+        TreeID::try_from(text)
+            .map(Self)
+            .map_err(|_| WaveError::UnknownBlip(text.to_owned()))
+    }
+}
+
+/// A blip as it stands now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blip {
+    pub id: BlipId,
+    /// The blip this one replies to, or `None` for a blip that starts a thread.
+    pub parent: Option<BlipId>,
+    /// Address of the participant who wrote it.
+    pub author: String,
+    pub text: String,
+    /// For an inline reply, where in the parent's text it is anchored now,
+    /// counted in characters. `None` for a reply that follows its parent.
+    pub anchor: Option<usize>,
+}
+
+/// An open wave: its document, bound to the store that holds its log.
+pub struct Wave<'s> {
+    store: &'s Store,
+    id: String,
+    doc: LoroDoc,
+    /// The version of the document that the change log already holds.
+    logged: VersionVector,
+    /// The log position of the last change this wave has seen.
+    seq: u64,
+}
+
+impl<'s> Wave<'s> {
+    /// Creates a wave with `creator` as its first participant.
+    pub fn create(store: &'s Store, id: &str, title: &str, creator: &str) -> Result<Self> {
+        let meta = store.create_wave(id, title, creator)?;
+        store.add_participant(id, &meta.creator)?;
+        Ok(Self::from_parts(store, id, LoroDoc::new(), 0))
+    }
+
+    /// Opens a wave from its newest snapshot and the changes logged after it.
+    pub fn open(store: &'s Store, id: &str) -> Result<Self> {
+        let doc = LoroDoc::new();
+        let mut seq = 0;
+        if let Some(snapshot) = store.latest_snapshot(id)? {
+            doc.import(&snapshot.bytes).map_err(document)?;
+            seq = snapshot.seq;
+        }
+        let seq = Self::import_changes(store, id, &doc, seq)?;
+        Ok(Self::from_parts(store, id, doc, seq))
+    }
+
+    /// Rebuilds a wave from its whole change log, ignoring snapshots.
+    pub fn replay(store: &'s Store, id: &str) -> Result<Self> {
+        let doc = LoroDoc::new();
+        let seq = Self::import_changes(store, id, &doc, 0)?;
+        Ok(Self::from_parts(store, id, doc, seq))
+    }
+
+    fn from_parts(store: &'s Store, id: &str, doc: LoroDoc, seq: u64) -> Self {
+        let logged = doc.oplog_vv();
+        Self {
+            store,
+            id: id.to_owned(),
+            doc,
+            logged,
+            seq,
+        }
+    }
+
+    fn import_changes(store: &Store, id: &str, doc: &LoroDoc, after: u64) -> Result<u64> {
+        let mut seq = after;
+        for change in store.changes_after(id, after)? {
+            doc.import(&change.bytes).map_err(document)?;
+            seq = change.seq;
+        }
+        Ok(seq)
+    }
+
+    /// The wave's id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The log position of the last change this wave has seen.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Brings in changes that other writers have logged since this wave was
+    /// opened or last refreshed.
+    pub fn refresh(&mut self) -> Result<()> {
+        self.seq = Self::import_changes(self.store, &self.id, &self.doc, self.seq)?;
+        // Everything imported is already in the log.
+        self.logged = self.doc.oplog_vv();
+        Ok(())
+    }
+
+    /// The participants, in the order they were added.
+    pub fn participants(&self) -> Result<Vec<String>> {
+        Ok(self.store.participants(&self.id)?)
+    }
+
+    /// Adds a participant. Returns whether the address was new.
+    pub fn add_participant(&self, address: &str) -> Result<bool> {
+        Ok(self.store.add_participant(&self.id, address)?)
+    }
+
+    /// Starts a new thread with a blip at the end of the wave.
+    pub fn add_blip(&mut self, author: &str, text: &str) -> Result<BlipId> {
+        self.new_blip(TreeParentId::Root, author, text, None)
+    }
+
+    /// Adds a reply that follows the blip it answers.
+    pub fn reply(&mut self, to: BlipId, author: &str, text: &str) -> Result<BlipId> {
+        self.require_blip(to)?;
+        self.new_blip(TreeParentId::Node(to.0), author, text, None)
+    }
+
+    /// Adds a reply anchored at character `position` inside the text of the
+    /// blip it answers. The anchor moves with the text as it is edited.
+    pub fn reply_inline(
+        &mut self,
+        to: BlipId,
+        position: usize,
+        author: &str,
+        text: &str,
+    ) -> Result<BlipId> {
+        let parent_text = self.text_of(to)?;
+        let length = parent_text.len_unicode();
+        if position > length {
+            return Err(WaveError::OutOfRange { position, length });
+        }
+        let cursor = parent_text
+            .get_cursor(position, Side::Left)
+            .ok_or(WaveError::OutOfRange { position, length })?;
+        self.new_blip(TreeParentId::Node(to.0), author, text, Some(cursor))
+    }
+
+    fn new_blip(
+        &mut self,
+        parent: TreeParentId,
+        author: &str,
+        text: &str,
+        anchor: Option<Cursor>,
+    ) -> Result<BlipId> {
+        let author = self.require_participant(author)?;
+        let tree = self.tree();
+        let node = tree.create(parent).map_err(document)?;
+        let meta = tree.get_meta(node).map_err(document)?;
+        meta.insert(AUTHOR, author.as_str()).map_err(document)?;
+        if let Some(cursor) = anchor {
+            meta.insert(ANCHOR, cursor.encode()).map_err(document)?;
+        }
+        let body = meta
+            .insert_container(TEXT, LoroText::new())
+            .map_err(document)?;
+        body.insert(0, text).map_err(document)?;
+        self.log(Some(&author))?;
+        Ok(BlipId(node))
+    }
+
+    /// Edits a blip's text: removes `delete` characters at `position`, then
+    /// inserts `insert` there. Any participant may edit any blip.
+    pub fn edit_blip(
+        &mut self,
+        id: BlipId,
+        editor: &str,
+        position: usize,
+        delete: usize,
+        insert: &str,
+    ) -> Result<()> {
+        let editor = self.require_participant(editor)?;
+        let text = self.text_of(id)?;
+        let length = text.len_unicode();
+        if position.saturating_add(delete) > length {
+            return Err(WaveError::OutOfRange {
+                position: position.saturating_add(delete),
+                length,
+            });
+        }
+        if delete > 0 {
+            text.delete(position, delete).map_err(document)?;
+        }
+        if !insert.is_empty() {
+            text.insert(position, insert).map_err(document)?;
+        }
+        self.log(Some(&editor))?;
+        Ok(())
+    }
+
+    /// One blip as it stands now.
+    pub fn blip(&self, id: BlipId) -> Result<Blip> {
+        let meta = self.require_blip(id)?;
+        let author = match meta.get(AUTHOR).map(|value| value.get_deep_value()) {
+            Some(LoroValue::String(author)) => author.to_string(),
+            _ => String::new(),
+        };
+        let anchor = match meta.get(ANCHOR).map(|value| value.get_deep_value()) {
+            Some(LoroValue::Binary(bytes)) => self.resolve_anchor(&bytes),
+            _ => None,
+        };
+        let parent = match self.tree().parent(id.0) {
+            Some(TreeParentId::Node(parent)) => Some(BlipId(parent)),
+            _ => None,
+        };
+        Ok(Blip {
+            id,
+            parent,
+            author,
+            text: self.text_of(id)?.to_string(),
+            anchor,
+        })
+    }
+
+    /// The blips directly under `parent`, in order: the wave's threads for
+    /// `None`, or the replies to a blip.
+    pub fn blips_under(&self, parent: Option<BlipId>) -> Result<Vec<Blip>> {
+        let parent = match parent {
+            Some(id) => {
+                self.require_blip(id)?;
+                TreeParentId::Node(id.0)
+            }
+            None => TreeParentId::Root,
+        };
+        self.tree()
+            .children(parent)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|node| self.blip(BlipId(node)))
+            .collect()
+    }
+
+    /// Saves a snapshot of the document as it stands, so that opening the wave
+    /// later starts here instead of replaying the whole log. Returns the log
+    /// position the snapshot was taken at.
+    pub fn snapshot(&mut self) -> Result<u64> {
+        // Take in anything logged by other writers first, so the snapshot
+        // really is the document at the position it claims.
+        self.refresh()?;
+        let bytes = self.doc.export(ExportMode::Snapshot).map_err(document)?;
+        self.store.save_snapshot(&self.id, self.seq, &bytes)?;
+        Ok(self.seq)
+    }
+
+    /// The whole document as a plain value. Two waves with equal content hold
+    /// the same blips, text, threads and anchors.
+    pub fn content(&self) -> LoroValue {
+        self.doc.get_deep_value()
+    }
+
+    fn tree(&self) -> LoroTree {
+        let tree = self.doc.get_tree(BLIPS);
+        // Ordered children: blips keep the order they were added in.
+        tree.enable_fractional_index(0);
+        tree
+    }
+
+    fn require_participant(&self, address: &str) -> Result<String> {
+        if self.store.is_participant(&self.id, address)? {
+            Ok(address.trim().to_lowercase())
+        } else {
+            Err(WaveError::NotParticipant(address.to_owned()))
+        }
+    }
+
+    fn require_blip(&self, id: BlipId) -> Result<LoroMap> {
+        let tree = self.tree();
+        if !tree.contains(id.0) || tree.is_node_deleted(&id.0).unwrap_or(true) {
+            return Err(WaveError::UnknownBlip(id.to_string()));
+        }
+        tree.get_meta(id.0).map_err(document)
+    }
+
+    fn text_of(&self, id: BlipId) -> Result<LoroText> {
+        let meta = self.require_blip(id)?;
+        meta.get(TEXT)
+            .and_then(|value| value.into_container().ok())
+            .and_then(|container| container.into_text().ok())
+            .ok_or_else(|| WaveError::Document(format!("blip {id} has no text")))
+    }
+
+    fn resolve_anchor(&self, encoded: &[u8]) -> Option<usize> {
+        let cursor = Cursor::decode(encoded).ok()?;
+        let found = self.doc.get_cursor_pos(&cursor).ok()?;
+        Some(found.current.pos)
+    }
+
+    /// Appends what has changed since the last call to the wave's change log.
+    fn log(&mut self, author: Option<&str>) -> Result<()> {
+        self.doc.commit();
+        let now = self.doc.oplog_vv();
+        if now == self.logged {
+            return Ok(());
+        }
+        let bytes = self
+            .doc
+            .export(ExportMode::updates(&self.logged))
+            .map_err(document)?;
+        let seq = self.store.append_change(&self.id, &bytes, author)?;
+        // If nobody else wrote in between, this wave is now level with the
+        // log. Otherwise `refresh` picks up the entries it has not seen.
+        if seq == self.seq + 1 {
+            self.seq = seq;
+        }
+        self.logged = now;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADA: &str = "ada@example.org";
+    const BOB: &str = "bob@example.org";
+
+    fn store() -> Store {
+        let store = Store::open_in_memory().unwrap();
+        store.create_account(ADA, "Ada", "correct horse").unwrap();
+        store
+    }
+
+    fn wave(store: &Store) -> Wave<'_> {
+        let wave = Wave::create(store, "w+1", "Trip plan", ADA).unwrap();
+        wave.add_participant(BOB).unwrap();
+        wave
+    }
+
+    #[test]
+    fn participants_start_with_the_creator_and_can_be_added() {
+        let store = store();
+        let wave = Wave::create(&store, "w+1", "Trip plan", "Ada@Example.org").unwrap();
+        assert_eq!(wave.participants().unwrap(), [ADA]);
+
+        assert!(wave.add_participant("Bob@example.org").unwrap());
+        assert!(!wave.add_participant(BOB).unwrap());
+        assert_eq!(wave.participants().unwrap(), [ADA, BOB]);
+
+        // The list is in the store, so it is there when the wave is reopened.
+        assert_eq!(
+            Wave::open(&store, "w+1").unwrap().participants().unwrap(),
+            [ADA, BOB]
+        );
+    }
+
+    #[test]
+    fn participants_only_may_write() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Hello").unwrap();
+        assert!(matches!(
+            wave.add_blip("eve@example.org", "Hi"),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert!(matches!(
+            wave.edit_blip(blip, "eve@example.org", 0, 0, "x"),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert_eq!(wave.blips_under(None).unwrap().len(), 1);
+        assert_eq!(wave.blip(blip).unwrap().text, "Hello");
+    }
+
+    #[test]
+    fn inline_reply_is_anchored_inside_a_blip_and_follows_edits() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Hello world").unwrap();
+
+        let inline = wave.reply_inline(blip, 5, BOB, "which world?").unwrap();
+        let after = wave.reply(blip, BOB, "Sounds good").unwrap();
+
+        let inline_blip = wave.blip(inline).unwrap();
+        assert_eq!(inline_blip.parent, Some(blip));
+        assert_eq!(inline_blip.author, BOB);
+        assert_eq!(inline_blip.anchor, Some(5));
+        assert_eq!(wave.blip(after).unwrap().anchor, None);
+        assert_eq!(wave.blip(blip).unwrap().parent, None);
+
+        // Text typed before the anchor pushes it along; text after does not.
+        wave.edit_blip(blip, ADA, 0, 0, "Oh, ").unwrap();
+        wave.edit_blip(blip, ADA, 15, 0, "!").unwrap();
+        assert_eq!(wave.blip(blip).unwrap().text, "Oh, Hello world!");
+        assert_eq!(wave.blip(inline).unwrap().anchor, Some(9));
+
+        let replies: Vec<BlipId> = wave
+            .blips_under(Some(blip))
+            .unwrap()
+            .into_iter()
+            .map(|reply| reply.id)
+            .collect();
+        assert_eq!(replies, [inline, after]);
+    }
+
+    #[test]
+    fn inline_reply_past_the_end_is_refused() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Hi").unwrap();
+        assert!(matches!(
+            wave.reply_inline(blip, 3, BOB, "?"),
+            Err(WaveError::OutOfRange {
+                position: 3,
+                length: 2
+            })
+        ));
+        // The end of the text is a valid place to anchor.
+        let at_end = wave.reply_inline(blip, 2, BOB, "!").unwrap();
+        assert_eq!(wave.blip(at_end).unwrap().anchor, Some(2));
+    }
+
+    #[test]
+    fn inline_reply_to_an_unknown_blip_is_refused() {
+        let store = store();
+        let mut wave = wave(&store);
+        let missing: BlipId = "7@42".parse().unwrap();
+        assert!(matches!(
+            wave.reply(missing, ADA, "?"),
+            Err(WaveError::UnknownBlip(_))
+        ));
+        assert!(matches!(
+            wave.reply_inline(missing, 0, ADA, "?"),
+            Err(WaveError::UnknownBlip(_))
+        ));
+    }
+
+    /// A wave with threads, an inline reply and edits.
+    fn busy_wave(store: &Store) -> Wave<'_> {
+        let mut wave = wave(store);
+        let first = wave.add_blip(ADA, "Where shall we go?").unwrap();
+        wave.reply_inline(first, 5, BOB, "we = all four of us?")
+            .unwrap();
+        wave.reply(first, BOB, "Lisbon").unwrap();
+        wave.add_blip(BOB, "And when?").unwrap();
+        wave.edit_blip(first, BOB, 0, 5, "Where on earth").unwrap();
+        wave
+    }
+
+    #[test]
+    fn change_log_replay_reproduces_the_document() {
+        let store = store();
+        let live = busy_wave(&store);
+        assert_eq!(store.changes_after("w+1", 0).unwrap().len(), 5);
+
+        let replayed = Wave::replay(&store, "w+1").unwrap();
+        assert_eq!(replayed.content(), live.content());
+        assert_eq!(replayed.seq(), 5);
+
+        let threads = replayed.blips_under(None).unwrap();
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0].text, "Where on earth shall we go?");
+        assert_eq!(threads[1].text, "And when?");
+        let replies = replayed.blips_under(Some(threads[0].id)).unwrap();
+        assert_eq!(replies[0].anchor, Some(14));
+        assert_eq!(replies[1].text, "Lisbon");
+    }
+
+    #[test]
+    fn change_log_replay_merges_two_writers() {
+        let store = store();
+        let mut ada = wave(&store);
+        let blip = ada.add_blip(ADA, "Plan").unwrap();
+
+        // Bob opens the wave, then both write without seeing each other.
+        let mut bob = Wave::open(&store, "w+1").unwrap();
+        ada.edit_blip(blip, ADA, 4, 0, " A").unwrap();
+        bob.edit_blip(blip, BOB, 0, 0, "Our ").unwrap();
+        bob.reply(blip, BOB, "Agreed").unwrap();
+
+        let replayed = Wave::replay(&store, "w+1").unwrap();
+        assert_eq!(replayed.blip(blip).unwrap().text, "Our Plan A");
+        assert_eq!(replayed.blips_under(Some(blip)).unwrap().len(), 1);
+
+        // Each writer reaches the same document once it has caught up.
+        ada.refresh().unwrap();
+        bob.refresh().unwrap();
+        assert_eq!(ada.content(), replayed.content());
+        assert_eq!(bob.content(), replayed.content());
+        assert_eq!(ada.seq(), 4);
+    }
+
+    #[test]
+    fn snapshot_plus_later_changes_equals_a_full_replay() {
+        let store = store();
+        let mut live = busy_wave(&store);
+        assert_eq!(live.snapshot().unwrap(), 5);
+
+        let second = live.blips_under(None).unwrap()[1].id;
+        live.reply(second, ADA, "In May").unwrap();
+        live.edit_blip(second, ADA, 9, 0, " Soon?").unwrap();
+
+        // Opening starts from the snapshot and reads only the two later changes.
+        assert_eq!(store.latest_snapshot("w+1").unwrap().unwrap().seq, 5);
+        assert_eq!(store.changes_after("w+1", 5).unwrap().len(), 2);
+
+        let opened = Wave::open(&store, "w+1").unwrap();
+        let replayed = Wave::replay(&store, "w+1").unwrap();
+        assert_eq!(opened.content(), replayed.content());
+        assert_eq!(opened.content(), live.content());
+        assert_eq!(opened.seq(), 7);
+        assert_eq!(opened.blip(second).unwrap().text, "And when? Soon?");
+    }
+
+    #[test]
+    fn snapshot_of_a_stale_writer_includes_what_others_logged() {
+        let store = store();
+        let mut ada = wave(&store);
+        let blip = ada.add_blip(ADA, "Plan").unwrap();
+        let mut bob = Wave::open(&store, "w+1").unwrap();
+        ada.edit_blip(blip, ADA, 4, 0, " A").unwrap();
+
+        // Bob has not seen Ada's edit, but his snapshot must not lose it.
+        assert_eq!(bob.snapshot().unwrap(), 2);
+        let opened = Wave::open(&store, "w+1").unwrap();
+        assert_eq!(opened.blip(blip).unwrap().text, "Plan A");
+        assert_eq!(
+            opened.content(),
+            Wave::replay(&store, "w+1").unwrap().content()
+        );
+    }
+
+    #[test]
+    fn snapshot_free_wave_opens_empty() {
+        let store = store();
+        wave(&store);
+        let opened = Wave::open(&store, "w+1").unwrap();
+        assert!(opened.blips_under(None).unwrap().is_empty());
+        assert_eq!(opened.seq(), 0);
+        assert!(matches!(
+            Wave::open(&store, "w+9"),
+            Err(WaveError::Store(StoreError::UnknownWave(_)))
+        ));
+    }
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/toskr", "crates/toskr-store"]
+members = ["crates/toskr", "crates/toskr-store", "crates/toskr-wave"]
 
 [workspace.package]
 version = "0.0.0"
@@ -14,6 +14,9 @@ unsafe_code = "forbid"
 # Licences are checked by hand until the dependency licence check in the
 # backlog exists: permissive only while the project licence is provisional.
 [workspace.dependencies]
+# The shared-document engine (provisional, see docs/roadmap/decisions). MIT.
+# Two of its dependencies, imbl and imbl-sized-chunks, are MPL-2.0.
+loro = "1"
 # Password hashing. MIT OR Apache-2.0.
 argon2 = { version = "0.5", features = ["std"] }
 # SQLite, compiled in so the server needs no external database. MIT.

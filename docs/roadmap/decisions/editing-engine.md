@@ -37,3 +37,19 @@ marked `Status: decided`, and the follow-up steps are done then.
 
 If the choice changes, code written against Loro in the meantime is reworked,
 and the "Code to leverage" column of `docs/feature-checklist.csv` is revised.
+
+## Notes from use
+
+**2026-12-26, goal G1.2.** Loro 1.21.3 is in use for the wave model. Blips
+are nodes of a Loro tree, each with a rich-text container; inline-reply
+anchors are Loro cursors, which follow the text through edits; the change log
+is Loro's update export and snapshots are its snapshot export. Replay from the
+log, snapshot plus later changes, and two writers merging all hold in tests.
+
+Loro brings 134 further crates. All are permissively licensed except two
+under the Mozilla Public License 2.0: `imbl` and `imbl-sized-chunks`. MPL-2.0
+is a file-level copyleft: it covers changes to those crates' own files and
+places no condition on Ratatoskr's code. It is listed here so that the
+licence sign-off (R.1) and the engine sign-off (R.2) are made knowing it.
+This is not legal advice.
+
