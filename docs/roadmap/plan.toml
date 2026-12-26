@@ -686,3 +686,16 @@ note = "GitHub rulesets: block force-pushes and deletion of main and any change 
 
 [[backlog]]
 note = "Locate the original Hula and Bongo C source; confirm whether Wave in a Box had playback."
+
+[[backlog]]
+note = "From G1.3: password checks run on the hub thread and hold up every wave while Argon2 works; move them off it, and add rate limiting for failed sign-ins."
+
+[[backlog]]
+note = "From G1.3: sign-in is per connection with the password; the web client (G1.5) needs sessions that survive a reconnect."
+
+[[backlog]]
+note = "From G1.3: server failures are written to stderr with eprintln; replace with structured logging to the journal."
+
+[[backlog]]
+note = "From G1.3: a reconnecting client gets a whole snapshot; let it send its version and receive only what it lacks."
+
