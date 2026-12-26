@@ -1,0 +1,417 @@
+//! End-to-end tests: a real server on a local port, real WebSocket clients,
+//! and each client holding its own replica of the wave's document.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use toskr_store::Store;
+use toskr_wave::{BlipId, Document, Wave};
+
+use crate::protocol::{ClientMessage, ErrorCode, Frame, FrameKind, ServerMessage};
+
+const ADA: &str = "ada@example.org";
+const BOB: &str = "bob@example.org";
+const EVE: &str = "eve@example.org";
+const PASSWORD: &str = "correct horse";
+const WAVE: &str = "w+1";
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// A running server over a store file that is removed afterwards.
+struct TestServer {
+    address: SocketAddr,
+    path: PathBuf,
+    /// The blip the wave starts with, holding the text "Plan".
+    blip: BlipId,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TestServer {
+    /// Ada, Bob and Eve have accounts. Ada and Bob are participants of one
+    /// wave holding one blip.
+    async fn start() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "toskr-server-test-{}-{}-{}.sqlite",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        let store = Store::open(&path).unwrap();
+        for (address, name) in [(ADA, "Ada"), (BOB, "Bob"), (EVE, "Eve")] {
+            store.create_account(address, name, PASSWORD).unwrap();
+        }
+        let blip = {
+            let mut wave = Wave::create(&store, WAVE, "Trip plan", ADA).unwrap();
+            wave.add_participant(BOB).unwrap();
+            wave.add_blip(ADA, "Plan").unwrap()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            crate::serve(listener, store).await.unwrap();
+        });
+        Self {
+            address,
+            path,
+            blip,
+            task,
+        }
+    }
+
+    /// Asserts that a fresh replay of the wave's change log, read through a
+    /// second connection to the same store file, equals `document`.
+    fn assert_log_matches(&self, document: &Document) {
+        let store = Store::open(&self.path).unwrap();
+        let replayed = Wave::replay(&store, WAVE).unwrap();
+        assert_eq!(replayed.content(), document.content());
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// What a client can receive.
+#[derive(Debug)]
+enum Incoming {
+    Control(ServerMessage),
+    Frame(Frame),
+}
+
+struct Client {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+impl Client {
+    async fn connect(server: &TestServer) -> Self {
+        let (socket, _) = connect_async(format!("ws://{}/ws", server.address))
+            .await
+            .unwrap();
+        Self { socket }
+    }
+
+    async fn signed_in(server: &TestServer, address: &str) -> Self {
+        let mut client = Self::connect(server).await;
+        assert_eq!(
+            client.authenticate(address, PASSWORD).await,
+            ServerMessage::Authenticated {
+                address: address.to_owned()
+            }
+        );
+        client
+    }
+
+    async fn send(&mut self, message: &ClientMessage) {
+        let text = serde_json::to_string(message).unwrap();
+        self.socket.send(WsMessage::text(text)).await.unwrap();
+    }
+
+    async fn send_update(&mut self, wave: &str, payload: Vec<u8>) {
+        let frame = Frame {
+            kind: FrameKind::Update,
+            wave: wave.to_owned(),
+            payload,
+        };
+        let bytes = frame.encode().unwrap();
+        self.socket.send(WsMessage::binary(bytes)).await.unwrap();
+    }
+
+    async fn next(&mut self) -> Incoming {
+        loop {
+            let message = tokio::time::timeout(PATIENCE, self.socket.next())
+                .await
+                .expect("the server sent nothing in time")
+                .expect("the server closed the connection")
+                .unwrap();
+            match message {
+                WsMessage::Text(text) => {
+                    return Incoming::Control(serde_json::from_str(text.as_str()).unwrap());
+                }
+                WsMessage::Binary(bytes) => {
+                    return Incoming::Frame(Frame::decode(&bytes).unwrap());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn next_control(&mut self) -> ServerMessage {
+        match self.next().await {
+            Incoming::Control(message) => message,
+            Incoming::Frame(frame) => panic!("expected a control message, got {frame:?}"),
+        }
+    }
+
+    async fn authenticate(&mut self, address: &str, password: &str) -> ServerMessage {
+        self.send(&ClientMessage::Authenticate {
+            address: address.to_owned(),
+            password: password.to_owned(),
+        })
+        .await;
+        self.next_control().await
+    }
+
+    async fn request_open(&mut self, wave: &str) -> ServerMessage {
+        self.send(&ClientMessage::Open {
+            wave: wave.to_owned(),
+        })
+        .await;
+        self.next_control().await
+    }
+
+    /// Opens the wave and returns a replica built from its snapshot.
+    async fn open(&mut self, wave: &str) -> Document {
+        let opened = self.request_open(wave).await;
+        assert!(
+            matches!(&opened, ServerMessage::Opened { wave: id, .. } if id == wave),
+            "unexpected answer to open: {opened:?}"
+        );
+        match self.next().await {
+            Incoming::Frame(Frame {
+                kind: FrameKind::Snapshot,
+                wave: id,
+                payload,
+            }) if id == wave => Document::from_snapshot(&payload).unwrap(),
+            other => panic!("expected the snapshot, got {other:?}"),
+        }
+    }
+
+    /// Sends the replica's pending changes and waits for the server to
+    /// confirm them, applying any updates from others that arrive meanwhile.
+    async fn submit(&mut self, wave: &str, document: &mut Document) -> Option<u64> {
+        let update = document.take_update().unwrap().expect("nothing to submit");
+        self.send_update(wave, update).await;
+        loop {
+            match self.next().await {
+                Incoming::Control(ServerMessage::Submitted { wave: id, seq }) if id == wave => {
+                    return seq;
+                }
+                Incoming::Frame(frame) if frame.kind == FrameKind::Update => {
+                    document.import(&frame.payload).unwrap();
+                }
+                other => panic!("expected submitted, got {other:?}"),
+            }
+        }
+    }
+
+    /// Applies updates from the server until the blip reads `expected`.
+    async fn follow_until(&mut self, document: &mut Document, blip: BlipId, expected: &str) {
+        while document.blip(blip).unwrap().text != expected {
+            match self.next().await {
+                Incoming::Frame(frame) if frame.kind == FrameKind::Update => {
+                    document.import(&frame.payload).unwrap();
+                }
+                other => panic!("expected an update, got {other:?}"),
+            }
+        }
+    }
+
+    /// Asserts that the server has nothing more to say for a moment.
+    async fn expect_silence(&mut self) {
+        let waited = tokio::time::timeout(Duration::from_millis(300), self.socket.next()).await;
+        assert!(waited.is_err(), "unexpected message: {waited:?}");
+    }
+}
+
+fn is_error(message: &ServerMessage, expected: ErrorCode) -> bool {
+    matches!(message, ServerMessage::Error { code, .. } if *code == expected)
+}
+
+#[tokio::test]
+async fn two_clients_converge() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut ada_doc = ada.open(WAVE).await;
+    let mut bob_doc = bob.open(WAVE).await;
+    assert_eq!(ada_doc.blip(server.blip).unwrap().text, "Plan");
+
+    // Both edit the same blip before either has seen the other's change.
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    bob_doc.edit_blip(server.blip, 0, 0, "Our ").unwrap();
+    bob_doc.reply(server.blip, BOB, "Agreed").unwrap();
+    assert_eq!(ada.submit(WAVE, &mut ada_doc).await, Some(2));
+    assert_eq!(bob.submit(WAVE, &mut bob_doc).await, Some(3));
+
+    ada.follow_until(&mut ada_doc, server.blip, "Our Plan A")
+        .await;
+    bob.follow_until(&mut bob_doc, server.blip, "Our Plan A")
+        .await;
+    assert_eq!(ada_doc.content(), bob_doc.content());
+    assert_eq!(ada_doc.blips_under(Some(server.blip)).unwrap().len(), 1);
+
+    // Neither owes the server anything, and the server sends nothing more.
+    assert!(ada_doc.take_update().unwrap().is_none());
+    assert!(bob_doc.take_update().unwrap().is_none());
+    ada.expect_silence().await;
+    bob.expect_silence().await;
+
+    // What was logged is what both clients hold.
+    server.assert_log_matches(&ada_doc);
+}
+
+#[tokio::test]
+async fn late_joiner_gets_current_state_and_then_updates() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut ada_doc = ada.open(WAVE).await;
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    ada_doc.add_blip(ADA, "Second thread").unwrap();
+    ada.submit(WAVE, &mut ada_doc).await;
+
+    // Bob opens after the changes were made and starts level with Ada.
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let opened = bob.request_open(WAVE).await;
+    assert_eq!(
+        opened,
+        ServerMessage::Opened {
+            wave: WAVE.to_owned(),
+            seq: 2
+        }
+    );
+    let mut bob_doc = match bob.next().await {
+        Incoming::Frame(frame) => Document::from_snapshot(&frame.payload).unwrap(),
+        other => panic!("expected the snapshot, got {other:?}"),
+    };
+    assert_eq!(bob_doc.blip(server.blip).unwrap().text, "Plan A");
+    assert_eq!(bob_doc.content(), ada_doc.content());
+    assert!(bob_doc.take_update().unwrap().is_none());
+
+    // From then on he receives what Ada writes.
+    ada_doc.edit_blip(server.blip, 6, 0, "!").unwrap();
+    ada.submit(WAVE, &mut ada_doc).await;
+    bob.follow_until(&mut bob_doc, server.blip, "Plan A!").await;
+    assert_eq!(bob_doc.content(), ada_doc.content());
+}
+
+#[tokio::test]
+async fn unauthenticated_open_is_refused() {
+    let server = TestServer::start().await;
+    let mut client = Client::connect(&server).await;
+
+    assert!(is_error(
+        &client.request_open(WAVE).await,
+        ErrorCode::Unauthenticated
+    ));
+    client.send_update(WAVE, b"anything".to_vec()).await;
+    assert!(is_error(
+        &client.next_control().await,
+        ErrorCode::Unauthenticated
+    ));
+
+    // A wrong password, or an address with no account, does not sign in.
+    assert!(is_error(
+        &client.authenticate(ADA, "wrong").await,
+        ErrorCode::BadCredentials
+    ));
+    assert!(is_error(
+        &client.authenticate("nobody@example.org", PASSWORD).await,
+        ErrorCode::BadCredentials
+    ));
+    assert!(is_error(
+        &client.request_open(WAVE).await,
+        ErrorCode::Unauthenticated
+    ));
+
+    // Nothing was written by any of that.
+    let store = Store::open(&server.path).unwrap();
+    assert_eq!(store.changes_after(WAVE, 0).unwrap().len(), 1);
+
+    // The same connection can still sign in properly and then open the wave.
+    assert_eq!(
+        client.authenticate("Ada@Example.org", PASSWORD).await,
+        ServerMessage::Authenticated {
+            address: ADA.to_owned()
+        }
+    );
+    let document = client.open(WAVE).await;
+    assert_eq!(document.blip(server.blip).unwrap().text, "Plan");
+}
+
+#[tokio::test]
+async fn open_and_submit_require_participation() {
+    let server = TestServer::start().await;
+    let mut eve = Client::signed_in(&server, EVE).await;
+    // A wave Eve is not part of and a wave that does not exist look the same.
+    let refused = eve.request_open(WAVE).await;
+    assert!(is_error(&refused, ErrorCode::Forbidden));
+    assert_eq!(eve.request_open("w+404").await, refused);
+
+    // Ada has the wave open; Eve cannot write to it, nor Ada to one she has
+    // not opened.
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut ada_doc = ada.open(WAVE).await;
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    let update = ada_doc.take_update().unwrap().unwrap();
+    eve.send_update(WAVE, update.clone()).await;
+    assert!(is_error(&eve.next_control().await, ErrorCode::Forbidden));
+    let mut bob = Client::signed_in(&server, BOB).await;
+    bob.send_update(WAVE, update).await;
+    assert!(is_error(&bob.next_control().await, ErrorCode::Forbidden));
+
+    ada.expect_silence().await;
+    let store = Store::open(&server.path).unwrap();
+    assert_eq!(store.changes_after(WAVE, 0).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn bad_requests_are_refused_and_not_passed_on() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut ada_doc = ada.open(WAVE).await;
+    bob.open(WAVE).await;
+
+    // An update the document engine cannot read.
+    ada.send_update(WAVE, b"not an update".to_vec()).await;
+    assert!(is_error(&ada.next_control().await, ErrorCode::Rejected));
+    // A frame that is not an update, and text that is not a request.
+    let snapshot = Frame {
+        kind: FrameKind::Snapshot,
+        wave: WAVE.to_owned(),
+        payload: Vec::new(),
+    };
+    ada.socket
+        .send(WsMessage::binary(snapshot.encode().unwrap()))
+        .await
+        .unwrap();
+    assert!(is_error(&ada.next_control().await, ErrorCode::BadRequest));
+    ada.socket.send(WsMessage::text("hello")).await.unwrap();
+    assert!(is_error(&ada.next_control().await, ErrorCode::BadRequest));
+    bob.expect_silence().await;
+
+    // The connection survives all of that, and a repeated update is
+    // acknowledged without being logged or passed on twice.
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    let update = ada_doc.take_update().unwrap().unwrap();
+    ada.send_update(WAVE, update.clone()).await;
+    assert_eq!(
+        ada.next_control().await,
+        ServerMessage::Submitted {
+            wave: WAVE.to_owned(),
+            seq: Some(2)
+        }
+    );
+    ada.send_update(WAVE, update).await;
+    assert_eq!(
+        ada.next_control().await,
+        ServerMessage::Submitted {
+            wave: WAVE.to_owned(),
+            seq: None
+        }
+    );
+    assert!(matches!(bob.next().await, Incoming::Frame(_)));
+    bob.expect_silence().await;
+}

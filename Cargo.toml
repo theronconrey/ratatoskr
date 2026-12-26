@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/toskr", "crates/toskr-store", "crates/toskr-wave"]
+members = [
+    "crates/toskr",
+    "crates/toskr-server",
+    "crates/toskr-store",
+    "crates/toskr-wave",
+]
 
 [workspace.package]
 version = "0.0.0"
@@ -14,6 +19,10 @@ unsafe_code = "forbid"
 # Licences are checked by hand until the dependency licence check in the
 # backlog exists: permissive only while the project licence is provisional.
 [workspace.dependencies]
+# HTTP and WebSocket server. MIT.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+# Test-only: stream helpers for the WebSocket test client. MIT OR Apache-2.0.
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 # The shared-document engine (provisional, see docs/roadmap/decisions). MIT.
 # Two of its dependencies, imbl and imbl-sized-chunks, are MPL-2.0.
 loro = "1"
@@ -21,3 +30,10 @@ loro = "1"
 argon2 = { version = "0.5", features = ["std"] }
 # SQLite, compiled in so the server needs no external database. MIT.
 rusqlite = { version = "0.44", features = ["bundled"] }
+# Control messages on the wire. MIT OR Apache-2.0.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Async runtime. MIT.
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+# Test-only: WebSocket client. MIT.
+tokio-tungstenite = "0.29"
