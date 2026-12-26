@@ -385,9 +385,9 @@ paths = ["crates"]
   timeout = 1800
 
   [[goal.check]]
-  id = "store-schema-version"
+  id = "store-schema-version-two-is-migrated"
   desc = "a version-two store migrates and keeps its data"
-  run = "set -o pipefail; cargo test -p toskr-store --locked schema_version 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  run = "set -o pipefail; cargo test -p toskr-store --locked schema_version_two_is_migrated 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
   timeout = 1800
 
   [[goal.check]]
@@ -544,9 +544,9 @@ paths = ["crates"]
   timeout = 1800
 
   [[goal.check]]
-  id = "server-frames-round-trip"
+  id = "server-frame-document-id"
   desc = "frames carry a document id and unknown kinds are skipped, not fatal"
-  run = "set -o pipefail; cargo test -p toskr-server --locked frames_round_trip 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  run = "set -o pipefail; cargo test -p toskr-server --locked frame_document_id 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
   timeout = 1800
 
   [[goal.check]]
