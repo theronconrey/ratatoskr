@@ -116,100 +116,95 @@ pub struct Blip {
     pub anchor: Option<usize>,
 }
 
-/// An open wave: its document, bound to the store that holds its log.
-pub struct Wave<'s> {
-    store: &'s Store,
-    id: String,
+/// A wave's shared document: the tree of blips, without any storage.
+///
+/// The server keeps one inside each open [`Wave`]. A client, a robot or a
+/// test keeps its own replica: it starts from a snapshot, makes changes,
+/// sends them with [`Document::take_update`] and applies what it receives
+/// with [`Document::import`]. Replicas that have exchanged all their updates
+/// hold the same content.
+pub struct Document {
     doc: LoroDoc,
-    /// The version of the document that the change log already holds.
-    logged: VersionVector,
-    /// The log position of the last change this wave has seen.
-    seq: u64,
+    /// What the other side is known to hold already.
+    synced: VersionVector,
 }
 
-impl<'s> Wave<'s> {
-    /// Creates a wave with `creator` as its first participant.
-    pub fn create(store: &'s Store, id: &str, title: &str, creator: &str) -> Result<Self> {
-        let meta = store.create_wave(id, title, creator)?;
-        store.add_participant(id, &meta.creator)?;
-        Ok(Self::from_parts(store, id, LoroDoc::new(), 0))
+impl Default for Document {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    /// Opens a wave from its newest snapshot and the changes logged after it.
-    pub fn open(store: &'s Store, id: &str) -> Result<Self> {
+impl Document {
+    /// An empty document.
+    pub fn new() -> Self {
         let doc = LoroDoc::new();
-        let mut seq = 0;
-        if let Some(snapshot) = store.latest_snapshot(id)? {
-            doc.import(&snapshot.bytes).map_err(document)?;
-            seq = snapshot.seq;
+        let synced = doc.oplog_vv();
+        Self { doc, synced }
+    }
+
+    /// A replica starting from a snapshot made by [`Document::export_snapshot`].
+    pub fn from_snapshot(bytes: &[u8]) -> Result<Self> {
+        let mut document = Self::new();
+        document.import(bytes)?;
+        Ok(document)
+    }
+
+    /// The whole document, for a replica to start from.
+    pub fn export_snapshot(&self) -> Result<Vec<u8>> {
+        self.doc.commit();
+        self.doc.export(ExportMode::Snapshot).map_err(document)
+    }
+
+    /// Applies an update or a snapshot from another replica. Returns the
+    /// changes that were new to this document, as an update that can be
+    /// logged or passed on, or `None` if there were none.
+    pub fn import(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.doc.commit();
+        let before = self.doc.oplog_vv();
+        self.doc.import(bytes).map_err(document)?;
+        let after = self.doc.oplog_vv();
+        // Whatever arrived from other replicas need not be sent back. Changes
+        // made here and not yet taken keep waiting under this replica's own id.
+        let own = self.doc.peer_id();
+        for (peer, counter) in after.iter() {
+            if *peer != own {
+                self.synced.insert(*peer, *counter);
+            }
         }
-        let seq = Self::import_changes(store, id, &doc, seq)?;
-        Ok(Self::from_parts(store, id, doc, seq))
-    }
-
-    /// Rebuilds a wave from its whole change log, ignoring snapshots.
-    pub fn replay(store: &'s Store, id: &str) -> Result<Self> {
-        let doc = LoroDoc::new();
-        let seq = Self::import_changes(store, id, &doc, 0)?;
-        Ok(Self::from_parts(store, id, doc, seq))
-    }
-
-    fn from_parts(store: &'s Store, id: &str, doc: LoroDoc, seq: u64) -> Self {
-        let logged = doc.oplog_vv();
-        Self {
-            store,
-            id: id.to_owned(),
-            doc,
-            logged,
-            seq,
+        if after == before {
+            return Ok(None);
         }
+        let applied = self
+            .doc
+            .export(ExportMode::updates(&before))
+            .map_err(document)?;
+        Ok(Some(applied))
     }
 
-    fn import_changes(store: &Store, id: &str, doc: &LoroDoc, after: u64) -> Result<u64> {
-        let mut seq = after;
-        for change in store.changes_after(id, after)? {
-            doc.import(&change.bytes).map_err(document)?;
-            seq = change.seq;
+    /// The changes made here since the last call, as an update for the other
+    /// side, or `None` if there are none.
+    pub fn take_update(&mut self) -> Result<Option<Vec<u8>>> {
+        self.doc.commit();
+        let now = self.doc.oplog_vv();
+        if now == self.synced {
+            return Ok(None);
         }
-        Ok(seq)
-    }
-
-    /// The wave's id.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// The log position of the last change this wave has seen.
-    pub fn seq(&self) -> u64 {
-        self.seq
-    }
-
-    /// Brings in changes that other writers have logged since this wave was
-    /// opened or last refreshed.
-    pub fn refresh(&mut self) -> Result<()> {
-        self.seq = Self::import_changes(self.store, &self.id, &self.doc, self.seq)?;
-        // Everything imported is already in the log.
-        self.logged = self.doc.oplog_vv();
-        Ok(())
-    }
-
-    /// The participants, in the order they were added.
-    pub fn participants(&self) -> Result<Vec<String>> {
-        Ok(self.store.participants(&self.id)?)
-    }
-
-    /// Adds a participant. Returns whether the address was new.
-    pub fn add_participant(&self, address: &str) -> Result<bool> {
-        Ok(self.store.add_participant(&self.id, address)?)
+        let bytes = self
+            .doc
+            .export(ExportMode::updates(&self.synced))
+            .map_err(document)?;
+        self.synced = now;
+        Ok(Some(bytes))
     }
 
     /// Starts a new thread with a blip at the end of the wave.
-    pub fn add_blip(&mut self, author: &str, text: &str) -> Result<BlipId> {
+    pub fn add_blip(&self, author: &str, text: &str) -> Result<BlipId> {
         self.new_blip(TreeParentId::Root, author, text, None)
     }
 
     /// Adds a reply that follows the blip it answers.
-    pub fn reply(&mut self, to: BlipId, author: &str, text: &str) -> Result<BlipId> {
+    pub fn reply(&self, to: BlipId, author: &str, text: &str) -> Result<BlipId> {
         self.require_blip(to)?;
         self.new_blip(TreeParentId::Node(to.0), author, text, None)
     }
@@ -217,7 +212,7 @@ impl<'s> Wave<'s> {
     /// Adds a reply anchored at character `position` inside the text of the
     /// blip it answers. The anchor moves with the text as it is edited.
     pub fn reply_inline(
-        &mut self,
+        &self,
         to: BlipId,
         position: usize,
         author: &str,
@@ -235,17 +230,16 @@ impl<'s> Wave<'s> {
     }
 
     fn new_blip(
-        &mut self,
+        &self,
         parent: TreeParentId,
         author: &str,
         text: &str,
         anchor: Option<Cursor>,
     ) -> Result<BlipId> {
-        let author = self.require_participant(author)?;
         let tree = self.tree();
         let node = tree.create(parent).map_err(document)?;
         let meta = tree.get_meta(node).map_err(document)?;
-        meta.insert(AUTHOR, author.as_str()).map_err(document)?;
+        meta.insert(AUTHOR, author).map_err(document)?;
         if let Some(cursor) = anchor {
             meta.insert(ANCHOR, cursor.encode()).map_err(document)?;
         }
@@ -253,21 +247,18 @@ impl<'s> Wave<'s> {
             .insert_container(TEXT, LoroText::new())
             .map_err(document)?;
         body.insert(0, text).map_err(document)?;
-        self.log(Some(&author))?;
         Ok(BlipId(node))
     }
 
     /// Edits a blip's text: removes `delete` characters at `position`, then
-    /// inserts `insert` there. Any participant may edit any blip.
+    /// inserts `insert` there.
     pub fn edit_blip(
-        &mut self,
+        &self,
         id: BlipId,
-        editor: &str,
         position: usize,
         delete: usize,
         insert: &str,
     ) -> Result<()> {
-        let editor = self.require_participant(editor)?;
         let text = self.text_of(id)?;
         let length = text.len_unicode();
         if position.saturating_add(delete) > length {
@@ -282,7 +273,6 @@ impl<'s> Wave<'s> {
         if !insert.is_empty() {
             text.insert(position, insert).map_err(document)?;
         }
-        self.log(Some(&editor))?;
         Ok(())
     }
 
@@ -328,20 +318,8 @@ impl<'s> Wave<'s> {
             .collect()
     }
 
-    /// Saves a snapshot of the document as it stands, so that opening the wave
-    /// later starts here instead of replaying the whole log. Returns the log
-    /// position the snapshot was taken at.
-    pub fn snapshot(&mut self) -> Result<u64> {
-        // Take in anything logged by other writers first, so the snapshot
-        // really is the document at the position it claims.
-        self.refresh()?;
-        let bytes = self.doc.export(ExportMode::Snapshot).map_err(document)?;
-        self.store.save_snapshot(&self.id, self.seq, &bytes)?;
-        Ok(self.seq)
-    }
-
-    /// The whole document as a plain value. Two waves with equal content hold
-    /// the same blips, text, threads and anchors.
+    /// The whole document as a plain value. Two documents with equal content
+    /// hold the same blips, text, threads and anchors.
     pub fn content(&self) -> LoroValue {
         self.doc.get_deep_value()
     }
@@ -351,14 +329,6 @@ impl<'s> Wave<'s> {
         // Ordered children: blips keep the order they were added in.
         tree.enable_fractional_index(0);
         tree
-    }
-
-    fn require_participant(&self, address: &str) -> Result<String> {
-        if self.store.is_participant(&self.id, address)? {
-            Ok(address.trim().to_lowercase())
-        } else {
-            Err(WaveError::NotParticipant(address.to_owned()))
-        }
     }
 
     fn require_blip(&self, id: BlipId) -> Result<LoroMap> {
@@ -382,26 +352,210 @@ impl<'s> Wave<'s> {
         let found = self.doc.get_cursor_pos(&cursor).ok()?;
         Some(found.current.pos)
     }
+}
 
-    /// Appends what has changed since the last call to the wave's change log.
-    fn log(&mut self, author: Option<&str>) -> Result<()> {
-        self.doc.commit();
-        let now = self.doc.oplog_vv();
-        if now == self.logged {
-            return Ok(());
+/// An open wave: its document, bound to the store that holds its change log
+/// and its participant list.
+pub struct Wave<'s> {
+    store: &'s Store,
+    id: String,
+    document: Document,
+    /// The log position of the last change this wave has seen.
+    seq: u64,
+}
+
+impl<'s> Wave<'s> {
+    /// Creates a wave with `creator` as its first participant.
+    pub fn create(store: &'s Store, id: &str, title: &str, creator: &str) -> Result<Self> {
+        let meta = store.create_wave(id, title, creator)?;
+        store.add_participant(id, &meta.creator)?;
+        Ok(Self::from_parts(store, id, Document::new(), 0))
+    }
+
+    /// Opens a wave from its newest snapshot and the changes logged after it.
+    pub fn open(store: &'s Store, id: &str) -> Result<Self> {
+        let mut document = Document::new();
+        let mut seq = 0;
+        if let Some(snapshot) = store.latest_snapshot(id)? {
+            document.import(&snapshot.bytes)?;
+            seq = snapshot.seq;
         }
-        let bytes = self
-            .doc
-            .export(ExportMode::updates(&self.logged))
-            .map_err(document)?;
-        let seq = self.store.append_change(&self.id, &bytes, author)?;
+        let seq = Self::import_changes(store, id, &mut document, seq)?;
+        Ok(Self::from_parts(store, id, document, seq))
+    }
+
+    /// Rebuilds a wave from its whole change log, ignoring snapshots.
+    pub fn replay(store: &'s Store, id: &str) -> Result<Self> {
+        let mut document = Document::new();
+        let seq = Self::import_changes(store, id, &mut document, 0)?;
+        Ok(Self::from_parts(store, id, document, seq))
+    }
+
+    fn from_parts(store: &'s Store, id: &str, document: Document, seq: u64) -> Self {
+        Self {
+            store,
+            id: id.to_owned(),
+            document,
+            seq,
+        }
+    }
+
+    fn import_changes(store: &Store, id: &str, document: &mut Document, after: u64) -> Result<u64> {
+        let mut seq = after;
+        for change in store.changes_after(id, after)? {
+            document.import(&change.bytes)?;
+            seq = change.seq;
+        }
+        Ok(seq)
+    }
+
+    /// The wave's id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The log position of the last change this wave has seen.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Brings in changes that other writers have logged since this wave was
+    /// opened or last refreshed.
+    pub fn refresh(&mut self) -> Result<()> {
+        self.seq = Self::import_changes(self.store, &self.id, &mut self.document, self.seq)?;
+        Ok(())
+    }
+
+    /// The participants, in the order they were added.
+    pub fn participants(&self) -> Result<Vec<String>> {
+        Ok(self.store.participants(&self.id)?)
+    }
+
+    /// Adds a participant. Returns whether the address was new.
+    pub fn add_participant(&self, address: &str) -> Result<bool> {
+        Ok(self.store.add_participant(&self.id, address)?)
+    }
+
+    /// Starts a new thread with a blip at the end of the wave.
+    pub fn add_blip(&mut self, author: &str, text: &str) -> Result<BlipId> {
+        let author = self.require_participant(author)?;
+        let id = self.document.add_blip(&author, text)?;
+        self.log(&author)?;
+        Ok(id)
+    }
+
+    /// Adds a reply that follows the blip it answers.
+    pub fn reply(&mut self, to: BlipId, author: &str, text: &str) -> Result<BlipId> {
+        let author = self.require_participant(author)?;
+        let id = self.document.reply(to, &author, text)?;
+        self.log(&author)?;
+        Ok(id)
+    }
+
+    /// Adds a reply anchored at character `position` inside the text of the
+    /// blip it answers. The anchor moves with the text as it is edited.
+    pub fn reply_inline(
+        &mut self,
+        to: BlipId,
+        position: usize,
+        author: &str,
+        text: &str,
+    ) -> Result<BlipId> {
+        let author = self.require_participant(author)?;
+        let id = self.document.reply_inline(to, position, &author, text)?;
+        self.log(&author)?;
+        Ok(id)
+    }
+
+    /// Edits a blip's text: removes `delete` characters at `position`, then
+    /// inserts `insert` there. Any participant may edit any blip.
+    pub fn edit_blip(
+        &mut self,
+        id: BlipId,
+        editor: &str,
+        position: usize,
+        delete: usize,
+        insert: &str,
+    ) -> Result<()> {
+        let editor = self.require_participant(editor)?;
+        self.document.edit_blip(id, position, delete, insert)?;
+        self.log(&editor)
+    }
+
+    /// Applies an update made on a participant's own replica and appends it
+    /// to the change log. Returns the log position and the changes that were
+    /// new, for passing on to other replicas, or `None` if the update held
+    /// nothing this wave did not already have.
+    pub fn apply_update(&mut self, author: &str, bytes: &[u8]) -> Result<Option<(u64, Vec<u8>)>> {
+        let author = self.require_participant(author)?;
+        // The log records what was actually applied, not the bytes received,
+        // so a replay of the log always equals this document.
+        let Some(applied) = self.document.import(bytes)? else {
+            return Ok(None);
+        };
+        let seq = self.append(&applied, &author)?;
+        Ok(Some((seq, applied)))
+    }
+
+    /// The whole document, for a replica to start from.
+    pub fn export_snapshot(&self) -> Result<Vec<u8>> {
+        self.document.export_snapshot()
+    }
+
+    /// One blip as it stands now.
+    pub fn blip(&self, id: BlipId) -> Result<Blip> {
+        self.document.blip(id)
+    }
+
+    /// The blips directly under `parent`, in order: the wave's threads for
+    /// `None`, or the replies to a blip.
+    pub fn blips_under(&self, parent: Option<BlipId>) -> Result<Vec<Blip>> {
+        self.document.blips_under(parent)
+    }
+
+    /// Saves a snapshot of the document as it stands, so that opening the wave
+    /// later starts here instead of replaying the whole log. Returns the log
+    /// position the snapshot was taken at.
+    pub fn snapshot(&mut self) -> Result<u64> {
+        // Take in anything logged by other writers first, so the snapshot
+        // really is the document at the position it claims.
+        self.refresh()?;
+        let bytes = self.document.export_snapshot()?;
+        self.store.save_snapshot(&self.id, self.seq, &bytes)?;
+        Ok(self.seq)
+    }
+
+    /// The whole document as a plain value. Two waves with equal content hold
+    /// the same blips, text, threads and anchors.
+    pub fn content(&self) -> LoroValue {
+        self.document.content()
+    }
+
+    fn require_participant(&self, address: &str) -> Result<String> {
+        if self.store.is_participant(&self.id, address)? {
+            Ok(address.trim().to_lowercase())
+        } else {
+            Err(WaveError::NotParticipant(address.to_owned()))
+        }
+    }
+
+    /// Appends what has changed in the document since the last call to the
+    /// wave's change log.
+    fn log(&mut self, author: &str) -> Result<()> {
+        if let Some(bytes) = self.document.take_update()? {
+            self.append(&bytes, author)?;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, bytes: &[u8], author: &str) -> Result<u64> {
+        let seq = self.store.append_change(&self.id, bytes, Some(author))?;
         // If nobody else wrote in between, this wave is now level with the
         // log. Otherwise `refresh` picks up the entries it has not seen.
         if seq == self.seq + 1 {
             self.seq = seq;
         }
-        self.logged = now;
-        Ok(())
+        Ok(seq)
     }
 }
 
@@ -627,5 +781,71 @@ mod tests {
             Wave::open(&store, "w+9"),
             Err(WaveError::Store(StoreError::UnknownWave(_)))
         ));
+    }
+
+    #[test]
+    fn replicas_exchange_updates_without_echo() {
+        let mut ada = Document::new();
+        let blip = ada.add_blip(ADA, "Plan").unwrap();
+        let mut bob = Document::from_snapshot(&ada.export_snapshot().unwrap()).unwrap();
+        // Ada has sent nothing yet, so her first update carries the blip.
+        // Bob started from her snapshot and owes nothing.
+        assert!(ada.take_update().unwrap().is_some());
+        assert!(ada.take_update().unwrap().is_none());
+        assert!(bob.take_update().unwrap().is_none());
+
+        // Both write without seeing each other, then exchange updates.
+        ada.edit_blip(blip, 4, 0, " A").unwrap();
+        bob.edit_blip(blip, 0, 0, "Our ").unwrap();
+        let from_ada = ada.take_update().unwrap().unwrap();
+        // Bob takes Ada's update in while his own change is still waiting.
+        assert!(bob.import(&from_ada).unwrap().is_some());
+        let from_bob = bob.take_update().unwrap().unwrap();
+        assert!(ada.import(&from_bob).unwrap().is_some());
+
+        assert_eq!(ada.blip(blip).unwrap().text, "Our Plan A");
+        assert_eq!(ada.content(), bob.content());
+        // Importing the same update again changes nothing, and nothing is
+        // sent back.
+        assert!(ada.import(&from_bob).unwrap().is_none());
+        assert!(ada.take_update().unwrap().is_none());
+        assert!(bob.take_update().unwrap().is_none());
+    }
+
+    #[test]
+    fn change_log_replay_includes_updates_from_replicas() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Plan").unwrap();
+
+        let mut bob = Document::from_snapshot(&wave.export_snapshot().unwrap()).unwrap();
+        bob.edit_blip(blip, 4, 0, " B").unwrap();
+        bob.reply(blip, BOB, "Agreed").unwrap();
+        let update = bob.take_update().unwrap().unwrap();
+
+        let (seq, applied) = wave.apply_update(BOB, &update).unwrap().unwrap();
+        assert_eq!(seq, 2);
+        assert!(!applied.is_empty());
+        // The same update again holds nothing new and is not logged twice.
+        assert!(wave.apply_update(BOB, &update).unwrap().is_none());
+        assert_eq!(store.changes_after("w+1", 0).unwrap().len(), 2);
+
+        assert_eq!(wave.blip(blip).unwrap().text, "Plan B");
+        assert_eq!(wave.content(), bob.content());
+        assert_eq!(
+            Wave::replay(&store, "w+1").unwrap().content(),
+            wave.content()
+        );
+
+        // Only participants may submit, and rubbish is refused without a trace.
+        assert!(matches!(
+            wave.apply_update("eve@example.org", &update),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert!(matches!(
+            wave.apply_update(BOB, b"not an update"),
+            Err(WaveError::Document(_))
+        ));
+        assert_eq!(store.changes_after("w+1", 0).unwrap().len(), 2);
     }
 }
