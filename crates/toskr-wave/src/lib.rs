@@ -20,7 +20,7 @@ use loro::{
     ExportMode, LoroDoc, LoroMap, LoroText, LoroTree, LoroValue, TreeID, TreeParentId,
     VersionVector,
 };
-use toskr_store::{Store, StoreError};
+use toskr_store::{ROOT_WAVELET, Store, StoreError};
 
 /// The document's root container holding the tree of blips.
 const BLIPS: &str = "blips";
@@ -446,7 +446,7 @@ impl<'s> Wave<'s> {
     /// generates its id.
     pub fn create(store: &'s Store, title: &str, creator: &str) -> Result<Self> {
         let meta = store.create_wave(title, creator)?;
-        store.add_participant(&meta.id, &meta.creator)?;
+        store.add_participant(&meta.id, ROOT_WAVELET, &meta.creator)?;
         Ok(Self::from_parts(store, &meta.id, Document::new(), 0))
     }
 
@@ -454,7 +454,7 @@ impl<'s> Wave<'s> {
     pub fn open(store: &'s Store, id: &str) -> Result<Self> {
         let mut document = Document::new();
         let mut seq = 0;
-        if let Some(snapshot) = store.latest_snapshot(id)? {
+        if let Some(snapshot) = store.latest_snapshot(id, ROOT_WAVELET)? {
             document.import(&snapshot.bytes)?;
             seq = snapshot.seq;
         }
@@ -480,7 +480,7 @@ impl<'s> Wave<'s> {
 
     fn import_changes(store: &Store, id: &str, document: &mut Document, after: u64) -> Result<u64> {
         let mut seq = after;
-        for change in store.changes_after(id, after)? {
+        for change in store.changes_after(id, ROOT_WAVELET, after)? {
             document.import(&change.bytes)?;
             seq = change.seq;
         }
@@ -506,12 +506,14 @@ impl<'s> Wave<'s> {
 
     /// The participants, in the order they were added.
     pub fn participants(&self) -> Result<Vec<String>> {
-        Ok(self.store.participants(&self.id)?)
+        Ok(self.store.participants(&self.id, ROOT_WAVELET)?)
     }
 
     /// Adds a participant. Returns whether the address was new.
     pub fn add_participant(&self, address: &str) -> Result<bool> {
-        Ok(self.store.add_participant(&self.id, address)?)
+        Ok(self
+            .store
+            .add_participant(&self.id, ROOT_WAVELET, address)?)
     }
 
     /// Starts a new thread with a blip at the end of the wave.
@@ -610,7 +612,8 @@ impl<'s> Wave<'s> {
         // really is the document at the position it claims.
         self.refresh()?;
         let bytes = self.document.export_snapshot()?;
-        self.store.save_snapshot(&self.id, self.seq, &bytes)?;
+        self.store
+            .save_snapshot(&self.id, ROOT_WAVELET, self.seq, &bytes)?;
         Ok(self.seq)
     }
 
@@ -621,7 +624,7 @@ impl<'s> Wave<'s> {
     }
 
     fn require_participant(&self, address: &str) -> Result<String> {
-        if self.store.is_participant(&self.id, address)? {
+        if self.store.is_participant(&self.id, ROOT_WAVELET, address)? {
             Ok(address.trim().to_lowercase())
         } else {
             Err(WaveError::NotParticipant(address.to_owned()))
@@ -638,7 +641,9 @@ impl<'s> Wave<'s> {
     }
 
     fn append(&mut self, bytes: &[u8], author: &str) -> Result<u64> {
-        let seq = self.store.append_change(&self.id, bytes, Some(author))?;
+        let seq = self
+            .store
+            .append_change(&self.id, ROOT_WAVELET, bytes, Some(author))?;
         // If nobody else wrote in between, this wave is now level with the
         // log. Otherwise `refresh` picks up the entries it has not seen.
         if seq == self.seq + 1 {
@@ -788,7 +793,13 @@ mod tests {
     fn change_log_replay_reproduces_the_document() {
         let store = store();
         let live = busy_wave(&store);
-        assert_eq!(store.changes_after(&the_wave(&store), 0).unwrap().len(), 5);
+        assert_eq!(
+            store
+                .changes_after(&the_wave(&store), ROOT_WAVELET, 0)
+                .unwrap()
+                .len(),
+            5
+        );
 
         let replayed = Wave::replay(&store, &the_wave(&store)).unwrap();
         assert_eq!(replayed.content(), live.content());
@@ -840,13 +851,19 @@ mod tests {
         // Opening starts from the snapshot and reads only the two later changes.
         assert_eq!(
             store
-                .latest_snapshot(&the_wave(&store))
+                .latest_snapshot(&the_wave(&store), ROOT_WAVELET)
                 .unwrap()
                 .unwrap()
                 .seq,
             5
         );
-        assert_eq!(store.changes_after(&the_wave(&store), 5).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .changes_after(&the_wave(&store), ROOT_WAVELET, 5)
+                .unwrap()
+                .len(),
+            2
+        );
 
         let opened = Wave::open(&store, &the_wave(&store)).unwrap();
         let replayed = Wave::replay(&store, &the_wave(&store)).unwrap();
@@ -932,7 +949,13 @@ mod tests {
         assert!(!applied.is_empty());
         // The same update again holds nothing new and is not logged twice.
         assert!(wave.apply_update(BOB, &update).unwrap().is_none());
-        assert_eq!(store.changes_after(&the_wave(&store), 0).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .changes_after(&the_wave(&store), ROOT_WAVELET, 0)
+                .unwrap()
+                .len(),
+            2
+        );
 
         assert_eq!(wave.blip(blip).unwrap().text, "Plan B");
         assert_eq!(wave.content(), bob.content());
@@ -950,7 +973,13 @@ mod tests {
             wave.apply_update(BOB, b"not an update"),
             Err(WaveError::Document(_))
         ));
-        assert_eq!(store.changes_after(&the_wave(&store), 0).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .changes_after(&the_wave(&store), ROOT_WAVELET, 0)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -976,7 +1005,13 @@ mod tests {
         };
         assert_eq!(have, wave.document.version());
         assert_eq!(wave.content(), before);
-        assert_eq!(store.changes_after(&the_wave(&store), 0).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .changes_after(&the_wave(&store), ROOT_WAVELET, 0)
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Nothing from the refused update was kept: when the first arrives
         // on its own, the reply from the second does not appear with it.

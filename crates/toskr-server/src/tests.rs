@@ -10,7 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
-use toskr_store::Store;
+use toskr_store::{ROOT_WAVELET, Store};
 use toskr_wave::{BlipId, Document, Wave};
 
 use crate::protocol::{ClientMessage, ErrorCode, Frame, FrameKind, ServerMessage, from_hex};
@@ -336,7 +336,13 @@ async fn unauthenticated_open_is_refused() {
 
     // Nothing was written by any of that.
     let store = server.store();
-    assert_eq!(store.changes_after(&server.wave, 0).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .changes_after(&server.wave, ROOT_WAVELET, 0)
+            .unwrap()
+            .len(),
+        1
+    );
 
     // The same connection can still sign in properly and then open the wave.
     assert_eq!(
@@ -372,7 +378,13 @@ async fn open_and_submit_require_participation() {
 
     ada.expect_silence().await;
     let store = server.store();
-    assert_eq!(store.changes_after(&server.wave, 0).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .changes_after(&server.wave, ROOT_WAVELET, 0)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -457,7 +469,13 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
     assert_eq!(ada.submit(&server.wave, &mut ada_doc).await, Some(2));
     {
         let store = server.store();
-        assert_eq!(store.changes_after(&server.wave, 0).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .changes_after(&server.wave, ROOT_WAVELET, 0)
+                .unwrap()
+                .len(),
+            2
+        );
         let logged = Wave::replay(&store, &server.wave).unwrap();
         assert_eq!(logged.blip(server.blip).unwrap().text, "The Plan");
         assert!(logged.blips_under(Some(server.blip)).unwrap().is_empty());

@@ -1,5 +1,10 @@
-//! Ratatoskr's store: accounts, wave metadata, participants and each wave's
-//! change log, in one SQLite file.
+//! Ratatoskr's store: accounts, waves and their wavelets, in one SQLite file.
+//!
+//! As in Wave, a wave is a container of wavelets, and it is the wavelet that
+//! has participants, a change log and snapshots. A wave's main conversation
+//! is its `conv+root` wavelet; a further conversation, such as a private
+//! reply, is a `conv+<random>` wavelet; and each participant's own data for
+//! the wave lives in a `user+<address>` wavelet.
 //!
 //! The store is the hub the rest of the server is built around, in the way
 //! Hula's store agent was. There is no external database to install: SQLite
@@ -18,7 +23,16 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
+
+/// The id of the wavelet holding a wave's main conversation.
+pub const ROOT_WAVELET: &str = "conv+root";
+
+/// What the id of a conversation wavelet starts with.
+const CONVERSATION_PREFIX: &str = "conv+";
+
+/// What the id of a participant's own wavelet starts with.
+const USER_DATA_PREFIX: &str = "user+";
 
 /// The longest wave id the server generates, in bytes. Short enough to fit
 /// the room and identifier limits of the protocols a wave may later be
@@ -95,11 +109,62 @@ CREATE TRIGGER wave_change_no_delete BEFORE DELETE ON wave_change
 BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
 ";
 
-/// The steps that are plain SQL: `SQL_MIGRATIONS[n]` takes a store from
-/// version `n` to `n + 1`. Released steps are never edited, only added to.
-/// Later steps need the server's domain and are functions; see
-/// [`Store::prepare`].
-const SQL_MIGRATIONS: [&str; 2] = [SCHEMA_V1, SCHEMA_V2];
+/// Version 4: participants, the change log and snapshots belong to a wavelet
+/// instead of the wave. Everything a wave had before this moves to its
+/// `conv+root` wavelet.
+const SCHEMA_V4: &str = "
+BEGIN;
+CREATE TABLE wavelet (
+    wave_id    TEXT NOT NULL REFERENCES wave (id),
+    id         TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (wave_id, id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE wavelet_participant (
+    wave_id    TEXT NOT NULL,
+    wavelet_id TEXT NOT NULL,
+    address    TEXT NOT NULL,
+    added_at   INTEGER NOT NULL,
+    PRIMARY KEY (wave_id, wavelet_id, address),
+    FOREIGN KEY (wave_id, wavelet_id) REFERENCES wavelet (wave_id, id)
+) STRICT;
+CREATE TABLE wavelet_change (
+    wave_id     TEXT NOT NULL,
+    wavelet_id  TEXT NOT NULL,
+    seq         INTEGER NOT NULL,
+    bytes       BLOB NOT NULL,
+    author      TEXT,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (wave_id, wavelet_id, seq),
+    FOREIGN KEY (wave_id, wavelet_id) REFERENCES wavelet (wave_id, id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE wavelet_snapshot (
+    wave_id     TEXT NOT NULL,
+    wavelet_id  TEXT NOT NULL,
+    seq         INTEGER NOT NULL,
+    bytes       BLOB NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (wave_id, wavelet_id, seq),
+    FOREIGN KEY (wave_id, wavelet_id) REFERENCES wavelet (wave_id, id)
+) STRICT, WITHOUT ROWID;
+INSERT INTO wavelet (wave_id, id, created_at)
+    SELECT id, 'conv+root', created_at FROM wave;
+INSERT INTO wavelet_participant (wave_id, wavelet_id, address, added_at)
+    SELECT wave_id, 'conv+root', address, added_at FROM wave_participant ORDER BY rowid;
+INSERT INTO wavelet_change (wave_id, wavelet_id, seq, bytes, author, recorded_at)
+    SELECT wave_id, 'conv+root', seq, bytes, author, recorded_at FROM wave_change;
+INSERT INTO wavelet_snapshot (wave_id, wavelet_id, seq, bytes, recorded_at)
+    SELECT wave_id, 'conv+root', seq, bytes, recorded_at FROM wave_snapshot;
+DROP TABLE wave_participant;
+DROP TABLE wave_change;
+DROP TABLE wave_snapshot;
+CREATE TRIGGER wavelet_change_no_update BEFORE UPDATE ON wavelet_change
+BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
+CREATE TRIGGER wavelet_change_no_delete BEFORE DELETE ON wavelet_change
+BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
+PRAGMA user_version = 4;
+COMMIT;
+";
 
 /// Version 3: the store knows its server's domain, wave ids are scoped to a
 /// domain, a wave records its home domain, and a wave's creator no longer has
@@ -166,6 +231,8 @@ pub enum StoreError {
     WaveExists(String),
     /// No wave has this id.
     UnknownWave(String),
+    /// The wave has no wavelet with this id.
+    UnknownWavelet { wave: String, wavelet: String },
     /// The password could not be hashed, or a stored hash is malformed.
     PasswordHash(String),
 }
@@ -188,6 +255,9 @@ impl fmt::Display for StoreError {
             Self::Inconsistent(what) => write!(f, "the store is inconsistent: {what}"),
             Self::WaveExists(id) => write!(f, "a wave with id {id} already exists"),
             Self::UnknownWave(id) => write!(f, "there is no wave with id {id}"),
+            Self::UnknownWavelet { wave, wavelet } => {
+                write!(f, "the wave {wave} has no wavelet {wavelet}")
+            }
             Self::PasswordHash(reason) => write!(f, "password hashing failed: {reason}"),
         }
     }
@@ -278,11 +348,19 @@ impl Store {
             // Some steps rebuild tables, which SQLite allows only while
             // foreign keys are not enforced. They are checked afterwards.
             conn.pragma_update(None, "foreign_keys", false)?;
-            for step in SQL_MIGRATIONS.iter().skip(found as usize) {
-                conn.execute_batch(step)?;
+            // One step per schema version, oldest first. Released steps are
+            // never edited, only added to.
+            if found < 1 {
+                conn.execute_batch(SCHEMA_V1)?;
+            }
+            if found < 2 {
+                conn.execute_batch(SCHEMA_V2)?;
             }
             if found < 3 {
                 migrate_to_v3(&conn, &domain)?;
+            }
+            if found < 4 {
+                conn.execute_batch(SCHEMA_V4)?;
             }
             let broken: Option<String> = conn
                 .query_row(
@@ -389,9 +467,10 @@ impl Store {
             .is_ok())
     }
 
-    /// Records a new wave hosted by this server. The id is generated here,
-    /// in Wave's form `<domain>/w+<random>`; callers cannot choose it. The
-    /// creator is an address and need not be an account on this server.
+    /// Records a new wave hosted by this server, with its `conv+root`
+    /// wavelet. The id is generated here, in Wave's form
+    /// `<domain>/w+<random>`; callers cannot choose it. The creator is an
+    /// address and need not be an account on this server.
     pub fn create_wave(&self, title: &str, creator: &str) -> Result<WaveMeta> {
         let creator = normalize_address(creator)?;
         let created_at = now();
@@ -409,7 +488,8 @@ impl Store {
             if self.wave(&wave.id)?.is_some() {
                 continue;
             }
-            self.conn.execute(
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO wave (id, title, creator, home, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -421,6 +501,11 @@ impl Store {
                     wave.updated_at
                 ],
             )?;
+            tx.execute(
+                "INSERT INTO wavelet (wave_id, id, created_at) VALUES (?1, ?2, ?3)",
+                params![wave.id, ROOT_WAVELET, created_at],
+            )?;
+            tx.commit()?;
             return Ok(wave);
         }
         Err(StoreError::WaveExists(format!("{}/w+…", self.domain)))
@@ -440,13 +525,18 @@ impl Store {
         Ok(wave)
     }
 
-    /// The waves `address` is a participant of, most recently changed first.
+    /// The waves in which `address` is a participant of some conversation,
+    /// most recently changed first.
     pub fn waves_of(&self, address: &str) -> Result<Vec<WaveMeta>> {
         let address = normalize_address(address)?;
         let mut query = self.conn.prepare(
             "SELECT w.id, w.title, w.creator, w.home, w.created_at, w.updated_at
-             FROM wave w JOIN wave_participant p ON p.wave_id = w.id
-             WHERE p.address = ?1
+             FROM wave w
+             WHERE EXISTS (
+                 SELECT 1 FROM wavelet_participant p
+                 WHERE p.wave_id = w.id AND p.address = ?1
+                   AND p.wavelet_id LIKE 'conv+%'
+             )
              ORDER BY w.updated_at DESC, w.id",
         )?;
         let rows = query.query_map(params![address], wave_from_row)?;
@@ -466,70 +556,138 @@ impl Store {
             .ok_or_else(|| StoreError::UnknownWave(id.to_owned()))
     }
 
-    /// Adds a participant to a wave. Returns whether the address was new.
-    pub fn add_participant(&self, wave_id: &str, address: &str) -> Result<bool> {
-        let address = normalize_address(address)?;
+    /// Adds a further conversation wavelet to a wave, for a conversation
+    /// with its own participants such as a private reply, and returns its id,
+    /// `conv+<random>`.
+    pub fn create_conversation_wavelet(&self, wave_id: &str) -> Result<String> {
         self.require_wave(wave_id)?;
-        let added = self.conn.execute(
-            "INSERT OR IGNORE INTO wave_participant (wave_id, address, added_at)
-             VALUES (?1, ?2, ?3)",
-            params![wave_id, address, now()],
-        )?;
-        Ok(added == 1)
+        for _ in 0..4 {
+            let id = format!("{CONVERSATION_PREFIX}{}", random_token());
+            if self.insert_wavelet(wave_id, &id)? {
+                return Ok(id);
+            }
+        }
+        Err(StoreError::Inconsistent(format!(
+            "could not find an unused wavelet id in {wave_id}"
+        )))
     }
 
-    /// A wave's participants, in the order they were added.
-    pub fn participants(&self, wave_id: &str) -> Result<Vec<String>> {
+    /// The id of the wavelet holding `address`'s own data for a wave,
+    /// `user+<address>`, creating it with that address as its only
+    /// participant if it does not exist yet.
+    pub fn user_data_wavelet(&self, wave_id: &str, address: &str) -> Result<String> {
+        let address = normalize_address(address)?;
+        self.require_wave(wave_id)?;
+        let id = format!("{USER_DATA_PREFIX}{address}");
+        if self.insert_wavelet(wave_id, &id)? {
+            self.conn.execute(
+                "INSERT INTO wavelet_participant (wave_id, wavelet_id, address, added_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![wave_id, id, address, now()],
+            )?;
+        }
+        Ok(id)
+    }
+
+    /// The ids of a wave's wavelets: `conv+root` first, then the rest in
+    /// alphabetical order.
+    pub fn wavelets(&self, wave_id: &str) -> Result<Vec<String>> {
         self.require_wave(wave_id)?;
         let mut query = self
             .conn
-            .prepare("SELECT address FROM wave_participant WHERE wave_id = ?1 ORDER BY rowid")?;
+            .prepare("SELECT id FROM wavelet WHERE wave_id = ?1 ORDER BY id <> 'conv+root', id")?;
         let rows = query.query_map(params![wave_id], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
-    /// Whether `address` is a participant of the wave.
-    pub fn is_participant(&self, wave_id: &str, address: &str) -> Result<bool> {
+    /// Inserts a wavelet row. Returns whether it was new.
+    fn insert_wavelet(&self, wave_id: &str, id: &str) -> Result<bool> {
+        let added = self.conn.execute(
+            "INSERT OR IGNORE INTO wavelet (wave_id, id, created_at) VALUES (?1, ?2, ?3)",
+            params![wave_id, id, now()],
+        )?;
+        Ok(added == 1)
+    }
+
+    /// Adds a participant to a wavelet. Returns whether the address was new.
+    pub fn add_participant(&self, wave_id: &str, wavelet_id: &str, address: &str) -> Result<bool> {
+        let address = normalize_address(address)?;
+        self.require_wavelet(wave_id, wavelet_id)?;
+        let added = self.conn.execute(
+            "INSERT OR IGNORE INTO wavelet_participant (wave_id, wavelet_id, address, added_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![wave_id, wavelet_id, address, now()],
+        )?;
+        Ok(added == 1)
+    }
+
+    /// A wavelet's participants, in the order they were added.
+    pub fn participants(&self, wave_id: &str, wavelet_id: &str) -> Result<Vec<String>> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        let mut query = self.conn.prepare(
+            "SELECT address FROM wavelet_participant
+             WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY rowid",
+        )?;
+        let rows = query.query_map(params![wave_id, wavelet_id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
+    /// Whether `address` is a participant of the wavelet. A wave or wavelet
+    /// that does not exist has no participants.
+    pub fn is_participant(&self, wave_id: &str, wavelet_id: &str, address: &str) -> Result<bool> {
         let address = normalize_address(address)?;
         let found: Option<i64> = self
             .conn
             .query_row(
-                "SELECT 1 FROM wave_participant WHERE wave_id = ?1 AND address = ?2",
-                params![wave_id, address],
+                "SELECT 1 FROM wavelet_participant
+                 WHERE wave_id = ?1 AND wavelet_id = ?2 AND address = ?3",
+                params![wave_id, wavelet_id, address],
                 |row| row.get(0),
             )
             .optional()?;
         Ok(found.is_some())
     }
 
-    /// Appends one update to a wave's change log and returns its position.
+    /// Appends one update to a wavelet's change log and returns its position.
     /// The log can only grow: entries are never changed or removed.
-    pub fn append_change(&self, wave_id: &str, bytes: &[u8], author: Option<&str>) -> Result<u64> {
-        self.require_wave(wave_id)?;
+    pub fn append_change(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        bytes: &[u8],
+        author: Option<&str>,
+    ) -> Result<u64> {
+        self.require_wavelet(wave_id, wavelet_id)?;
         let author = author.map(normalize_address).transpose()?;
         let recorded_at = now();
         let seq: i64 = self.conn.query_row(
-            "INSERT INTO wave_change (wave_id, seq, bytes, author, recorded_at)
-             SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4 FROM wave_change WHERE wave_id = ?1
+            "INSERT INTO wavelet_change (wave_id, wavelet_id, seq, bytes, author, recorded_at)
+             SELECT ?1, ?2, COALESCE(MAX(seq), 0) + 1, ?3, ?4, ?5 FROM wavelet_change
+             WHERE wave_id = ?1 AND wavelet_id = ?2
              RETURNING seq",
-            params![wave_id, bytes, author, recorded_at],
+            params![wave_id, wavelet_id, bytes, author, recorded_at],
             |row| row.get(0),
         )?;
-        self.conn.execute(
-            "UPDATE wave SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
-            params![wave_id, recorded_at],
-        )?;
+        // A change to a conversation is activity in the wave. A change to a
+        // participant's own data, such as marking something read, is not.
+        if wavelet_id.starts_with(CONVERSATION_PREFIX) {
+            self.conn.execute(
+                "UPDATE wave SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
+                params![wave_id, recorded_at],
+            )?;
+        }
         Ok(seq_from_sql(seq))
     }
 
-    /// The entries of a wave's change log after position `seq`, oldest first.
-    /// Pass 0 for the whole log.
-    pub fn changes_after(&self, wave_id: &str, seq: u64) -> Result<Vec<Change>> {
-        self.require_wave(wave_id)?;
+    /// The entries of a wavelet's change log after position `seq`, oldest
+    /// first. Pass 0 for the whole log.
+    pub fn changes_after(&self, wave_id: &str, wavelet_id: &str, seq: u64) -> Result<Vec<Change>> {
+        self.require_wavelet(wave_id, wavelet_id)?;
         let mut query = self.conn.prepare(
-            "SELECT seq, bytes FROM wave_change WHERE wave_id = ?1 AND seq > ?2 ORDER BY seq",
+            "SELECT seq, bytes FROM wavelet_change
+             WHERE wave_id = ?1 AND wavelet_id = ?2 AND seq > ?3 ORDER BY seq",
         )?;
-        let rows = query.query_map(params![wave_id, seq_to_sql(seq)], |row| {
+        let rows = query.query_map(params![wave_id, wavelet_id, seq_to_sql(seq)], |row| {
             Ok(Change {
                 seq: seq_from_sql(row.get(0)?),
                 bytes: row.get(1)?,
@@ -538,26 +696,34 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<Change>>>()?)
     }
 
-    /// Saves a snapshot of a wave's document as it stood at log position `seq`.
-    pub fn save_snapshot(&self, wave_id: &str, seq: u64, bytes: &[u8]) -> Result<()> {
-        self.require_wave(wave_id)?;
+    /// Saves a snapshot of a wavelet's document as it stood at log position
+    /// `seq`.
+    pub fn save_snapshot(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        seq: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.require_wavelet(wave_id, wavelet_id)?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO wave_snapshot (wave_id, seq, bytes, recorded_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![wave_id, seq_to_sql(seq), bytes, now()],
+            "INSERT OR REPLACE INTO wavelet_snapshot (wave_id, wavelet_id, seq, bytes, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![wave_id, wavelet_id, seq_to_sql(seq), bytes, now()],
         )?;
         Ok(())
     }
 
-    /// The newest snapshot of a wave, with the log position it was taken at.
-    pub fn latest_snapshot(&self, wave_id: &str) -> Result<Option<Change>> {
-        self.require_wave(wave_id)?;
+    /// The newest snapshot of a wavelet, with the log position it was taken
+    /// at.
+    pub fn latest_snapshot(&self, wave_id: &str, wavelet_id: &str) -> Result<Option<Change>> {
+        self.require_wavelet(wave_id, wavelet_id)?;
         let snapshot = self
             .conn
             .query_row(
-                "SELECT seq, bytes FROM wave_snapshot WHERE wave_id = ?1
-                 ORDER BY seq DESC LIMIT 1",
-                params![wave_id],
+                "SELECT seq, bytes FROM wavelet_snapshot
+                 WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY seq DESC LIMIT 1",
+                params![wave_id, wavelet_id],
                 |row| {
                     Ok(Change {
                         seq: seq_from_sql(row.get(0)?),
@@ -573,6 +739,25 @@ impl Store {
         match self.wave(id)? {
             Some(_) => Ok(()),
             None => Err(StoreError::UnknownWave(id.to_owned())),
+        }
+    }
+
+    fn require_wavelet(&self, wave_id: &str, wavelet_id: &str) -> Result<()> {
+        self.require_wave(wave_id)?;
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM wavelet WHERE wave_id = ?1 AND id = ?2",
+                params![wave_id, wavelet_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match found {
+            Some(_) => Ok(()),
+            None => Err(StoreError::UnknownWavelet {
+                wave: wave_id.to_owned(),
+                wavelet: wavelet_id.to_owned(),
+            }),
         }
     }
 }
@@ -858,7 +1043,7 @@ mod tests {
         assert_eq!(store.wave("example.org/w+1").unwrap().unwrap().title, "Old");
         assert!(
             store
-                .add_participant("example.org/w+1", "ada@example.org")
+                .add_participant("example.org/w+1", ROOT_WAVELET, "ada@example.org")
                 .unwrap()
         );
     }
@@ -893,17 +1078,34 @@ mod tests {
         assert_eq!((wave.title.as_str(), wave.home.as_str()), ("Old", DOMAIN));
         assert_eq!((wave.created_at, wave.updated_at), (1, 2));
         assert_eq!(
-            store.participants(id).unwrap(),
+            store.participants(id, ROOT_WAVELET).unwrap(),
             ["ada@example.org", "bob@elsewhere.example"]
         );
-        let changes = store.changes_after(id, 0).unwrap();
+        let changes = store.changes_after(id, ROOT_WAVELET, 0).unwrap();
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[1].bytes, b"two");
-        assert_eq!(store.latest_snapshot(id).unwrap().unwrap().bytes, b"snap");
+        assert_eq!(
+            store
+                .latest_snapshot(id, ROOT_WAVELET)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"snap"
+        );
 
         // The log is still append-only and still grows from where it was.
-        assert!(store.conn.execute("DELETE FROM wave_change", []).is_err());
-        assert_eq!(store.append_change(id, b"three", None).unwrap(), 3);
+        assert!(
+            store
+                .conn
+                .execute("DELETE FROM wavelet_change", [])
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .append_change(id, ROOT_WAVELET, b"three", None)
+                .unwrap(),
+            3
+        );
         drop(store);
         assert_eq!(
             file.open().unwrap().schema_version().unwrap(),
@@ -1009,9 +1211,15 @@ mod tests {
         let store = store_with_account();
         let one = store.create_wave("One", "ada@example.org").unwrap();
         let two = store.create_wave("Two", "ada@example.org").unwrap();
-        store.add_participant(&one.id, "ada@example.org").unwrap();
-        store.add_participant(&two.id, "bob@example.org").unwrap();
-        store.add_participant(&two.id, "ada@example.org").unwrap();
+        store
+            .add_participant(&one.id, ROOT_WAVELET, "ada@example.org")
+            .unwrap();
+        store
+            .add_participant(&two.id, ROOT_WAVELET, "bob@example.org")
+            .unwrap();
+        store
+            .add_participant(&two.id, ROOT_WAVELET, "ada@example.org")
+            .unwrap();
 
         let mut mine: Vec<String> = store
             .waves_of("Ada@example.org")
@@ -1038,17 +1246,37 @@ mod tests {
     #[test]
     fn participants_are_listed_in_the_order_added() {
         let (store, w) = store_with_wave();
-        assert!(store.add_participant(&w, "Zed@Example.org").unwrap());
-        assert!(store.add_participant(&w, "ada@example.org").unwrap());
-        assert!(!store.add_participant(&w, "zed@example.org").unwrap());
+        assert!(
+            store
+                .add_participant(&w, ROOT_WAVELET, "Zed@Example.org")
+                .unwrap()
+        );
+        assert!(
+            store
+                .add_participant(&w, ROOT_WAVELET, "ada@example.org")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .add_participant(&w, ROOT_WAVELET, "zed@example.org")
+                .unwrap()
+        );
         assert_eq!(
-            store.participants(&w).unwrap(),
+            store.participants(&w, ROOT_WAVELET).unwrap(),
             ["zed@example.org", "ada@example.org"]
         );
-        assert!(store.is_participant(&w, "ZED@example.org").unwrap());
-        assert!(!store.is_participant(&w, "eve@example.org").unwrap());
+        assert!(
+            store
+                .is_participant(&w, ROOT_WAVELET, "ZED@example.org")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_participant(&w, ROOT_WAVELET, "eve@example.org")
+                .unwrap()
+        );
         assert!(matches!(
-            store.add_participant("example.org/w+none", "ada@example.org"),
+            store.add_participant("example.org/w+none", ROOT_WAVELET, "ada@example.org"),
             Err(StoreError::UnknownWave(_))
         ));
     }
@@ -1056,33 +1284,44 @@ mod tests {
     #[test]
     fn change_log_is_ordered_and_append_only() {
         let (store, w) = store_with_wave();
-        assert_eq!(store.append_change(&w, b"one", None).unwrap(), 1);
+        assert_eq!(
+            store.append_change(&w, ROOT_WAVELET, b"one", None).unwrap(),
+            1
+        );
         assert_eq!(
             store
-                .append_change(&w, b"two", Some("Ada@example.org"))
+                .append_change(&w, ROOT_WAVELET, b"two", Some("Ada@example.org"))
                 .unwrap(),
             2
         );
-        let all = store.changes_after(&w, 0).unwrap();
+        let all = store.changes_after(&w, ROOT_WAVELET, 0).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(
             (all[0].seq, all[0].bytes.as_slice()),
             (1, b"one".as_slice())
         );
-        assert_eq!(store.changes_after(&w, 1).unwrap(), [all[1].clone()]);
-        assert!(store.changes_after(&w, 2).unwrap().is_empty());
+        assert_eq!(
+            store.changes_after(&w, ROOT_WAVELET, 1).unwrap(),
+            [all[1].clone()]
+        );
+        assert!(store.changes_after(&w, ROOT_WAVELET, 2).unwrap().is_empty());
 
         // The database itself refuses to rewrite history.
         assert!(
             store
                 .conn
-                .execute("UPDATE wave_change SET bytes = x'00'", [])
+                .execute("UPDATE wavelet_change SET bytes = x'00'", [])
                 .is_err()
         );
-        assert!(store.conn.execute("DELETE FROM wave_change", []).is_err());
-        assert_eq!(store.changes_after(&w, 0).unwrap(), all);
+        assert!(
+            store
+                .conn
+                .execute("DELETE FROM wavelet_change", [])
+                .is_err()
+        );
+        assert_eq!(store.changes_after(&w, ROOT_WAVELET, 0).unwrap(), all);
         assert!(matches!(
-            store.append_change("example.org/w+none", b"x", None),
+            store.append_change("example.org/w+none", ROOT_WAVELET, b"x", None),
             Err(StoreError::UnknownWave(_))
         ));
     }
@@ -1090,10 +1329,12 @@ mod tests {
     #[test]
     fn snapshot_latest_is_returned() {
         let (store, w) = store_with_wave();
-        assert_eq!(store.latest_snapshot(&w).unwrap(), None);
-        store.save_snapshot(&w, 2, b"at two").unwrap();
-        store.save_snapshot(&w, 5, b"at five").unwrap();
-        let latest = store.latest_snapshot(&w).unwrap().unwrap();
+        assert_eq!(store.latest_snapshot(&w, ROOT_WAVELET).unwrap(), None);
+        store.save_snapshot(&w, ROOT_WAVELET, 2, b"at two").unwrap();
+        store
+            .save_snapshot(&w, ROOT_WAVELET, 5, b"at five")
+            .unwrap();
+        let latest = store.latest_snapshot(&w, ROOT_WAVELET).unwrap().unwrap();
         assert_eq!(
             (latest.seq, latest.bytes.as_slice()),
             (5, b"at five".as_slice())
@@ -1107,5 +1348,238 @@ mod tests {
             store.set_wave_title("example.org/w+none", "Missing"),
             Err(StoreError::UnknownWave(_))
         ));
+    }
+
+    #[test]
+    fn wavelet_ids_follow_waves_forms() {
+        let (store, w) = store_with_wave();
+        // A new wave has its main conversation and nothing else.
+        assert_eq!(store.wavelets(&w).unwrap(), [ROOT_WAVELET]);
+
+        let first = store.create_conversation_wavelet(&w).unwrap();
+        let second = store.create_conversation_wavelet(&w).unwrap();
+        assert_ne!(first, second);
+        for id in [&first, &second] {
+            let random = id
+                .strip_prefix("conv+")
+                .unwrap_or_else(|| panic!("unexpected id {id}"));
+            assert_eq!(random.len(), 20);
+            assert!(random.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        }
+
+        // A participant's own wavelet is named after them, is made once, and
+        // has them as its only participant.
+        let own = store.user_data_wavelet(&w, " Ada@Example.org ").unwrap();
+        assert_eq!(own, "user+ada@example.org");
+        assert_eq!(store.user_data_wavelet(&w, "ada@example.org").unwrap(), own);
+        assert_eq!(store.participants(&w, &own).unwrap(), ["ada@example.org"]);
+
+        let mut expected = vec![first, second, own];
+        expected.sort();
+        expected.insert(0, ROOT_WAVELET.to_owned());
+        assert_eq!(store.wavelets(&w).unwrap(), expected);
+
+        assert!(matches!(
+            store.create_conversation_wavelet("example.org/w+none"),
+            Err(StoreError::UnknownWave(_))
+        ));
+        assert!(matches!(
+            store.user_data_wavelet(&w, "not an address"),
+            Err(StoreError::InvalidAddress(_))
+        ));
+    }
+
+    #[test]
+    fn wavelet_tables_keep_each_wavelets_data_apart() {
+        let (store, w) = store_with_wave();
+        let private = store.create_conversation_wavelet(&w).unwrap();
+
+        // Participants.
+        store
+            .add_participant(&w, ROOT_WAVELET, "ada@example.org")
+            .unwrap();
+        store
+            .add_participant(&w, ROOT_WAVELET, "bob@example.org")
+            .unwrap();
+        store
+            .add_participant(&w, &private, "ada@example.org")
+            .unwrap();
+        assert_eq!(
+            store.participants(&w, ROOT_WAVELET).unwrap(),
+            ["ada@example.org", "bob@example.org"]
+        );
+        assert_eq!(
+            store.participants(&w, &private).unwrap(),
+            ["ada@example.org"]
+        );
+        assert!(
+            store
+                .is_participant(&w, ROOT_WAVELET, "bob@example.org")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_participant(&w, &private, "bob@example.org")
+                .unwrap()
+        );
+
+        // Change logs: each wavelet counts its own positions.
+        assert_eq!(
+            store
+                .append_change(&w, ROOT_WAVELET, b"root one", None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .append_change(&w, ROOT_WAVELET, b"root two", None)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .append_change(&w, &private, b"private one", None)
+                .unwrap(),
+            1
+        );
+        let root_log = store.changes_after(&w, ROOT_WAVELET, 0).unwrap();
+        let private_log = store.changes_after(&w, &private, 0).unwrap();
+        assert_eq!(root_log.len(), 2);
+        assert_eq!(private_log.len(), 1);
+        assert_eq!(private_log[0].bytes, b"private one");
+
+        // Snapshots.
+        store
+            .save_snapshot(&w, &private, 1, b"private snap")
+            .unwrap();
+        assert_eq!(store.latest_snapshot(&w, ROOT_WAVELET).unwrap(), None);
+        assert_eq!(
+            store.latest_snapshot(&w, &private).unwrap().unwrap().bytes,
+            b"private snap"
+        );
+
+        // A wavelet that does not exist is an error to write to and has no
+        // participants.
+        assert!(matches!(
+            store.append_change(&w, "conv+none", b"x", None),
+            Err(StoreError::UnknownWavelet { .. })
+        ));
+        assert!(matches!(
+            store.participants(&w, "conv+none"),
+            Err(StoreError::UnknownWavelet { .. })
+        ));
+        assert!(
+            !store
+                .is_participant(&w, "conv+none", "ada@example.org")
+                .unwrap()
+        );
+
+        // The wave is listed for those in any of its conversations.
+        assert_eq!(store.waves_of("bob@example.org").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn wavelet_tables_do_not_count_own_data_as_wave_activity() {
+        let (store, w) = store_with_wave();
+        let own = store.user_data_wavelet(&w, "ada@example.org").unwrap();
+        store
+            .conn
+            .execute("UPDATE wave SET updated_at = 0", [])
+            .unwrap();
+
+        store.append_change(&w, &own, b"read state", None).unwrap();
+        assert_eq!(store.wave(&w).unwrap().unwrap().updated_at, 0);
+        // Having only a wavelet of one's own does not put a wave in one's list.
+        assert!(store.waves_of("ada@example.org").unwrap().is_empty());
+
+        store
+            .append_change(&w, ROOT_WAVELET, b"a blip", None)
+            .unwrap();
+        assert!(store.wave(&w).unwrap().unwrap().updated_at > 0);
+    }
+
+    #[test]
+    fn wavelet_migration_moves_a_waves_data_to_its_root_wavelet() {
+        let file = TempStore::new();
+        {
+            // A version-three store with two waves.
+            let conn = Connection::open(&file.0).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            migrate_to_v3(&conn, DOMAIN).unwrap();
+            conn.execute_batch(
+                "INSERT INTO wave VALUES ('example.org/w+aa', 'One', 'ada@example.org', 'example.org', 1, 2);
+                 INSERT INTO wave VALUES ('example.org/w+bb', 'Two', 'bob@example.org', 'example.org', 3, 4);
+                 INSERT INTO wave_participant VALUES ('example.org/w+aa', 'zed@example.org', 1);
+                 INSERT INTO wave_participant VALUES ('example.org/w+aa', 'ada@example.org', 1);
+                 INSERT INTO wave_participant VALUES ('example.org/w+bb', 'bob@example.org', 3);
+                 INSERT INTO wave_change VALUES ('example.org/w+aa', 1, x'6f6e65', 'ada@example.org', 1);
+                 INSERT INTO wave_change VALUES ('example.org/w+aa', 2, x'74776f', NULL, 2);
+                 INSERT INTO wave_change VALUES ('example.org/w+bb', 1, x'62', 'bob@example.org', 3);
+                 INSERT INTO wave_snapshot VALUES ('example.org/w+aa', 1, x'736e6170', 1);",
+            )
+            .unwrap();
+        }
+        let store = file.open().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+
+        let (one, two) = ("example.org/w+aa", "example.org/w+bb");
+        assert_eq!(store.wavelets(one).unwrap(), [ROOT_WAVELET]);
+        assert_eq!(store.wavelets(two).unwrap(), [ROOT_WAVELET]);
+        // Participants keep the order they were added in.
+        assert_eq!(
+            store.participants(one, ROOT_WAVELET).unwrap(),
+            ["zed@example.org", "ada@example.org"]
+        );
+        assert_eq!(
+            store.participants(two, ROOT_WAVELET).unwrap(),
+            ["bob@example.org"]
+        );
+        let log = store.changes_after(one, ROOT_WAVELET, 0).unwrap();
+        assert_eq!(
+            log.iter()
+                .map(|change| (change.seq, change.bytes.as_slice()))
+                .collect::<Vec<_>>(),
+            [(1, b"one".as_slice()), (2, b"two".as_slice())]
+        );
+        assert_eq!(store.changes_after(two, ROOT_WAVELET, 0).unwrap().len(), 1);
+        let snapshot = store.latest_snapshot(one, ROOT_WAVELET).unwrap().unwrap();
+        assert_eq!(
+            (snapshot.seq, snapshot.bytes.as_slice()),
+            (1, b"snap".as_slice())
+        );
+        assert_eq!(store.latest_snapshot(two, ROOT_WAVELET).unwrap(), None);
+
+        // The old tables are gone, the log grows from where it was and is
+        // still append-only.
+        let old_tables: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE name IN ('wave_participant', 'wave_change', 'wave_snapshot')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_tables, 0);
+        assert_eq!(
+            store
+                .append_change(one, ROOT_WAVELET, b"three", None)
+                .unwrap(),
+            3
+        );
+        assert!(
+            store
+                .conn
+                .execute("DELETE FROM wavelet_change", [])
+                .is_err()
+        );
+        assert!(
+            store
+                .conn
+                .execute("UPDATE wavelet_change SET seq = 9", [])
+                .is_err()
+        );
+        assert_eq!(store.waves_of("zed@example.org").unwrap().len(), 1);
     }
 }

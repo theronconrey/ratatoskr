@@ -14,7 +14,7 @@ use std::thread;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
-use toskr_store::Store;
+use toskr_store::{ROOT_WAVELET, Store};
 use toskr_wave::{Wave, WaveError};
 
 use crate::protocol::{Frame, FrameKind};
@@ -241,7 +241,7 @@ fn open<'s>(
     // An unknown wave has no participants, so it is refused the same way as
     // one the user is not part of.
     let allowed = store
-        .is_participant(id, address)
+        .is_participant(id, ROOT_WAVELET, address)
         .map_err(|err| Refusal::Internal(err.to_string()))?;
     if !allowed {
         return Err(Refusal::Forbidden);
