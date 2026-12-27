@@ -2,23 +2,27 @@
 
 Status: proposed
 
-Owner decision, needed by goal G1.3h before the web client (G1.5) is designed.
-Background and sources are in the independent review,
-[`docs/reviews/2026-12-26-protocol-and-federation.md`](../../reviews/2026-12-26-protocol-and-federation.md).
+Owner decision, needed by goal G1.3j before the web client (G1.5) is designed.
+Background and sources are in two independent reports: the review,
+[`docs/reviews/2026-12-26-protocol-and-federation.md`](../../reviews/2026-12-26-protocol-and-federation.md),
+and the validation against Wave,
+[`docs/reviews/2026-12-26-wave-fidelity-validation.md`](../../reviews/2026-12-26-wave-fidelity-validation.md).
 
 ## What is settled
 
 On 2026-12-26 the owner said to assume Ratatoskr will federate over XMPP
 and/or Matrix at some point. Federation itself stays in a later milestone.
-Goals G1.3a to G1.3g prepare the data model for it and build none of it.
+Goals G1.3a to G1.3i prepare the data model for it and build none of it.
+They also restore Wave's wavelet: a wave is a container of wavelets, each
+with its own participants and history.
 
 ## What must be decided
 
-### 1. Who is the authority for a wave
+### 1. Who is the authority for a wavelet
 
 | Option | For | Against |
 |---|---|---|
-| **One home server per wave** | The home server decides who may read and write, and other servers accept only what it relays. This matches Wave's own design (a wavelet was hosted by one provider) and how access is enforced today. A CRDT cannot undo an operation once merged, so access has to be decided before merging, in one place. | The wave is unavailable for writing by remote participants while its home server is down. |
+| **One home server per wavelet** | The home server decides who may read and write that wavelet, and other servers accept only what it relays. This is Wave's own design: a wavelet was hosted by one provider, and the wavelets of one wave could be hosted by different providers. It matches how access is enforced today. A CRDT cannot undo an operation once merged, so access has to be decided before merging, in one place. | The wavelet is unavailable for writing by remote participants while its home server is down. |
 | **No single authority** | Any participating server can accept changes while others are unreachable. | Access rules must then be merged like data. Matrix's state resolution can reject an event after the fact, and Loro cannot remove an operation it has already merged. |
 
 ### 2. How live document data travels between servers
@@ -37,12 +41,13 @@ This can wait until federation is built.
 
 ## Recommendation
 
-One home server per wave, and a native data channel with one standard
-protocol as the control plane. Choose between Matrix and XMPP later.
+One home server per wavelet, and a native data channel with one standard
+protocol as the control plane. The validation recommended per wavelet over
+the review's per wave, to match Wave. Choose between Matrix and XMPP later.
 
 ## Decision
 
 Not yet made.
 
 When it is made: record the choice and date here, change the status line to
-`Status: decided`, and have the owner attest G1.3h's `owner` check.
+`Status: decided`, and have the owner attest G1.3j's `owner` check.
