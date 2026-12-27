@@ -16,7 +16,7 @@
 
 [meta]
 version = 1
-updated = "2026-12-26"  # goals G1.3a to G1.3j revised after the Wave fidelity validation
+updated = "2026-12-26"  # threads, read state and blip deletion added; G1.3g and G1.5 adjusted
 context = "docs/foundations.md"
 
 # ============================================================== milestones
@@ -534,7 +534,7 @@ paths = ["crates"]
 id = "G1.3g"
 milestone = "M1"
 title = "The change log keeps what was received, in a hash chain"
-outcome = "The change log stores each accepted update byte for byte as received, with its origin domain, author, engine and encoding version, and a column reserved for the origin's signature. Each entry carries a hash chained from the entry before it, starting from the wavelet's id, so that altering, removing or reordering history is detectable, as Wave's hashed versions made it. The position in the home server's log, with that hash, is the coordinate for a wavelet's history. A replay of the log still equals the live document (review finding 3, validation finding 5). Signing itself is built with federation."
+outcome = "The change log stores each accepted update byte for byte as received, with its origin domain, author, engine and encoding version, and a column reserved for the origin's signature. Each entry carries a hash chained from the entry before it, starting from the wavelet's id, so that altering, removing or reordering history is detectable, as Wave's hashed versions made it. The hash covers the whole entry (its kind, author, origin and time) and commits to a hash of the update's bytes instead of the bytes themselves, so that content could later be removed without breaking verification of the rest, which Wave's chain did not allow. The position in the home server's log, with that hash, is the coordinate for a wavelet's history. A replay of the log still equals the live document (review finding 3, validation finding 5). Signing itself is built with federation."
 review = "none"
 depends = ["G1.3a", "G1.3d", "G1.3f"]
 paths = ["crates"]
@@ -547,8 +547,14 @@ paths = ["crates"]
 
   [[goal.check]]
   id = "store-hash-chain"
-  desc = "the chain starts from the wavelet id, verifies for an untouched log, and fails to verify when an entry is altered, removed or reordered"
+  desc = "the chain starts from the wavelet id, covers each entry's kind, author, origin, time and a hash of its bytes, verifies for an untouched log, and fails to verify when any of those is altered or an entry is removed or reordered"
   run = "set -o pipefail; cargo test -p toskr-store --locked hash_chain 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "store-chain-verifies-without-content"
+  desc = "the chain can be verified from the stored hashes alone, without the update bytes"
+  run = "set -o pipefail; cargo test -p toskr-store --locked chain_verifies_without_content 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
   timeout = 1800
 
   [[goal.check]]
@@ -641,6 +647,124 @@ paths = ["crates"]
   run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
   timeout = 3600
 
+# Added 2026-12-26 after the design-reference research in
+# docs/research/design_reference_for_four_gaps.md, with the owner's approval.
+
+[[goal]]
+id = "G1.3k"
+milestone = "M1"
+title = "Threads as entities in the conversation"
+outcome = "As in Wave's conversation model, a blip contains threads and a thread contains blips; a wavelet's top-level blips form its root thread. Replying to a blip starts a new thread under it, and a blip can instead continue an existing thread, so one thread of two replies is distinct from two threads of one reply. An inline reply's anchor belongs to its thread. Thread ids are stable, so per-thread state such as collapse can refer to them. Reading a wavelet whose structure is malformed never fails as a whole, because the server does not validate the structure of what participants submit (validation finding 3, design reference section 2)."
+review = "none"
+depends = ["G1.3f"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "wave-thread-entity"
+  desc = "one thread holding two replies is distinguishable from two threads holding one reply each, and both survive replay"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked thread_entity 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "wave-continue-thread"
+  desc = "a blip can continue an existing thread or start a new one, and the order within a thread is kept"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked continue_thread 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "wave-inline-thread-anchor"
+  desc = "an inline reply's anchor belongs to its thread and follows edits to the parent blip"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked inline_thread_anchor 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "wave-malformed-structure"
+  desc = "a blip or thread with missing or unexpected parts is skipped or shown empty, and the rest of the wavelet still reads"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked malformed_structure 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+[[goal]]
+id = "G1.3l"
+milestone = "M1"
+title = "Per-blip read state in the user-data wavelet"
+outcome = "Each participant's read state for a wave is kept in their own user-data wavelet, as Wave's supplement was. A blip is unread for a participant when their read position for that blip and their read position for the whole wavelet are both behind the log position at which the blip last changed. Read positions only move forward, so two of a participant's devices cannot undo each other. A participant's own change does not make a blip unread for them. One blip, or the whole wave, can be marked read. The server can count a participant's unread blips in a wave, and no participant can see another's read state (design reference section 1)."
+review = "none"
+depends = ["G1.3d", "G1.3g", "G1.3k"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "wave-blip-last-modified"
+  desc = "each blip's last-modified log position is tracked and is the same after replay"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked blip_last_modified 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "wave-read-state"
+  desc = "the unread rule holds for a changed blip, a participant's own change, mark-one-read and mark-all-read"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked read_state 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "wave-read-position-only-moves-forward"
+  desc = "two devices writing read positions at once never lower either one"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked read_position_only_moves_forward 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "server-unread-count"
+  desc = "the server reports a participant's unread blip count for a wave, and another participant cannot open that user-data wavelet"
+  run = "set -o pipefail; cargo test -p toskr-server --locked unread_count 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+[[goal]]
+id = "G1.3m"
+milestone = "M1"
+title = "Deleting a blip"
+outcome = "A participant can delete a blip. What happens to the replies under it follows the rule the owner has chosen between Wave's specification and Wave's code, recorded in docs/roadmap/decisions/blip-deletion.md. A deletion is an ordinary change: it is logged, it appears in playback, and an inline thread's anchor is removed with its thread. An edit made concurrently with a deletion does not bring the blip back (design reference section 2)."
+review = "none"
+depends = ["G1.3k"]
+paths = ["crates", "docs/roadmap/decisions/blip-deletion.md"]
+
+  [[goal.check]]
+  id = "recorded"
+  desc = "the deletion rule is marked decided"
+  run = "grep -q '^Status: decided' docs/roadmap/decisions/blip-deletion.md"
+
+  [[goal.check]]
+  id = "wave-delete-blip"
+  desc = "deleting a blip treats its replies as the recorded rule says, removes inline anchors, and is in the log"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked delete_blip 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "wave-delete-blip-concurrent-edit"
+  desc = "an edit made on another replica before it saw the deletion does not restore the blip"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked delete_blip_concurrent_edit 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+  [[goal.check]]
+  id = "owner"
+  kind = "manual"
+  desc = "the owner confirms the deletion rule in their own words"
+
 [[goal]]
 id = "G1.3j"
 milestone = "M1"
@@ -697,9 +821,9 @@ paths = ["crates"]
 id = "G1.5"
 milestone = "M1"
 title = "Web client: wave list and rich-text editor"
-outcome = "The binary serves a web client from embedded files: navigation, a wave list with unread state, and an open wave with live rich-text editing and author indicators."
+outcome = "The binary serves a web client from embedded files: navigation, a wave list showing each wave's count of unread blips, and an open wave with threads, live rich-text editing, author indicators and unread blips marked. Reading a blip marks it read. The client shows what it can of a wavelet whose content is malformed instead of failing."
 review = "none"
-depends = ["G1.4", "G1.3j"]
+depends = ["G1.4", "G1.3j", "G1.3k", "G1.3l", "G1.3m"]
 paths = ["crates"]
 
   [[goal.check]]
@@ -710,7 +834,7 @@ paths = ["crates"]
 
   [[goal.check]]
   id = "unread-state"
-  desc = "a wave changed by someone else is unread until opened"
+  desc = "a blip changed by someone else is unread for each other participant until they read it, and the wave list count follows"
   run = "set -o pipefail; cargo test -p toskr-server --locked unread_state 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
   timeout = 1800
 
@@ -802,7 +926,7 @@ milestone = "M1"
 title = "Email notifications"
 outcome = "The toskr-mail crate tells a participant by email about changes to their waves, immediately, hourly or daily as they choose, with DKIM-signed mail, and never about a wave they have open or a change they made."
 review = "none"
-depends = ["G1.4"]
+depends = ["G1.4", "G1.3l"]
 paths = ["crates"]
 
   [[goal.check]]
@@ -909,7 +1033,7 @@ milestone = "M1"
 title = "M1 exit gate"
 outcome = "Every M1 goal is closed and a full regression sweep passes at one commit: two browsers edit one wave live with playback, and an outside participant takes part by email."
 review = "none"
-depends = ["G1.1", "G1.2", "G1.3", "G1.3a", "G1.3b", "G1.3c", "G1.3d", "G1.3e", "G1.3f", "G1.3g", "G1.3h", "G1.3i", "G1.3j", "G1.4", "G1.5", "G1.6", "G1.7", "G1.8", "G1.9", "G1.10"]
+depends = ["G1.1", "G1.2", "G1.3", "G1.3a", "G1.3b", "G1.3c", "G1.3d", "G1.3e", "G1.3f", "G1.3g", "G1.3h", "G1.3i", "G1.3j", "G1.3k", "G1.3l", "G1.3m", "G1.4", "G1.5", "G1.6", "G1.7", "G1.8", "G1.9", "G1.10"]
 paths = ["crates", "Cargo.toml", "Cargo.lock"]
 
   [[goal.check]]
@@ -1042,17 +1166,20 @@ note = "From the 2026-12-26 review: a one-day spike of the npm loro-websocket cl
 note = "From the 2026-12-26 review: signing of update envelopes by the origin server, built with federation; G1.3g reserves the columns."
 
 [[backlog]]
-note = "From the 2026-12-26 validation: read state should be per blip, kept in each participant's user-data wavelet (G1.3d), not per wave; G1.5's unread check is per wave and needs revisiting before G1.5 starts."
-
-[[backlog]]
-note = "From the 2026-12-26 validation: the blip tree has no thread entity, so one thread of two replies cannot be told from two threads of one reply."
-
-[[backlog]]
-note = "From the 2026-12-26 validation: the server merges any participant's update without validating its operations against the conversation's structure, which Wave's server did."
+note = "The server merges a participant's update without checking it against the conversation's structure. Open-source Wave checked that operations were well formed and matched the document but never enforced the conversation schema on the server (design reference section 3). Loro cannot veto on import, so checking would mean trial-applying each update on a copy."
 
 [[backlog]]
 note = "From the 2026-12-26 validation: SupaWave (github.com/vega113/supawave) is an active fork of Apache Wave and a possible reference; it is not in docs/research."
 
 [[backlog]]
-note = "Reference material on read state, threads, update validation and tamper-evident history is being gathered separately as design input; it does not set direction."
+note = "Reference material on read state, threads, update validation and tamper-evident history is in docs/research/design_reference_for_four_gaps.md. It describes how other systems work and sets no direction."
+
+[[backlog]]
+note = "Nothing in the plan or the feature checklist covers deleting a wave or erasing content. The change log is append-only; G1.3g chains hashes of content so that erasure stays possible."
+
+[[backlog]]
+note = "From the design reference: Wave's inbox counted unread blips by loading each user's read state and walking every blip. Design the wave list (G1.5) and search (G1.7) with that cost in mind."
+
+[[backlog]]
+note = "From the design reference: version-based read state lags a user's own unacknowledged edits; Wave's client worked around it with a timed re-mark. Expect the same in the web client."
 

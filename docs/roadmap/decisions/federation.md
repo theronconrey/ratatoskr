@@ -16,6 +16,11 @@ Goals G1.3a to G1.3i prepare the data model for it and build none of it.
 They also restore Wave's wavelet: a wave is a container of wavelets, each
 with its own participants and history.
 
+In Wave, a participant's user-data wavelet (read state, folders and other
+per-user data) was never federated: it stayed on that participant's own
+server wherever the rest of the wave was hosted. Ratatoskr's `user+<address>`
+wavelets follow the same rule.
+
 ## What must be decided
 
 ### 1. Who is the authority for a wavelet

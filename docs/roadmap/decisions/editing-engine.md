@@ -53,3 +53,22 @@ places no condition on Ratatoskr's code. It is listed here so that the
 licence sign-off (R.1) and the engine sign-off (R.2) are made knowing it.
 This is not legal advice.
 
+**2026-12-26, evidence to weigh at sign-off (R.2).** The federation model now
+proposed gives each wavelet one home server that orders and gates every
+change. Two sources bear on whether a CRDT is the right engine under that
+model. Both are in section 3 of
+[`docs/research/design_reference_for_four_gaps.md`](../../research/design_reference_for_four_gaps.md).
+
+- Matthew Weidner's 2024 survey of central-server collaboration calls a
+  literal CRDT or OT "likely overkill" when a server validates and orders
+  each operation, and treats them as optimisations of server reconciliation.
+- Loro's own team wrote that loading documents on the server to compare
+  versions proved too costly on their first backend, and that their
+  production service handles bytes only. Ratatoskr's hub loads every open
+  wavelet's document.
+
+What Loro still provides here: editing while offline, history and playback
+from the engine, stable anchors for inline replies, and updates that can be
+relayed between servers without transformation. A CRDT also merges and cannot
+reject, so anything that must be refused has to be refused before import.
+
