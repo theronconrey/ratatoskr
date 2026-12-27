@@ -1,6 +1,6 @@
 # Federation model
 
-Status: proposed
+Status: decided
 
 Owner decision, needed by goal G1.3j before the web client (G1.5) is designed.
 Background and sources are in two independent reports: the review,
@@ -52,7 +52,18 @@ the review's per wave, to match Wave. Choose between Matrix and XMPP later.
 
 ## Decision
 
-Not yet made.
+**2026-12-26, decided by the owner.**
 
-When it is made: record the choice and date here, change the status line to
-`Status: decided`, and have the owner attest G1.3j's `owner` check.
+1. **Each wavelet has one home server, which is its access authority.** Other
+   servers accept only what the home server relays.
+2. **Live document data travels over a native server-to-server channel, and
+   one standard protocol, Matrix or XMPP, carries identity, discovery,
+   invitations and membership.**
+
+The owner was asked whether each wavelet should have one home server as its
+access authority, and whether live document data should travel over a native
+channel with Matrix or XMPP handling identity and membership, with "yes to
+both" recommended. The owner answered: "1. Yes to both".
+
+Still open, and able to wait until federation is built: which of Matrix or
+XMPP comes first. No federation is built in milestone one.
