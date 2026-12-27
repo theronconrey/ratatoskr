@@ -848,4 +848,41 @@ mod tests {
         ));
         assert_eq!(store.changes_after("w+1", 0).unwrap().len(), 2);
     }
+
+    #[test]
+    fn missing_dependencies_are_not_swallowed() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Plan").unwrap();
+
+        // Bob makes two changes on his replica. The second builds on the first.
+        let mut bob = Document::from_snapshot(&wave.export_snapshot().unwrap()).unwrap();
+        bob.edit_blip(blip, 4, 0, " B").unwrap();
+        let first = bob.take_update().unwrap().unwrap();
+        bob.reply(blip, BOB, "Agreed").unwrap();
+        let second = bob.take_update().unwrap().unwrap();
+
+        // Only the second arrives. It must be refused, not reported as
+        // holding nothing new.
+        let before = wave.content();
+        assert!(
+            wave.apply_update(BOB, &second).is_err(),
+            "an update with missing dependencies was accepted as nothing new"
+        );
+        assert_eq!(wave.content(), before);
+        assert_eq!(store.changes_after("w+1", 0).unwrap().len(), 1);
+
+        // Nothing from the refused update was kept: when the first arrives
+        // on its own, the reply from the second does not appear with it.
+        assert!(wave.apply_update(BOB, &first).unwrap().is_some());
+        assert_eq!(wave.blip(blip).unwrap().text, "Plan B");
+        assert!(
+            wave.blips_under(Some(blip)).unwrap().is_empty(),
+            "operations from a refused update were held and applied later"
+        );
+        assert_eq!(
+            Wave::replay(&store, "w+1").unwrap().content(),
+            wave.content()
+        );
+    }
 }
