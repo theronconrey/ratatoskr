@@ -1,6 +1,6 @@
 # What deleting a blip does to its replies
 
-Status: proposed
+Status: decided
 
 Owner decision, needed by goal G1.3m. Sources are in section 2 of
 [`docs/research/design_reference_for_four_gaps.md`](../../research/design_reference_for_four_gaps.md).
@@ -27,7 +27,15 @@ Wave's specification: keep the replies and leave a placeholder.
 
 ## Decision
 
-Not yet made.
+**2026-12-26, decided by the owner: Wave's specification.**
 
-When it is made: record the choice and date here, change the status line to
-`Status: decided`, and have the owner attest G1.3m's `owner` check.
+Deleting a blip deletes the inline threads under it. If the blip has other
+replies, it stays as an empty placeholder marked deleted and those replies
+remain; otherwise it is removed. A thread left empty is removed.
+
+The owner was shown both options with this one recommended, described as
+keeping other people's replies and leaving a deleted placeholder, and
+answered: "2. Agreed".
+
+Goal G1.3m builds this. Its `owner` check is attested when that goal is
+worked, quoting this decision.
