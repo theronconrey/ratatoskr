@@ -13,7 +13,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use toskr_store::Store;
 use toskr_wave::{BlipId, Document, Wave};
 
-use crate::protocol::{ClientMessage, ErrorCode, Frame, FrameKind, ServerMessage};
+use crate::protocol::{ClientMessage, ErrorCode, Frame, FrameKind, ServerMessage, from_hex};
 
 const ADA: &str = "ada@example.org";
 const BOB: &str = "bob@example.org";
@@ -414,4 +414,61 @@ async fn bad_requests_are_refused_and_not_passed_on() {
     );
     assert!(matches!(bob.next().await, Incoming::Frame(_)));
     bob.expect_silence().await;
+}
+
+#[tokio::test]
+async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut ada_doc = ada.open(WAVE).await;
+    let mut bob_doc = bob.open(WAVE).await;
+
+    // Bob makes two changes, the second building on the first, and only the
+    // second reaches the server.
+    bob_doc.edit_blip(server.blip, 4, 0, " B").unwrap();
+    let _lost = bob_doc.take_update().unwrap().unwrap();
+    bob_doc.reply(server.blip, BOB, "Agreed").unwrap();
+    let second = bob_doc.take_update().unwrap().unwrap();
+    bob.send_update(WAVE, second).await;
+
+    // He is told what the server has, not that there was nothing new.
+    let have = match bob.next_control().await {
+        ServerMessage::MissingDependencies { wave, have } if wave == WAVE => {
+            from_hex(&have).expect("the version is hexadecimal")
+        }
+        other => panic!("expected missing-dependencies, got {other:?}"),
+    };
+    ada.expect_silence().await;
+
+    // Ada then submits a change of her own. It is logged alone: nothing of
+    // Bob's refused update was held to ride along with it.
+    ada_doc.edit_blip(server.blip, 0, 0, "The ").unwrap();
+    assert_eq!(ada.submit(WAVE, &mut ada_doc).await, Some(2));
+    {
+        let store = Store::open(&server.path).unwrap();
+        assert_eq!(store.changes_after(WAVE, 0).unwrap().len(), 2);
+        let logged = Wave::replay(&store, WAVE).unwrap();
+        assert_eq!(logged.blip(server.blip).unwrap().text, "The Plan");
+        assert!(logged.blips_under(Some(server.blip)).unwrap().is_empty());
+    }
+    bob.follow_until(&mut bob_doc, server.blip, "The Plan B")
+        .await;
+
+    // Bob answers with everything since the version he was given, and both
+    // of his changes arrive together.
+    let resent = bob_doc.updates_since(&have).unwrap();
+    bob.send_update(WAVE, resent).await;
+    assert_eq!(
+        bob.next_control().await,
+        ServerMessage::Submitted {
+            wave: WAVE.to_owned(),
+            seq: Some(3)
+        }
+    );
+    ada.follow_until(&mut ada_doc, server.blip, "The Plan B")
+        .await;
+    assert_eq!(ada_doc.blips_under(Some(server.blip)).unwrap().len(), 1);
+    assert_eq!(ada_doc.content(), bob_doc.content());
+    server.assert_log_matches(&ada_doc);
 }

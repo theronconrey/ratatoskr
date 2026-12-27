@@ -24,7 +24,7 @@ use toskr_store::Store;
 
 pub use crate::hub::Hub;
 use crate::hub::{ConnId, Refusal, Updates};
-use crate::protocol::{ClientMessage, ErrorCode, Frame, FrameKind, ServerMessage};
+use crate::protocol::{ClientMessage, ErrorCode, Frame, FrameKind, ServerMessage, to_hex};
 
 /// Serves `store` to clients connecting to `listener` until the task is
 /// dropped or the listener fails.
@@ -163,6 +163,10 @@ impl Session {
                 wave: frame.wave,
                 seq,
             }),
+            Err(Refusal::Missing(have)) => control(&ServerMessage::MissingDependencies {
+                wave: frame.wave,
+                have: to_hex(&have),
+            }),
             Err(refusal) => refused(refusal),
         }
     }
@@ -192,7 +196,11 @@ fn refused(refusal: Refusal) -> Message {
             ErrorCode::Forbidden,
             "there is no such wave, or you may not do this with it",
         ),
-        Refusal::Rejected => refuse(ErrorCode::Rejected, "the update was not accepted"),
+        // Only a submitted update can be missing dependencies, and that case
+        // is answered where the wave is known. Anywhere else it is a refusal.
+        Refusal::Rejected | Refusal::Missing(_) => {
+            refuse(ErrorCode::Rejected, "the update was not accepted")
+        }
         // Details of a server failure stay on the server, in its log.
         Refusal::Internal(reason) => {
             eprintln!("toskr-server: internal error: {reason}");

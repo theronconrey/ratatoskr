@@ -32,6 +32,9 @@ pub(crate) enum Refusal {
     Forbidden,
     /// The update is not one the document engine accepts.
     Rejected,
+    /// The update builds on changes the wave does not have. Carries the
+    /// wave's version, so the client can send everything since then.
+    Missing(Vec<u8>),
     /// The store or the hub failed.
     Internal(String),
 }
@@ -41,6 +44,7 @@ impl From<WaveError> for Refusal {
         match err {
             WaveError::NotParticipant(_) => Self::Forbidden,
             WaveError::Document(_) => Self::Rejected,
+            WaveError::MissingDependencies { have } => Self::Missing(have),
             other => Self::Internal(other.to_string()),
         }
     }

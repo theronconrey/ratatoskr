@@ -41,6 +41,12 @@ pub enum WaveError {
     UnknownBlip(String),
     /// The position is past the end of the blip's text.
     OutOfRange { position: usize, length: usize },
+    /// The update builds on changes this document does not have. Nothing
+    /// from it was kept. `have` is this document's version, as given by
+    /// [`Document::version`]: the sender can answer with
+    /// [`Document::updates_since`] that version, which will include what was
+    /// missing.
+    MissingDependencies { have: Vec<u8> },
 }
 
 impl fmt::Display for WaveError {
@@ -56,6 +62,12 @@ impl fmt::Display for WaveError {
                 f,
                 "position {position} is past the end of the text, which is {length} long"
             ),
+            Self::MissingDependencies { .. } => {
+                write!(
+                    f,
+                    "the update builds on changes this document does not have"
+                )
+            }
         }
     }
 }
@@ -127,6 +139,9 @@ pub struct Document {
     doc: LoroDoc,
     /// What the other side is known to hold already.
     synced: VersionVector,
+    /// Set if the engine buffered changes it could not apply. The document
+    /// then holds something that is not in any log and must be rebuilt.
+    tainted: bool,
 }
 
 impl Default for Document {
@@ -140,7 +155,11 @@ impl Document {
     pub fn new() -> Self {
         let doc = LoroDoc::new();
         let synced = doc.oplog_vv();
-        Self { doc, synced }
+        Self {
+            doc,
+            synced,
+            tainted: false,
+        }
     }
 
     /// A replica starting from a snapshot made by [`Document::export_snapshot`].
@@ -159,10 +178,28 @@ impl Document {
     /// Applies an update or a snapshot from another replica. Returns the
     /// changes that were new to this document, as an update that can be
     /// logged or passed on, or `None` if there were none.
+    ///
+    /// An update that builds on changes this document does not have is
+    /// refused with [`WaveError::MissingDependencies`] and nothing from it is
+    /// kept. It is never treated as holding nothing new.
     pub fn import(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         self.doc.commit();
         let before = self.doc.oplog_vv();
-        self.doc.import(bytes).map_err(document)?;
+        if lacks_dependencies(&before, bytes)? {
+            return Err(WaveError::MissingDependencies {
+                have: before.encode(),
+            });
+        }
+        let status = self.doc.import(bytes).map_err(document)?;
+        if status.pending.is_some() {
+            // The check above should make this unreachable. If the engine
+            // buffered something anyway, this document can no longer be
+            // trusted to equal its log.
+            self.tainted = true;
+            return Err(WaveError::MissingDependencies {
+                have: before.encode(),
+            });
+        }
         let after = self.doc.oplog_vv();
         // Whatever arrived from other replicas need not be sent back. Changes
         // made here and not yet taken keep waiting under this replica's own id.
@@ -180,6 +217,24 @@ impl Document {
             .export(ExportMode::updates(&before))
             .map_err(document)?;
         Ok(Some(applied))
+    }
+
+    /// This document's version, in a form to hand to
+    /// [`Document::updates_since`] on another replica.
+    pub fn version(&self) -> Vec<u8> {
+        self.doc.commit();
+        self.doc.oplog_vv().encode()
+    }
+
+    /// Every change this document holds that a replica at `version` lacks,
+    /// as one update. Unlike [`Document::take_update`], this does not change
+    /// what this document believes the other side holds.
+    pub fn updates_since(&self, version: &[u8]) -> Result<Vec<u8>> {
+        self.doc.commit();
+        let version = VersionVector::decode(version).map_err(document)?;
+        self.doc
+            .export(ExportMode::updates(&version))
+            .map_err(document)
     }
 
     /// The changes made here since the last call, as an update for the other
@@ -354,6 +409,28 @@ impl Document {
     }
 }
 
+/// Whether the update in `bytes` builds on changes that a document at version
+/// `have` lacks. Read from the update's header, without applying anything.
+fn lacks_dependencies(have: &VersionVector, bytes: &[u8]) -> Result<bool> {
+    let meta = LoroDoc::decode_import_blob_meta(bytes, true).map_err(document)?;
+    if meta.mode.is_snapshot() {
+        // A snapshot carries its whole history.
+        return Ok(false);
+    }
+    let held = |peer: &loro::PeerID| have.get(peer).copied().unwrap_or(0);
+    // A writer's changes must continue from where this document has them.
+    let gap = meta
+        .partial_start_vv
+        .iter()
+        .any(|(peer, start)| held(peer) < *start);
+    // Changes the update names as its predecessors, outside itself.
+    let absent = meta
+        .start_frontiers
+        .iter()
+        .any(|id| held(&id.peer) <= id.counter);
+    Ok(gap || absent)
+}
+
 /// An open wave: its document, bound to the store that holds its change log
 /// and its participant list.
 pub struct Wave<'s> {
@@ -490,8 +567,19 @@ impl<'s> Wave<'s> {
         let author = self.require_participant(author)?;
         // The log records what was actually applied, not the bytes received,
         // so a replay of the log always equals this document.
-        let Some(applied) = self.document.import(bytes)? else {
-            return Ok(None);
+        let applied = match self.document.import(bytes) {
+            Ok(Some(applied)) => applied,
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                if self.document.tainted {
+                    // Drop whatever the engine buffered by rebuilding the
+                    // document from the log.
+                    let rebuilt = Self::open(self.store, &self.id)?;
+                    self.document = rebuilt.document;
+                    self.seq = rebuilt.seq;
+                }
+                return Err(err);
+            }
         };
         let seq = self.append(&applied, &author)?;
         Ok(Some((seq, applied)))
@@ -865,10 +953,12 @@ mod tests {
         // Only the second arrives. It must be refused, not reported as
         // holding nothing new.
         let before = wave.content();
-        assert!(
-            wave.apply_update(BOB, &second).is_err(),
-            "an update with missing dependencies was accepted as nothing new"
-        );
+        let have = match wave.apply_update(BOB, &second) {
+            Err(WaveError::MissingDependencies { have }) => have,
+            Ok(_) => panic!("an update with missing dependencies was accepted as nothing new"),
+            Err(other) => panic!("expected MissingDependencies, got {other}"),
+        };
+        assert_eq!(have, wave.document.version());
         assert_eq!(wave.content(), before);
         assert_eq!(store.changes_after("w+1", 0).unwrap().len(), 1);
 
@@ -884,5 +974,54 @@ mod tests {
             Wave::replay(&store, "w+1").unwrap().content(),
             wave.content()
         );
+
+        // Told what the wave had, Bob sends everything since then, and the
+        // refused change arrives with what it builds on.
+        let resent = bob.updates_since(&have).unwrap();
+        assert!(wave.apply_update(BOB, &resent).unwrap().is_some());
+        assert_eq!(wave.blips_under(Some(blip)).unwrap().len(), 1);
+        assert_eq!(wave.content(), bob.content());
+        assert_eq!(
+            Wave::replay(&store, "w+1").unwrap().content(),
+            wave.content()
+        );
+    }
+
+    #[test]
+    fn missing_dependencies_do_not_arise_in_ordinary_use() {
+        // Snapshots, updates in order, repeats and concurrent work from two
+        // replicas all import without being mistaken for a gap.
+        let mut ada = Document::new();
+        let blip = ada.add_blip(ADA, "Plan").unwrap();
+        let mut bob = Document::from_snapshot(&ada.export_snapshot().unwrap()).unwrap();
+        ada.take_update().unwrap();
+
+        ada.edit_blip(blip, 4, 0, " A").unwrap();
+        let one = ada.take_update().unwrap().unwrap();
+        ada.edit_blip(blip, 6, 0, "!").unwrap();
+        let two = ada.take_update().unwrap().unwrap();
+        bob.edit_blip(blip, 0, 0, "Our ").unwrap();
+
+        assert!(bob.import(&one).unwrap().is_some());
+        assert!(bob.import(&one).unwrap().is_none());
+        assert!(bob.import(&two).unwrap().is_some());
+        let from_bob = bob.take_update().unwrap().unwrap();
+        assert!(ada.import(&from_bob).unwrap().is_some());
+        assert_eq!(ada.content(), bob.content());
+
+        // Out of order, the later one is refused and the document is unchanged.
+        let mut late =
+            Document::from_snapshot(&Document::new().export_snapshot().unwrap()).unwrap();
+        assert!(matches!(
+            late.import(&two),
+            Err(WaveError::MissingDependencies { .. })
+        ));
+        assert!(late.blips_under(None).unwrap().is_empty());
+        assert!(
+            late.import(&ada.updates_since(&late.version()).unwrap())
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(late.content(), ada.content());
     }
 }

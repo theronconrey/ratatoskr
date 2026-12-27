@@ -16,6 +16,11 @@
 //! then on sends an update frame whenever another participant changes that
 //! wave. A client submits its own changes as update frames and gets
 //! `submitted` back for each.
+//!
+//! An update that builds on changes the server does not have is refused with
+//! `missing-dependencies`, which carries the server's version of the wave.
+//! The client answers with one update holding everything since that version.
+//! The server keeps nothing from the refused update.
 
 use serde::{Deserialize, Serialize};
 
@@ -42,8 +47,35 @@ pub enum ServerMessage {
     /// An update frame was applied. `seq` is its position in the change log,
     /// or absent if the update held nothing the server did not already have.
     Submitted { wave: String, seq: Option<u64> },
+    /// An update frame was refused because it builds on changes the server
+    /// does not have, and nothing from it was kept. `have` is the server's
+    /// version of the wave in hexadecimal (see [`to_hex`]); the client should
+    /// send one update holding everything since that version.
+    MissingDependencies { wave: String, have: String },
     /// The last request was refused.
     Error { code: ErrorCode, message: String },
+}
+
+/// Bytes as lower-case hexadecimal, for carrying a version in JSON.
+pub fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// The bytes that [`to_hex`] encoded, or `None` if `hex` is not valid.
+pub fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
+        .collect()
 }
 
 /// Why a request was refused.
@@ -154,6 +186,16 @@ mod tests {
             payload: Vec::new(),
         };
         assert_eq!(long.encode(), None);
+    }
+
+    #[test]
+    fn hex_round_trips_and_refuses_rubbish() {
+        assert_eq!(to_hex(&[0, 1, 0xab, 0xff]), "0001abff");
+        assert_eq!(from_hex("0001abff"), Some(vec![0, 1, 0xab, 0xff]));
+        assert_eq!(from_hex(""), Some(Vec::new()));
+        assert_eq!(from_hex("abc"), None);
+        assert_eq!(from_hex("zz"), None);
+        assert_eq!(from_hex("é0"), None);
     }
 
     #[test]
