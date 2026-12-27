@@ -13,12 +13,23 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::Argon2;
-use argon2::password_hash::rand_core::OsRng;
+use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
+
+/// The longest wave id the server generates, in bytes. Short enough to fit
+/// the room and identifier limits of the protocols a wave may later be
+/// shared over.
+pub const MAX_WAVE_ID_BYTES: usize = 120;
+
+/// The longest domain a server can be given, so that its wave ids fit.
+const MAX_DOMAIN_BYTES: usize = 96;
+
+/// Random bytes in a wave id, written as hexadecimal.
+const WAVE_ID_RANDOM_BYTES: usize = 10;
 
 const SCHEMA_V1: &str = "
 BEGIN;
@@ -75,9 +86,64 @@ PRAGMA user_version = 2;
 COMMIT;
 ";
 
-/// One step per schema version: `MIGRATIONS[n]` takes a store from version
-/// `n` to `n + 1`. Released steps are never edited, only added to.
-const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [SCHEMA_V1, SCHEMA_V2];
+/// The triggers that make the change log append-only, for steps that have to
+/// lift them briefly.
+const CHANGE_LOG_TRIGGERS: &str = "
+CREATE TRIGGER wave_change_no_update BEFORE UPDATE ON wave_change
+BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
+CREATE TRIGGER wave_change_no_delete BEFORE DELETE ON wave_change
+BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
+";
+
+/// The steps that are plain SQL: `SQL_MIGRATIONS[n]` takes a store from
+/// version `n` to `n + 1`. Released steps are never edited, only added to.
+/// Later steps need the server's domain and are functions; see
+/// [`Store::prepare`].
+const SQL_MIGRATIONS: [&str; 2] = [SCHEMA_V1, SCHEMA_V2];
+
+/// Version 3: the store knows its server's domain, wave ids are scoped to a
+/// domain, a wave records its home domain, and a wave's creator no longer has
+/// to be a local account. Waves created before this get the server's domain
+/// in front of their id and as their home.
+fn migrate_to_v3(conn: &Connection, domain: &str) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE server (
+             only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
+             domain   TEXT NOT NULL
+         ) STRICT;
+         CREATE TABLE wave_v3 (
+             id         TEXT PRIMARY KEY,
+             title      TEXT NOT NULL,
+             creator    TEXT NOT NULL,
+             home       TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL
+         ) STRICT;
+         DROP TRIGGER wave_change_no_update;
+         DROP TRIGGER wave_change_no_delete;",
+    )?;
+    tx.execute(
+        "INSERT INTO server (only_row, domain) VALUES (1, ?1)",
+        params![domain],
+    )?;
+    tx.execute(
+        "INSERT INTO wave_v3 (id, title, creator, home, created_at, updated_at)
+         SELECT ?1 || '/' || id, title, creator, ?1, created_at, updated_at FROM wave",
+        params![domain],
+    )?;
+    for table in ["wave_participant", "wave_change", "wave_snapshot"] {
+        tx.execute(
+            &format!("UPDATE {table} SET wave_id = ?1 || '/' || wave_id"),
+            params![domain],
+        )?;
+    }
+    tx.execute_batch("DROP TABLE wave; ALTER TABLE wave_v3 RENAME TO wave;")?;
+    tx.execute_batch(CHANGE_LOG_TRIGGERS)?;
+    tx.execute_batch("PRAGMA user_version = 3;")?;
+    tx.commit()?;
+    Ok(())
+}
 
 /// Why a store operation failed.
 #[derive(Debug)]
@@ -88,10 +154,14 @@ pub enum StoreError {
     NewerSchema { found: u32, supported: u32 },
     /// The address is not of the form `local@domain`.
     InvalidAddress(String),
+    /// The server's domain is not a valid host name, or is too long.
+    InvalidDomain(String),
+    /// The store belongs to a server with another domain.
+    DomainMismatch { stored: String, given: String },
+    /// A migration left the store inconsistent.
+    Inconsistent(String),
     /// An account with this address already exists.
     AccountExists(String),
-    /// No account has this address.
-    UnknownAccount(String),
     /// A wave with this id already exists.
     WaveExists(String),
     /// No wave has this id.
@@ -110,7 +180,12 @@ impl fmt::Display for StoreError {
             ),
             Self::InvalidAddress(address) => write!(f, "'{address}' is not a valid address"),
             Self::AccountExists(address) => write!(f, "an account for {address} already exists"),
-            Self::UnknownAccount(address) => write!(f, "there is no account for {address}"),
+            Self::InvalidDomain(domain) => write!(f, "'{domain}' is not a usable server domain"),
+            Self::DomainMismatch { stored, given } => write!(
+                f,
+                "the store belongs to the server {stored}, but this server is {given}"
+            ),
+            Self::Inconsistent(what) => write!(f, "the store is inconsistent: {what}"),
             Self::WaveExists(id) => write!(f, "a wave with id {id} already exists"),
             Self::UnknownWave(id) => write!(f, "there is no wave with id {id}"),
             Self::PasswordHash(reason) => write!(f, "password hashing failed: {reason}"),
@@ -153,6 +228,9 @@ pub struct WaveMeta {
     pub title: String,
     /// Address of the account that created the wave.
     pub creator: String,
+    /// The domain of the server that hosts the wave and decides who may
+    /// take part in it.
+    pub home: String,
     /// Seconds since the Unix epoch.
     pub created_at: i64,
     /// Seconds since the Unix epoch.
@@ -171,21 +249,24 @@ pub struct Change {
 /// An open store.
 pub struct Store {
     conn: Connection,
+    domain: String,
 }
 
 impl Store {
-    /// Opens the store at `path`, creating it if it does not exist.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::prepare(Connection::open(path)?)
+    /// Opens the store at `path` for the server whose domain is `domain`,
+    /// creating it if it does not exist. A store is bound to the domain it
+    /// was first opened with and refuses any other.
+    pub fn open(path: impl AsRef<Path>, domain: &str) -> Result<Self> {
+        Self::prepare(Connection::open(path)?, domain)
     }
 
     /// Opens a store that lives only in memory, for tests and trials.
-    pub fn open_in_memory() -> Result<Self> {
-        Self::prepare(Connection::open_in_memory()?)
+    pub fn open_in_memory(domain: &str) -> Result<Self> {
+        Self::prepare(Connection::open_in_memory()?, domain)
     }
 
-    fn prepare(conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "foreign_keys", true)?;
+    fn prepare(conn: Connection, domain: &str) -> Result<Self> {
+        let domain = normalize_domain(domain)?;
         let found = read_schema_version(&conn)?;
         if found > SCHEMA_VERSION {
             return Err(StoreError::NewerSchema {
@@ -193,10 +274,43 @@ impl Store {
                 supported: SCHEMA_VERSION,
             });
         }
-        for step in MIGRATIONS.iter().skip(found as usize) {
-            conn.execute_batch(step)?;
+        if found < SCHEMA_VERSION {
+            // Some steps rebuild tables, which SQLite allows only while
+            // foreign keys are not enforced. They are checked afterwards.
+            conn.pragma_update(None, "foreign_keys", false)?;
+            for step in SQL_MIGRATIONS.iter().skip(found as usize) {
+                conn.execute_batch(step)?;
+            }
+            if found < 3 {
+                migrate_to_v3(&conn, &domain)?;
+            }
+            let broken: Option<String> = conn
+                .query_row(
+                    "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(table) = broken {
+                return Err(StoreError::Inconsistent(format!(
+                    "rows in {table} refer to something that does not exist"
+                )));
+            }
         }
-        Ok(Self { conn })
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let stored: String = conn.query_row("SELECT domain FROM server", [], |row| row.get(0))?;
+        if stored != domain {
+            return Err(StoreError::DomainMismatch {
+                stored,
+                given: domain,
+            });
+        }
+        Ok(Self { conn, domain })
+    }
+
+    /// The domain of the server this store belongs to.
+    pub fn domain(&self) -> &str {
+        &self.domain
     }
 
     /// The schema version recorded in the file.
@@ -275,35 +389,41 @@ impl Store {
             .is_ok())
     }
 
-    /// Records a new wave created by an existing account.
-    pub fn create_wave(&self, id: &str, title: &str, creator: &str) -> Result<WaveMeta> {
+    /// Records a new wave hosted by this server. The id is generated here,
+    /// in Wave's form `<domain>/w+<random>`; callers cannot choose it. The
+    /// creator is an address and need not be an account on this server.
+    pub fn create_wave(&self, title: &str, creator: &str) -> Result<WaveMeta> {
         let creator = normalize_address(creator)?;
-        if self.account(&creator)?.is_none() {
-            return Err(StoreError::UnknownAccount(creator));
-        }
-        if self.wave(id)?.is_some() {
-            return Err(StoreError::WaveExists(id.to_owned()));
-        }
         let created_at = now();
-        let wave = WaveMeta {
-            id: id.to_owned(),
-            title: title.to_owned(),
-            creator,
-            created_at,
-            updated_at: created_at,
-        };
-        self.conn.execute(
-            "INSERT INTO wave (id, title, creator, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                wave.id,
-                wave.title,
-                wave.creator,
-                wave.created_at,
-                wave.updated_at
-            ],
-        )?;
-        Ok(wave)
+        // A clash between random ids is not expected in the life of a
+        // server; a few attempts make it a clean error if it ever happens.
+        for _ in 0..4 {
+            let wave = WaveMeta {
+                id: format!("{}/w+{}", self.domain, random_token()),
+                title: title.to_owned(),
+                creator: creator.clone(),
+                home: self.domain.clone(),
+                created_at,
+                updated_at: created_at,
+            };
+            if self.wave(&wave.id)?.is_some() {
+                continue;
+            }
+            self.conn.execute(
+                "INSERT INTO wave (id, title, creator, home, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    wave.id,
+                    wave.title,
+                    wave.creator,
+                    wave.home,
+                    wave.created_at,
+                    wave.updated_at
+                ],
+            )?;
+            return Ok(wave);
+        }
+        Err(StoreError::WaveExists(format!("{}/w+…", self.domain)))
     }
 
     /// Looks up a wave's metadata by id.
@@ -311,20 +431,26 @@ impl Store {
         let wave = self
             .conn
             .query_row(
-                "SELECT id, title, creator, created_at, updated_at FROM wave WHERE id = ?1",
+                "SELECT id, title, creator, home, created_at, updated_at FROM wave
+                 WHERE id = ?1",
                 params![id],
-                |row| {
-                    Ok(WaveMeta {
-                        id: row.get(0)?,
-                        title: row.get(1)?,
-                        creator: row.get(2)?,
-                        created_at: row.get(3)?,
-                        updated_at: row.get(4)?,
-                    })
-                },
+                wave_from_row,
             )
             .optional()?;
         Ok(wave)
+    }
+
+    /// The waves `address` is a participant of, most recently changed first.
+    pub fn waves_of(&self, address: &str) -> Result<Vec<WaveMeta>> {
+        let address = normalize_address(address)?;
+        let mut query = self.conn.prepare(
+            "SELECT w.id, w.title, w.creator, w.home, w.created_at, w.updated_at
+             FROM wave w JOIN wave_participant p ON p.wave_id = w.id
+             WHERE p.address = ?1
+             ORDER BY w.updated_at DESC, w.id",
+        )?;
+        let rows = query.query_map(params![address], wave_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<WaveMeta>>>()?)
     }
 
     /// Changes a wave's title and marks it as updated now.
@@ -460,6 +586,50 @@ fn seq_to_sql(seq: u64) -> i64 {
     i64::try_from(seq).unwrap_or(i64::MAX)
 }
 
+fn wave_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WaveMeta> {
+    Ok(WaveMeta {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        creator: row.get(2)?,
+        home: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
+/// The random part of an id, as lower-case hexadecimal.
+fn random_token() -> String {
+    use std::fmt::Write;
+    let mut bytes = [0_u8; WAVE_ID_RANDOM_BYTES];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().fold(String::new(), |mut token, byte| {
+        let _ = write!(token, "{byte:02x}");
+        token
+    })
+}
+
+/// Trims and lower-cases a server domain and checks that it is a host name:
+/// dot-separated labels of letters, digits and hyphens. Names in other
+/// scripts are given in their ASCII (punycode) form.
+fn normalize_domain(domain: &str) -> Result<String> {
+    let normalized = domain.trim().to_ascii_lowercase();
+    let label_ok = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    };
+    if normalized.is_empty()
+        || normalized.len() > MAX_DOMAIN_BYTES
+        || !normalized.split('.').all(label_ok)
+    {
+        return Err(StoreError::InvalidDomain(domain.to_owned()));
+    }
+    Ok(normalized)
+}
+
 fn read_schema_version(conn: &Connection) -> Result<u32> {
     Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
@@ -502,6 +672,8 @@ mod tests {
 
     use super::*;
 
+    const DOMAIN: &str = "example.org";
+
     /// A store file in the temporary directory, removed when dropped.
     struct TempStore(PathBuf);
 
@@ -520,7 +692,7 @@ mod tests {
         }
 
         fn open(&self) -> Result<Store> {
-            Store::open(&self.0)
+            Store::open(&self.0, DOMAIN)
         }
     }
 
@@ -531,7 +703,7 @@ mod tests {
     }
 
     fn store_with_account() -> Store {
-        let store = Store::open_in_memory().unwrap();
+        let store = Store::open_in_memory(DOMAIN).unwrap();
         store
             .create_account("ada@example.org", "Ada", "correct horse")
             .unwrap();
@@ -574,7 +746,7 @@ mod tests {
 
     #[test]
     fn account_round_trip() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Store::open_in_memory(DOMAIN).unwrap();
         let created = store
             .create_account("  Ada@Example.ORG ", " Ada Lovelace ", "correct horse")
             .unwrap();
@@ -645,19 +817,20 @@ mod tests {
             store
                 .create_account("ada@example.org", "Ada", "correct horse")
                 .unwrap();
-            let wave = store
-                .create_wave("w+1", "Trip plan", "Ada@example.org")
-                .unwrap();
+            let wave = store.create_wave("Trip plan", "Ada@example.org").unwrap();
             assert_eq!(wave.creator, "ada@example.org");
+            assert_eq!(wave.home, DOMAIN);
             assert_eq!(wave.created_at, wave.updated_at);
             wave
         };
 
         let store = file.open().unwrap();
-        assert_eq!(store.wave("w+1").unwrap(), Some(created.clone()));
-        assert_eq!(store.wave("w+2").unwrap(), None);
+        assert_eq!(store.wave(&created.id).unwrap(), Some(created.clone()));
+        assert_eq!(store.wave("example.org/w+none").unwrap(), None);
 
-        let renamed = store.set_wave_title("w+1", "Trip plan, final").unwrap();
+        let renamed = store
+            .set_wave_title(&created.id, "Trip plan, final")
+            .unwrap();
         assert_eq!(renamed.title, "Trip plan, final");
         assert!(renamed.updated_at >= created.updated_at);
         assert_eq!(renamed.created_at, created.created_at);
@@ -682,54 +855,222 @@ mod tests {
         }
         let store = file.open().unwrap();
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(store.wave("w+1").unwrap().unwrap().title, "Old");
-        assert!(store.add_participant("w+1", "ada@example.org").unwrap());
+        assert_eq!(store.wave("example.org/w+1").unwrap().unwrap().title, "Old");
+        assert!(
+            store
+                .add_participant("example.org/w+1", "ada@example.org")
+                .unwrap()
+        );
     }
 
-    fn store_with_wave() -> Store {
-        let store = store_with_account();
-        store
-            .create_wave("w+1", "Trip plan", "ada@example.org")
+    #[test]
+    fn schema_version_two_is_migrated_and_keeps_its_data() {
+        let file = TempStore::new();
+        {
+            let conn = Connection::open(&file.0).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(
+                "INSERT INTO account VALUES ('ada@example.org', 'Ada', 'x', 1);
+                 INSERT INTO wave VALUES ('w+1', 'Old', 'ada@example.org', 1, 2);
+                 INSERT INTO wave_participant VALUES ('w+1', 'ada@example.org', 1);
+                 INSERT INTO wave_participant VALUES ('w+1', 'bob@elsewhere.example', 2);
+                 INSERT INTO wave_change VALUES ('w+1', 1, x'6f6e65', 'ada@example.org', 1);
+                 INSERT INTO wave_change VALUES ('w+1', 2, x'74776f', NULL, 2);
+                 INSERT INTO wave_snapshot VALUES ('w+1', 1, x'736e6170', 1);",
+            )
             .unwrap();
-        store
+        }
+        let store = file.open().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(store.domain(), DOMAIN);
+
+        // The old id now carries the server's domain, and everything that
+        // belonged to the wave is found under it.
+        assert_eq!(store.wave("w+1").unwrap(), None);
+        let id = "example.org/w+1";
+        let wave = store.wave(id).unwrap().unwrap();
+        assert_eq!((wave.title.as_str(), wave.home.as_str()), ("Old", DOMAIN));
+        assert_eq!((wave.created_at, wave.updated_at), (1, 2));
+        assert_eq!(
+            store.participants(id).unwrap(),
+            ["ada@example.org", "bob@elsewhere.example"]
+        );
+        let changes = store.changes_after(id, 0).unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[1].bytes, b"two");
+        assert_eq!(store.latest_snapshot(id).unwrap().unwrap().bytes, b"snap");
+
+        // The log is still append-only and still grows from where it was.
+        assert!(store.conn.execute("DELETE FROM wave_change", []).is_err());
+        assert_eq!(store.append_change(id, b"three", None).unwrap(), 3);
+        drop(store);
+        assert_eq!(
+            file.open().unwrap().schema_version().unwrap(),
+            SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn server_domain_is_recorded_once_and_another_is_refused() {
+        let file = TempStore::new();
+        assert_eq!(
+            Store::open(&file.0, " Example.ORG ").unwrap().domain(),
+            "example.org"
+        );
+        // The same domain opens the store again, however it is written.
+        assert_eq!(
+            Store::open(&file.0, "EXAMPLE.org").unwrap().domain(),
+            "example.org"
+        );
+        match Store::open(&file.0, "other.example") {
+            Err(StoreError::DomainMismatch { stored, given }) => {
+                assert_eq!(stored, "example.org");
+                assert_eq!(given, "other.example");
+            }
+            Err(other) => panic!("expected DomainMismatch, got {other}"),
+            Ok(_) => panic!("a store was opened under another server's domain"),
+        }
+    }
+
+    #[test]
+    fn server_domain_must_be_a_host_name() {
+        for bad in [
+            "",
+            " ",
+            "exa mple.org",
+            "example..org",
+            ".example.org",
+            "-example.org",
+            "example-.org",
+            "exämple.org",
+            "example.org/path",
+            "user@example.org",
+        ] {
+            assert!(
+                matches!(
+                    Store::open_in_memory(bad),
+                    Err(StoreError::InvalidDomain(_))
+                ),
+                "accepted {bad:?}"
+            );
+        }
+        let longest = format!("{}.example", "a".repeat(63));
+        assert!(Store::open_in_memory(&longest).is_ok());
+        let too_long = ["a".repeat(60), "b".repeat(60)].join(".");
+        assert!(matches!(
+            Store::open_in_memory(&too_long),
+            Err(StoreError::InvalidDomain(_))
+        ));
+        assert!(Store::open_in_memory("localhost").is_ok());
+    }
+
+    #[test]
+    fn wave_id_is_generated_in_waves_form() {
+        let store = store_with_account();
+        let first = store.create_wave("One", "ada@example.org").unwrap();
+        let second = store.create_wave("Two", "ada@example.org").unwrap();
+        assert_ne!(first.id, second.id);
+        for wave in [&first, &second] {
+            let random = wave
+                .id
+                .strip_prefix("example.org/w+")
+                .unwrap_or_else(|| panic!("unexpected id {}", wave.id));
+            assert_eq!(random.len(), 20);
+            assert!(random.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        }
+
+        // The creator need not have an account here.
+        let remote = store.create_wave("Three", "zed@elsewhere.example").unwrap();
+        assert_eq!(remote.creator, "zed@elsewhere.example");
+        assert!(matches!(
+            store.create_wave("Four", "not an address"),
+            Err(StoreError::InvalidAddress(_))
+        ));
+    }
+
+    #[test]
+    fn wave_id_fits_the_limit_under_the_longest_domain() {
+        let labels = ["a".repeat(63), "b".repeat(32)];
+        let domain = labels.join(".");
+        assert_eq!(domain.len(), MAX_DOMAIN_BYTES);
+        let store = Store::open_in_memory(&domain).unwrap();
+        let wave = store.create_wave("Long", "ada@example.org").unwrap();
+        assert!(
+            wave.id.len() <= MAX_WAVE_ID_BYTES,
+            "{} bytes",
+            wave.id.len()
+        );
+        assert_eq!(wave.home, domain);
+    }
+
+    #[test]
+    fn waves_of_lists_only_a_participants_waves() {
+        let store = store_with_account();
+        let one = store.create_wave("One", "ada@example.org").unwrap();
+        let two = store.create_wave("Two", "ada@example.org").unwrap();
+        store.add_participant(&one.id, "ada@example.org").unwrap();
+        store.add_participant(&two.id, "bob@example.org").unwrap();
+        store.add_participant(&two.id, "ada@example.org").unwrap();
+
+        let mut mine: Vec<String> = store
+            .waves_of("Ada@example.org")
+            .unwrap()
+            .into_iter()
+            .map(|wave| wave.id)
+            .collect();
+        mine.sort();
+        let mut both = vec![one.id.clone(), two.id.clone()];
+        both.sort();
+        assert_eq!(mine, both);
+        let bobs = store.waves_of("bob@example.org").unwrap();
+        assert_eq!(bobs.len(), 1);
+        assert_eq!(bobs[0].id, two.id);
+        assert!(store.waves_of("eve@example.org").unwrap().is_empty());
+    }
+
+    fn store_with_wave() -> (Store, String) {
+        let store = store_with_account();
+        let wave = store.create_wave("Trip plan", "ada@example.org").unwrap();
+        (store, wave.id)
     }
 
     #[test]
     fn participants_are_listed_in_the_order_added() {
-        let store = store_with_wave();
-        assert!(store.add_participant("w+1", "Zed@Example.org").unwrap());
-        assert!(store.add_participant("w+1", "ada@example.org").unwrap());
-        assert!(!store.add_participant("w+1", "zed@example.org").unwrap());
+        let (store, w) = store_with_wave();
+        assert!(store.add_participant(&w, "Zed@Example.org").unwrap());
+        assert!(store.add_participant(&w, "ada@example.org").unwrap());
+        assert!(!store.add_participant(&w, "zed@example.org").unwrap());
         assert_eq!(
-            store.participants("w+1").unwrap(),
+            store.participants(&w).unwrap(),
             ["zed@example.org", "ada@example.org"]
         );
-        assert!(store.is_participant("w+1", "ZED@example.org").unwrap());
-        assert!(!store.is_participant("w+1", "eve@example.org").unwrap());
+        assert!(store.is_participant(&w, "ZED@example.org").unwrap());
+        assert!(!store.is_participant(&w, "eve@example.org").unwrap());
         assert!(matches!(
-            store.add_participant("w+9", "ada@example.org"),
+            store.add_participant("example.org/w+none", "ada@example.org"),
             Err(StoreError::UnknownWave(_))
         ));
     }
 
     #[test]
     fn change_log_is_ordered_and_append_only() {
-        let store = store_with_wave();
-        assert_eq!(store.append_change("w+1", b"one", None).unwrap(), 1);
+        let (store, w) = store_with_wave();
+        assert_eq!(store.append_change(&w, b"one", None).unwrap(), 1);
         assert_eq!(
             store
-                .append_change("w+1", b"two", Some("Ada@example.org"))
+                .append_change(&w, b"two", Some("Ada@example.org"))
                 .unwrap(),
             2
         );
-        let all = store.changes_after("w+1", 0).unwrap();
+        let all = store.changes_after(&w, 0).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(
             (all[0].seq, all[0].bytes.as_slice()),
             (1, b"one".as_slice())
         );
-        assert_eq!(store.changes_after("w+1", 1).unwrap(), [all[1].clone()]);
-        assert!(store.changes_after("w+1", 2).unwrap().is_empty());
+        assert_eq!(store.changes_after(&w, 1).unwrap(), [all[1].clone()]);
+        assert!(store.changes_after(&w, 2).unwrap().is_empty());
 
         // The database itself refuses to rewrite history.
         assert!(
@@ -739,20 +1080,20 @@ mod tests {
                 .is_err()
         );
         assert!(store.conn.execute("DELETE FROM wave_change", []).is_err());
-        assert_eq!(store.changes_after("w+1", 0).unwrap(), all);
+        assert_eq!(store.changes_after(&w, 0).unwrap(), all);
         assert!(matches!(
-            store.append_change("w+9", b"x", None),
+            store.append_change("example.org/w+none", b"x", None),
             Err(StoreError::UnknownWave(_))
         ));
     }
 
     #[test]
     fn snapshot_latest_is_returned() {
-        let store = store_with_wave();
-        assert_eq!(store.latest_snapshot("w+1").unwrap(), None);
-        store.save_snapshot("w+1", 2, b"at two").unwrap();
-        store.save_snapshot("w+1", 5, b"at five").unwrap();
-        let latest = store.latest_snapshot("w+1").unwrap().unwrap();
+        let (store, w) = store_with_wave();
+        assert_eq!(store.latest_snapshot(&w).unwrap(), None);
+        store.save_snapshot(&w, 2, b"at two").unwrap();
+        store.save_snapshot(&w, 5, b"at five").unwrap();
+        let latest = store.latest_snapshot(&w).unwrap().unwrap();
         assert_eq!(
             (latest.seq, latest.bytes.as_slice()),
             (5, b"at five".as_slice())
@@ -760,21 +1101,10 @@ mod tests {
     }
 
     #[test]
-    fn wave_metadata_round_trip_refuses_unknown_creators_and_duplicates() {
+    fn wave_metadata_round_trip_refuses_unknown_waves() {
         let store = store_with_account();
         assert!(matches!(
-            store.create_wave("w+1", "Orphan", "nobody@example.org"),
-            Err(StoreError::UnknownAccount(_))
-        ));
-        store
-            .create_wave("w+1", "First", "ada@example.org")
-            .unwrap();
-        assert!(matches!(
-            store.create_wave("w+1", "Second", "ada@example.org"),
-            Err(StoreError::WaveExists(_))
-        ));
-        assert!(matches!(
-            store.set_wave_title("w+9", "Missing"),
+            store.set_wave_title("example.org/w+none", "Missing"),
             Err(StoreError::UnknownWave(_))
         ));
     }

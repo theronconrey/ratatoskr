@@ -19,13 +19,15 @@ const ADA: &str = "ada@example.org";
 const BOB: &str = "bob@example.org";
 const EVE: &str = "eve@example.org";
 const PASSWORD: &str = "correct horse";
-const WAVE: &str = "w+1";
+const DOMAIN: &str = "example.org";
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// A running server over a store file that is removed afterwards.
 struct TestServer {
     address: SocketAddr,
     path: PathBuf,
+    /// The id of the wave the tests work in.
+    wave: String,
     /// The blip the wave starts with, holding the text "Plan".
     blip: BlipId,
     task: tokio::task::JoinHandle<()>,
@@ -44,14 +46,15 @@ impl TestServer {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos())
         ));
-        let store = Store::open(&path).unwrap();
+        let store = Store::open(&path, DOMAIN).unwrap();
         for (address, name) in [(ADA, "Ada"), (BOB, "Bob"), (EVE, "Eve")] {
             store.create_account(address, name, PASSWORD).unwrap();
         }
-        let blip = {
-            let mut wave = Wave::create(&store, WAVE, "Trip plan", ADA).unwrap();
+        let (wave, blip) = {
+            let mut wave = Wave::create(&store, "Trip plan", ADA).unwrap();
             wave.add_participant(BOB).unwrap();
-            wave.add_blip(ADA, "Plan").unwrap()
+            let blip = wave.add_blip(ADA, "Plan").unwrap();
+            (wave.id().to_owned(), blip)
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -62,16 +65,22 @@ impl TestServer {
         Self {
             address,
             path,
+            wave,
             blip,
             task,
         }
     }
 
+    /// A second connection to the server's store file.
+    fn store(&self) -> Store {
+        Store::open(&self.path, DOMAIN).unwrap()
+    }
+
     /// Asserts that a fresh replay of the wave's change log, read through a
     /// second connection to the same store file, equals `document`.
     fn assert_log_matches(&self, document: &Document) {
-        let store = Store::open(&self.path).unwrap();
-        let replayed = Wave::replay(&store, WAVE).unwrap();
+        let store = self.store();
+        let replayed = Wave::replay(&store, &self.wave).unwrap();
         assert_eq!(replayed.content(), document.content());
     }
 }
@@ -234,16 +243,16 @@ async fn two_clients_converge() {
     let server = TestServer::start().await;
     let mut ada = Client::signed_in(&server, ADA).await;
     let mut bob = Client::signed_in(&server, BOB).await;
-    let mut ada_doc = ada.open(WAVE).await;
-    let mut bob_doc = bob.open(WAVE).await;
+    let mut ada_doc = ada.open(&server.wave).await;
+    let mut bob_doc = bob.open(&server.wave).await;
     assert_eq!(ada_doc.blip(server.blip).unwrap().text, "Plan");
 
     // Both edit the same blip before either has seen the other's change.
     ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
     bob_doc.edit_blip(server.blip, 0, 0, "Our ").unwrap();
     bob_doc.reply(server.blip, BOB, "Agreed").unwrap();
-    assert_eq!(ada.submit(WAVE, &mut ada_doc).await, Some(2));
-    assert_eq!(bob.submit(WAVE, &mut bob_doc).await, Some(3));
+    assert_eq!(ada.submit(&server.wave, &mut ada_doc).await, Some(2));
+    assert_eq!(bob.submit(&server.wave, &mut bob_doc).await, Some(3));
 
     ada.follow_until(&mut ada_doc, server.blip, "Our Plan A")
         .await;
@@ -266,18 +275,18 @@ async fn two_clients_converge() {
 async fn late_joiner_gets_current_state_and_then_updates() {
     let server = TestServer::start().await;
     let mut ada = Client::signed_in(&server, ADA).await;
-    let mut ada_doc = ada.open(WAVE).await;
+    let mut ada_doc = ada.open(&server.wave).await;
     ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
     ada_doc.add_blip(ADA, "Second thread").unwrap();
-    ada.submit(WAVE, &mut ada_doc).await;
+    ada.submit(&server.wave, &mut ada_doc).await;
 
     // Bob opens after the changes were made and starts level with Ada.
     let mut bob = Client::signed_in(&server, BOB).await;
-    let opened = bob.request_open(WAVE).await;
+    let opened = bob.request_open(&server.wave).await;
     assert_eq!(
         opened,
         ServerMessage::Opened {
-            wave: WAVE.to_owned(),
+            wave: server.wave.clone(),
             seq: 2
         }
     );
@@ -291,7 +300,7 @@ async fn late_joiner_gets_current_state_and_then_updates() {
 
     // From then on he receives what Ada writes.
     ada_doc.edit_blip(server.blip, 6, 0, "!").unwrap();
-    ada.submit(WAVE, &mut ada_doc).await;
+    ada.submit(&server.wave, &mut ada_doc).await;
     bob.follow_until(&mut bob_doc, server.blip, "Plan A!").await;
     assert_eq!(bob_doc.content(), ada_doc.content());
 }
@@ -302,10 +311,10 @@ async fn unauthenticated_open_is_refused() {
     let mut client = Client::connect(&server).await;
 
     assert!(is_error(
-        &client.request_open(WAVE).await,
+        &client.request_open(&server.wave).await,
         ErrorCode::Unauthenticated
     ));
-    client.send_update(WAVE, b"anything".to_vec()).await;
+    client.send_update(&server.wave, b"anything".to_vec()).await;
     assert!(is_error(
         &client.next_control().await,
         ErrorCode::Unauthenticated
@@ -321,13 +330,13 @@ async fn unauthenticated_open_is_refused() {
         ErrorCode::BadCredentials
     ));
     assert!(is_error(
-        &client.request_open(WAVE).await,
+        &client.request_open(&server.wave).await,
         ErrorCode::Unauthenticated
     ));
 
     // Nothing was written by any of that.
-    let store = Store::open(&server.path).unwrap();
-    assert_eq!(store.changes_after(WAVE, 0).unwrap().len(), 1);
+    let store = server.store();
+    assert_eq!(store.changes_after(&server.wave, 0).unwrap().len(), 1);
 
     // The same connection can still sign in properly and then open the wave.
     assert_eq!(
@@ -336,7 +345,7 @@ async fn unauthenticated_open_is_refused() {
             address: ADA.to_owned()
         }
     );
-    let document = client.open(WAVE).await;
+    let document = client.open(&server.wave).await;
     assert_eq!(document.blip(server.blip).unwrap().text, "Plan");
 }
 
@@ -345,25 +354,25 @@ async fn open_and_submit_require_participation() {
     let server = TestServer::start().await;
     let mut eve = Client::signed_in(&server, EVE).await;
     // A wave Eve is not part of and a wave that does not exist look the same.
-    let refused = eve.request_open(WAVE).await;
+    let refused = eve.request_open(&server.wave).await;
     assert!(is_error(&refused, ErrorCode::Forbidden));
-    assert_eq!(eve.request_open("w+404").await, refused);
+    assert_eq!(eve.request_open("example.org/w+none").await, refused);
 
     // Ada has the wave open; Eve cannot write to it, nor Ada to one she has
     // not opened.
     let mut ada = Client::signed_in(&server, ADA).await;
-    let mut ada_doc = ada.open(WAVE).await;
+    let mut ada_doc = ada.open(&server.wave).await;
     ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
     let update = ada_doc.take_update().unwrap().unwrap();
-    eve.send_update(WAVE, update.clone()).await;
+    eve.send_update(&server.wave, update.clone()).await;
     assert!(is_error(&eve.next_control().await, ErrorCode::Forbidden));
     let mut bob = Client::signed_in(&server, BOB).await;
-    bob.send_update(WAVE, update).await;
+    bob.send_update(&server.wave, update).await;
     assert!(is_error(&bob.next_control().await, ErrorCode::Forbidden));
 
     ada.expect_silence().await;
-    let store = Store::open(&server.path).unwrap();
-    assert_eq!(store.changes_after(WAVE, 0).unwrap().len(), 1);
+    let store = server.store();
+    assert_eq!(store.changes_after(&server.wave, 0).unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -371,16 +380,17 @@ async fn bad_requests_are_refused_and_not_passed_on() {
     let server = TestServer::start().await;
     let mut ada = Client::signed_in(&server, ADA).await;
     let mut bob = Client::signed_in(&server, BOB).await;
-    let mut ada_doc = ada.open(WAVE).await;
-    bob.open(WAVE).await;
+    let mut ada_doc = ada.open(&server.wave).await;
+    bob.open(&server.wave).await;
 
     // An update the document engine cannot read.
-    ada.send_update(WAVE, b"not an update".to_vec()).await;
+    ada.send_update(&server.wave, b"not an update".to_vec())
+        .await;
     assert!(is_error(&ada.next_control().await, ErrorCode::Rejected));
     // A frame that is not an update, and text that is not a request.
     let snapshot = Frame {
         kind: FrameKind::Snapshot,
-        wave: WAVE.to_owned(),
+        wave: server.wave.clone(),
         payload: Vec::new(),
     };
     ada.socket
@@ -396,19 +406,19 @@ async fn bad_requests_are_refused_and_not_passed_on() {
     // acknowledged without being logged or passed on twice.
     ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
     let update = ada_doc.take_update().unwrap().unwrap();
-    ada.send_update(WAVE, update.clone()).await;
+    ada.send_update(&server.wave, update.clone()).await;
     assert_eq!(
         ada.next_control().await,
         ServerMessage::Submitted {
-            wave: WAVE.to_owned(),
+            wave: server.wave.clone(),
             seq: Some(2)
         }
     );
-    ada.send_update(WAVE, update).await;
+    ada.send_update(&server.wave, update).await;
     assert_eq!(
         ada.next_control().await,
         ServerMessage::Submitted {
-            wave: WAVE.to_owned(),
+            wave: server.wave.clone(),
             seq: None
         }
     );
@@ -421,8 +431,8 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
     let server = TestServer::start().await;
     let mut ada = Client::signed_in(&server, ADA).await;
     let mut bob = Client::signed_in(&server, BOB).await;
-    let mut ada_doc = ada.open(WAVE).await;
-    let mut bob_doc = bob.open(WAVE).await;
+    let mut ada_doc = ada.open(&server.wave).await;
+    let mut bob_doc = bob.open(&server.wave).await;
 
     // Bob makes two changes, the second building on the first, and only the
     // second reaches the server.
@@ -430,11 +440,11 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
     let _lost = bob_doc.take_update().unwrap().unwrap();
     bob_doc.reply(server.blip, BOB, "Agreed").unwrap();
     let second = bob_doc.take_update().unwrap().unwrap();
-    bob.send_update(WAVE, second).await;
+    bob.send_update(&server.wave, second).await;
 
     // He is told what the server has, not that there was nothing new.
     let have = match bob.next_control().await {
-        ServerMessage::MissingDependencies { wave, have } if wave == WAVE => {
+        ServerMessage::MissingDependencies { wave, have } if wave == server.wave => {
             from_hex(&have).expect("the version is hexadecimal")
         }
         other => panic!("expected missing-dependencies, got {other:?}"),
@@ -444,11 +454,11 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
     // Ada then submits a change of her own. It is logged alone: nothing of
     // Bob's refused update was held to ride along with it.
     ada_doc.edit_blip(server.blip, 0, 0, "The ").unwrap();
-    assert_eq!(ada.submit(WAVE, &mut ada_doc).await, Some(2));
+    assert_eq!(ada.submit(&server.wave, &mut ada_doc).await, Some(2));
     {
-        let store = Store::open(&server.path).unwrap();
-        assert_eq!(store.changes_after(WAVE, 0).unwrap().len(), 2);
-        let logged = Wave::replay(&store, WAVE).unwrap();
+        let store = server.store();
+        assert_eq!(store.changes_after(&server.wave, 0).unwrap().len(), 2);
+        let logged = Wave::replay(&store, &server.wave).unwrap();
         assert_eq!(logged.blip(server.blip).unwrap().text, "The Plan");
         assert!(logged.blips_under(Some(server.blip)).unwrap().is_empty());
     }
@@ -458,11 +468,11 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
     // Bob answers with everything since the version he was given, and both
     // of his changes arrive together.
     let resent = bob_doc.updates_since(&have).unwrap();
-    bob.send_update(WAVE, resent).await;
+    bob.send_update(&server.wave, resent).await;
     assert_eq!(
         bob.next_control().await,
         ServerMessage::Submitted {
-            wave: WAVE.to_owned(),
+            wave: server.wave.clone(),
             seq: Some(3)
         }
     );

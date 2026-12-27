@@ -442,11 +442,12 @@ pub struct Wave<'s> {
 }
 
 impl<'s> Wave<'s> {
-    /// Creates a wave with `creator` as its first participant.
-    pub fn create(store: &'s Store, id: &str, title: &str, creator: &str) -> Result<Self> {
-        let meta = store.create_wave(id, title, creator)?;
-        store.add_participant(id, &meta.creator)?;
-        Ok(Self::from_parts(store, id, Document::new(), 0))
+    /// Creates a wave with `creator` as its first participant. The store
+    /// generates its id.
+    pub fn create(store: &'s Store, title: &str, creator: &str) -> Result<Self> {
+        let meta = store.create_wave(title, creator)?;
+        store.add_participant(&meta.id, &meta.creator)?;
+        Ok(Self::from_parts(store, &meta.id, Document::new(), 0))
     }
 
     /// Opens a wave from its newest snapshot and the changes logged after it.
@@ -655,13 +656,18 @@ mod tests {
     const BOB: &str = "bob@example.org";
 
     fn store() -> Store {
-        let store = Store::open_in_memory().unwrap();
+        let store = Store::open_in_memory("example.org").unwrap();
         store.create_account(ADA, "Ada", "correct horse").unwrap();
         store
     }
 
+    /// The id of the one wave these tests create.
+    fn the_wave(store: &Store) -> String {
+        store.waves_of(ADA).unwrap().remove(0).id
+    }
+
     fn wave(store: &Store) -> Wave<'_> {
-        let wave = Wave::create(store, "w+1", "Trip plan", ADA).unwrap();
+        let wave = Wave::create(store, "Trip plan", ADA).unwrap();
         wave.add_participant(BOB).unwrap();
         wave
     }
@@ -669,7 +675,7 @@ mod tests {
     #[test]
     fn participants_start_with_the_creator_and_can_be_added() {
         let store = store();
-        let wave = Wave::create(&store, "w+1", "Trip plan", "Ada@Example.org").unwrap();
+        let wave = Wave::create(&store, "Trip plan", "Ada@Example.org").unwrap();
         assert_eq!(wave.participants().unwrap(), [ADA]);
 
         assert!(wave.add_participant("Bob@example.org").unwrap());
@@ -678,7 +684,10 @@ mod tests {
 
         // The list is in the store, so it is there when the wave is reopened.
         assert_eq!(
-            Wave::open(&store, "w+1").unwrap().participants().unwrap(),
+            Wave::open(&store, &the_wave(&store))
+                .unwrap()
+                .participants()
+                .unwrap(),
             [ADA, BOB]
         );
     }
@@ -779,9 +788,9 @@ mod tests {
     fn change_log_replay_reproduces_the_document() {
         let store = store();
         let live = busy_wave(&store);
-        assert_eq!(store.changes_after("w+1", 0).unwrap().len(), 5);
+        assert_eq!(store.changes_after(&the_wave(&store), 0).unwrap().len(), 5);
 
-        let replayed = Wave::replay(&store, "w+1").unwrap();
+        let replayed = Wave::replay(&store, &the_wave(&store)).unwrap();
         assert_eq!(replayed.content(), live.content());
         assert_eq!(replayed.seq(), 5);
 
@@ -801,12 +810,12 @@ mod tests {
         let blip = ada.add_blip(ADA, "Plan").unwrap();
 
         // Bob opens the wave, then both write without seeing each other.
-        let mut bob = Wave::open(&store, "w+1").unwrap();
+        let mut bob = Wave::open(&store, &the_wave(&store)).unwrap();
         ada.edit_blip(blip, ADA, 4, 0, " A").unwrap();
         bob.edit_blip(blip, BOB, 0, 0, "Our ").unwrap();
         bob.reply(blip, BOB, "Agreed").unwrap();
 
-        let replayed = Wave::replay(&store, "w+1").unwrap();
+        let replayed = Wave::replay(&store, &the_wave(&store)).unwrap();
         assert_eq!(replayed.blip(blip).unwrap().text, "Our Plan A");
         assert_eq!(replayed.blips_under(Some(blip)).unwrap().len(), 1);
 
@@ -829,11 +838,18 @@ mod tests {
         live.edit_blip(second, ADA, 9, 0, " Soon?").unwrap();
 
         // Opening starts from the snapshot and reads only the two later changes.
-        assert_eq!(store.latest_snapshot("w+1").unwrap().unwrap().seq, 5);
-        assert_eq!(store.changes_after("w+1", 5).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .latest_snapshot(&the_wave(&store))
+                .unwrap()
+                .unwrap()
+                .seq,
+            5
+        );
+        assert_eq!(store.changes_after(&the_wave(&store), 5).unwrap().len(), 2);
 
-        let opened = Wave::open(&store, "w+1").unwrap();
-        let replayed = Wave::replay(&store, "w+1").unwrap();
+        let opened = Wave::open(&store, &the_wave(&store)).unwrap();
+        let replayed = Wave::replay(&store, &the_wave(&store)).unwrap();
         assert_eq!(opened.content(), replayed.content());
         assert_eq!(opened.content(), live.content());
         assert_eq!(opened.seq(), 7);
@@ -845,16 +861,16 @@ mod tests {
         let store = store();
         let mut ada = wave(&store);
         let blip = ada.add_blip(ADA, "Plan").unwrap();
-        let mut bob = Wave::open(&store, "w+1").unwrap();
+        let mut bob = Wave::open(&store, &the_wave(&store)).unwrap();
         ada.edit_blip(blip, ADA, 4, 0, " A").unwrap();
 
         // Bob has not seen Ada's edit, but his snapshot must not lose it.
         assert_eq!(bob.snapshot().unwrap(), 2);
-        let opened = Wave::open(&store, "w+1").unwrap();
+        let opened = Wave::open(&store, &the_wave(&store)).unwrap();
         assert_eq!(opened.blip(blip).unwrap().text, "Plan A");
         assert_eq!(
             opened.content(),
-            Wave::replay(&store, "w+1").unwrap().content()
+            Wave::replay(&store, &the_wave(&store)).unwrap().content()
         );
     }
 
@@ -862,11 +878,11 @@ mod tests {
     fn snapshot_free_wave_opens_empty() {
         let store = store();
         wave(&store);
-        let opened = Wave::open(&store, "w+1").unwrap();
+        let opened = Wave::open(&store, &the_wave(&store)).unwrap();
         assert!(opened.blips_under(None).unwrap().is_empty());
         assert_eq!(opened.seq(), 0);
         assert!(matches!(
-            Wave::open(&store, "w+9"),
+            Wave::open(&store, "example.org/w+none"),
             Err(WaveError::Store(StoreError::UnknownWave(_)))
         ));
     }
@@ -916,12 +932,12 @@ mod tests {
         assert!(!applied.is_empty());
         // The same update again holds nothing new and is not logged twice.
         assert!(wave.apply_update(BOB, &update).unwrap().is_none());
-        assert_eq!(store.changes_after("w+1", 0).unwrap().len(), 2);
+        assert_eq!(store.changes_after(&the_wave(&store), 0).unwrap().len(), 2);
 
         assert_eq!(wave.blip(blip).unwrap().text, "Plan B");
         assert_eq!(wave.content(), bob.content());
         assert_eq!(
-            Wave::replay(&store, "w+1").unwrap().content(),
+            Wave::replay(&store, &the_wave(&store)).unwrap().content(),
             wave.content()
         );
 
@@ -934,7 +950,7 @@ mod tests {
             wave.apply_update(BOB, b"not an update"),
             Err(WaveError::Document(_))
         ));
-        assert_eq!(store.changes_after("w+1", 0).unwrap().len(), 2);
+        assert_eq!(store.changes_after(&the_wave(&store), 0).unwrap().len(), 2);
     }
 
     #[test]
@@ -960,7 +976,7 @@ mod tests {
         };
         assert_eq!(have, wave.document.version());
         assert_eq!(wave.content(), before);
-        assert_eq!(store.changes_after("w+1", 0).unwrap().len(), 1);
+        assert_eq!(store.changes_after(&the_wave(&store), 0).unwrap().len(), 1);
 
         // Nothing from the refused update was kept: when the first arrives
         // on its own, the reply from the second does not appear with it.
@@ -971,7 +987,7 @@ mod tests {
             "operations from a refused update were held and applied later"
         );
         assert_eq!(
-            Wave::replay(&store, "w+1").unwrap().content(),
+            Wave::replay(&store, &the_wave(&store)).unwrap().content(),
             wave.content()
         );
 
@@ -982,7 +998,7 @@ mod tests {
         assert_eq!(wave.blips_under(Some(blip)).unwrap().len(), 1);
         assert_eq!(wave.content(), bob.content());
         assert_eq!(
-            Wave::replay(&store, "w+1").unwrap().content(),
+            Wave::replay(&store, &the_wave(&store)).unwrap().content(),
             wave.content()
         );
     }
