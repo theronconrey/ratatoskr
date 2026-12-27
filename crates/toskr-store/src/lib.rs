@@ -29,10 +29,11 @@ pub const SCHEMA_VERSION: u32 = 4;
 pub const ROOT_WAVELET: &str = "conv+root";
 
 /// What the id of a conversation wavelet starts with.
-const CONVERSATION_PREFIX: &str = "conv+";
+pub const CONVERSATION_PREFIX: &str = "conv+";
 
-/// What the id of a participant's own wavelet starts with.
-const USER_DATA_PREFIX: &str = "user+";
+/// What the id of a participant's own wavelet starts with. The rest of the
+/// id is the participant's address.
+pub const USER_DATA_PREFIX: &str = "user+";
 
 /// The longest wave id the server generates, in bytes. Short enough to fit
 /// the room and identifier limits of the protocols a wave may later be
@@ -642,6 +643,21 @@ impl Store {
                 "SELECT 1 FROM wavelet_participant
                  WHERE wave_id = ?1 AND wavelet_id = ?2 AND address = ?3",
                 params![wave_id, wavelet_id, address],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Whether `address` is a participant of any conversation in the wave.
+    pub fn takes_part(&self, wave_id: &str, address: &str) -> Result<bool> {
+        let address = normalize_address(address)?;
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM wavelet_participant
+                 WHERE wave_id = ?1 AND address = ?2 AND wavelet_id LIKE 'conv+%' LIMIT 1",
+                params![wave_id, address],
                 |row| row.get(0),
             )
             .optional()?;
@@ -1476,6 +1492,13 @@ mod tests {
 
         // The wave is listed for those in any of its conversations.
         assert_eq!(store.waves_of("bob@example.org").unwrap().len(), 1);
+        assert!(store.takes_part(&w, "Bob@example.org").unwrap());
+        assert!(!store.takes_part(&w, "eve@example.org").unwrap());
+        assert!(
+            !store
+                .takes_part("example.org/w+none", "bob@example.org")
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1491,6 +1514,7 @@ mod tests {
         assert_eq!(store.wave(&w).unwrap().unwrap().updated_at, 0);
         // Having only a wavelet of one's own does not put a wave in one's list.
         assert!(store.waves_of("ada@example.org").unwrap().is_empty());
+        assert!(!store.takes_part(&w, "ada@example.org").unwrap());
 
         store
             .append_change(&w, ROOT_WAVELET, b"a blip", None)

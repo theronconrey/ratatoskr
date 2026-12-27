@@ -431,60 +431,37 @@ fn lacks_dependencies(have: &VersionVector, bytes: &[u8]) -> Result<bool> {
     Ok(gap || absent)
 }
 
-/// An open wave: its document, bound to the store that holds its change log
-/// and its participant list.
+/// A wave: a container of wavelets, as in Wave.
+///
+/// Every wave has a main conversation, its `conv+root` wavelet. It can have
+/// further conversation wavelets with their own participants, which is how a
+/// private reply is kept from the rest of the wave, and one wavelet per
+/// participant for that participant's own data, such as what they have read.
+/// Each wavelet has its own document, change log and participant list, and
+/// access is decided wavelet by wavelet.
 pub struct Wave<'s> {
     store: &'s Store,
     id: String,
-    document: Document,
-    /// The log position of the last change this wave has seen.
-    seq: u64,
 }
 
 impl<'s> Wave<'s> {
-    /// Creates a wave with `creator` as its first participant. The store
-    /// generates its id.
+    /// Creates a wave with `creator` as the first participant of its main
+    /// conversation. The store generates its id.
     pub fn create(store: &'s Store, title: &str, creator: &str) -> Result<Self> {
         let meta = store.create_wave(title, creator)?;
         store.add_participant(&meta.id, ROOT_WAVELET, &meta.creator)?;
-        Ok(Self::from_parts(store, &meta.id, Document::new(), 0))
+        Ok(Self { store, id: meta.id })
     }
 
-    /// Opens a wave from its newest snapshot and the changes logged after it.
+    /// A handle to an existing wave.
     pub fn open(store: &'s Store, id: &str) -> Result<Self> {
-        let mut document = Document::new();
-        let mut seq = 0;
-        if let Some(snapshot) = store.latest_snapshot(id, ROOT_WAVELET)? {
-            document.import(&snapshot.bytes)?;
-            seq = snapshot.seq;
+        if store.wave(id)?.is_none() {
+            return Err(StoreError::UnknownWave(id.to_owned()).into());
         }
-        let seq = Self::import_changes(store, id, &mut document, seq)?;
-        Ok(Self::from_parts(store, id, document, seq))
-    }
-
-    /// Rebuilds a wave from its whole change log, ignoring snapshots.
-    pub fn replay(store: &'s Store, id: &str) -> Result<Self> {
-        let mut document = Document::new();
-        let seq = Self::import_changes(store, id, &mut document, 0)?;
-        Ok(Self::from_parts(store, id, document, seq))
-    }
-
-    fn from_parts(store: &'s Store, id: &str, document: Document, seq: u64) -> Self {
-        Self {
+        Ok(Self {
             store,
             id: id.to_owned(),
-            document,
-            seq,
-        }
-    }
-
-    fn import_changes(store: &Store, id: &str, document: &mut Document, after: u64) -> Result<u64> {
-        let mut seq = after;
-        for change in store.changes_after(id, ROOT_WAVELET, after)? {
-            document.import(&change.bytes)?;
-            seq = change.seq;
-        }
-        Ok(seq)
+        })
     }
 
     /// The wave's id.
@@ -492,7 +469,118 @@ impl<'s> Wave<'s> {
         &self.id
     }
 
-    /// The log position of the last change this wave has seen.
+    /// The ids of the wave's wavelets, the main conversation first.
+    pub fn wavelets(&self) -> Result<Vec<String>> {
+        Ok(self.store.wavelets(&self.id)?)
+    }
+
+    /// Opens the wave's main conversation.
+    pub fn root(&self) -> Result<Wavelet<'s>> {
+        self.wavelet(ROOT_WAVELET)
+    }
+
+    /// Opens one of the wave's wavelets by id.
+    pub fn wavelet(&self, id: &str) -> Result<Wavelet<'s>> {
+        Wavelet::open(self.store, &self.id, id)
+    }
+
+    /// Starts a further conversation in the wave, with `creator` as its only
+    /// participant so far. `creator` must already take part in the wave.
+    pub fn new_conversation(&self, creator: &str) -> Result<Wavelet<'s>> {
+        self.require_taking_part(creator)?;
+        let id = self.store.create_conversation_wavelet(&self.id)?;
+        self.store.add_participant(&self.id, &id, creator)?;
+        self.wavelet(&id)
+    }
+
+    /// Opens `address`'s own wavelet in this wave, creating it on first use.
+    /// `address` must take part in the wave, and is the wavelet's only
+    /// participant.
+    pub fn user_data(&self, address: &str) -> Result<Wavelet<'s>> {
+        self.require_taking_part(address)?;
+        let id = self.store.user_data_wavelet(&self.id, address)?;
+        self.wavelet(&id)
+    }
+
+    fn require_taking_part(&self, address: &str) -> Result<()> {
+        if self.store.takes_part(&self.id, address)? {
+            Ok(())
+        } else {
+            Err(WaveError::NotParticipant(address.to_owned()))
+        }
+    }
+}
+
+/// An open wavelet: its document, bound to the store that holds its change
+/// log and its participant list.
+pub struct Wavelet<'s> {
+    store: &'s Store,
+    /// The id of the wave this wavelet belongs to.
+    wave: String,
+    /// The wavelet's id within its wave.
+    id: String,
+    document: Document,
+    /// The log position of the last change this wavelet has seen.
+    seq: u64,
+}
+
+impl<'s> Wavelet<'s> {
+    /// Opens a wavelet from its newest snapshot and the changes logged after
+    /// it.
+    pub fn open(store: &'s Store, wave: &str, id: &str) -> Result<Self> {
+        let mut document = Document::new();
+        let mut seq = 0;
+        if let Some(snapshot) = store.latest_snapshot(wave, id)? {
+            document.import(&snapshot.bytes)?;
+            seq = snapshot.seq;
+        }
+        let seq = Self::import_changes(store, wave, id, &mut document, seq)?;
+        Ok(Self::from_parts(store, wave, id, document, seq))
+    }
+
+    /// Rebuilds a wavelet from its whole change log, ignoring snapshots.
+    pub fn replay(store: &'s Store, wave: &str, id: &str) -> Result<Self> {
+        let mut document = Document::new();
+        let seq = Self::import_changes(store, wave, id, &mut document, 0)?;
+        Ok(Self::from_parts(store, wave, id, document, seq))
+    }
+
+    fn from_parts(store: &'s Store, wave: &str, id: &str, document: Document, seq: u64) -> Self {
+        Self {
+            store,
+            wave: wave.to_owned(),
+            id: id.to_owned(),
+            document,
+            seq,
+        }
+    }
+
+    fn import_changes(
+        store: &Store,
+        wave: &str,
+        id: &str,
+        document: &mut Document,
+        after: u64,
+    ) -> Result<u64> {
+        let mut seq = after;
+        for change in store.changes_after(wave, id, after)? {
+            document.import(&change.bytes)?;
+            seq = change.seq;
+        }
+        Ok(seq)
+    }
+
+    /// The id of the wave this wavelet belongs to.
+    pub fn wave_id(&self) -> &str {
+        &self.wave
+    }
+
+    /// The wavelet's id within its wave.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The log position of the last change this wavelet has seen.
     pub fn seq(&self) -> u64 {
         self.seq
     }
@@ -500,20 +588,24 @@ impl<'s> Wave<'s> {
     /// Brings in changes that other writers have logged since this wave was
     /// opened or last refreshed.
     pub fn refresh(&mut self) -> Result<()> {
-        self.seq = Self::import_changes(self.store, &self.id, &mut self.document, self.seq)?;
+        self.seq = Self::import_changes(
+            self.store,
+            &self.wave,
+            &self.id,
+            &mut self.document,
+            self.seq,
+        )?;
         Ok(())
     }
 
     /// The participants, in the order they were added.
     pub fn participants(&self) -> Result<Vec<String>> {
-        Ok(self.store.participants(&self.id, ROOT_WAVELET)?)
+        Ok(self.store.participants(&self.wave, &self.id)?)
     }
 
     /// Adds a participant. Returns whether the address was new.
     pub fn add_participant(&self, address: &str) -> Result<bool> {
-        Ok(self
-            .store
-            .add_participant(&self.id, ROOT_WAVELET, address)?)
+        Ok(self.store.add_participant(&self.wave, &self.id, address)?)
     }
 
     /// Starts a new thread with a blip at the end of the wave.
@@ -577,7 +669,7 @@ impl<'s> Wave<'s> {
                 if self.document.tainted {
                     // Drop whatever the engine buffered by rebuilding the
                     // document from the log.
-                    let rebuilt = Self::open(self.store, &self.id)?;
+                    let rebuilt = Self::open(self.store, &self.wave, &self.id)?;
                     self.document = rebuilt.document;
                     self.seq = rebuilt.seq;
                 }
@@ -613,7 +705,7 @@ impl<'s> Wave<'s> {
         self.refresh()?;
         let bytes = self.document.export_snapshot()?;
         self.store
-            .save_snapshot(&self.id, ROOT_WAVELET, self.seq, &bytes)?;
+            .save_snapshot(&self.wave, &self.id, self.seq, &bytes)?;
         Ok(self.seq)
     }
 
@@ -624,7 +716,7 @@ impl<'s> Wave<'s> {
     }
 
     fn require_participant(&self, address: &str) -> Result<String> {
-        if self.store.is_participant(&self.id, ROOT_WAVELET, address)? {
+        if self.store.is_participant(&self.wave, &self.id, address)? {
             Ok(address.trim().to_lowercase())
         } else {
             Err(WaveError::NotParticipant(address.to_owned()))
@@ -643,7 +735,7 @@ impl<'s> Wave<'s> {
     fn append(&mut self, bytes: &[u8], author: &str) -> Result<u64> {
         let seq = self
             .store
-            .append_change(&self.id, ROOT_WAVELET, bytes, Some(author))?;
+            .append_change(&self.wave, &self.id, bytes, Some(author))?;
         // If nobody else wrote in between, this wave is now level with the
         // log. Otherwise `refresh` picks up the entries it has not seen.
         if seq == self.seq + 1 {
@@ -671,16 +763,23 @@ mod tests {
         store.waves_of(ADA).unwrap().remove(0).id
     }
 
-    fn wave(store: &Store) -> Wave<'_> {
-        let wave = Wave::create(store, "Trip plan", ADA).unwrap();
-        wave.add_participant(BOB).unwrap();
-        wave
+    /// A new wave's main conversation, with Ada and Bob taking part.
+    fn wave(store: &Store) -> Wavelet<'_> {
+        let root = Wave::create(store, "Trip plan", ADA)
+            .unwrap()
+            .root()
+            .unwrap();
+        root.add_participant(BOB).unwrap();
+        root
     }
 
     #[test]
     fn participants_start_with_the_creator_and_can_be_added() {
         let store = store();
-        let wave = Wave::create(&store, "Trip plan", "Ada@Example.org").unwrap();
+        let wave = Wave::create(&store, "Trip plan", "Ada@Example.org")
+            .unwrap()
+            .root()
+            .unwrap();
         assert_eq!(wave.participants().unwrap(), [ADA]);
 
         assert!(wave.add_participant("Bob@example.org").unwrap());
@@ -689,7 +788,7 @@ mod tests {
 
         // The list is in the store, so it is there when the wave is reopened.
         assert_eq!(
-            Wave::open(&store, &the_wave(&store))
+            Wavelet::open(&store, &the_wave(&store), ROOT_WAVELET)
                 .unwrap()
                 .participants()
                 .unwrap(),
@@ -778,7 +877,7 @@ mod tests {
     }
 
     /// A wave with threads, an inline reply and edits.
-    fn busy_wave(store: &Store) -> Wave<'_> {
+    fn busy_wave(store: &Store) -> Wavelet<'_> {
         let mut wave = wave(store);
         let first = wave.add_blip(ADA, "Where shall we go?").unwrap();
         wave.reply_inline(first, 5, BOB, "we = all four of us?")
@@ -801,7 +900,7 @@ mod tests {
             5
         );
 
-        let replayed = Wave::replay(&store, &the_wave(&store)).unwrap();
+        let replayed = Wavelet::replay(&store, &the_wave(&store), ROOT_WAVELET).unwrap();
         assert_eq!(replayed.content(), live.content());
         assert_eq!(replayed.seq(), 5);
 
@@ -821,12 +920,12 @@ mod tests {
         let blip = ada.add_blip(ADA, "Plan").unwrap();
 
         // Bob opens the wave, then both write without seeing each other.
-        let mut bob = Wave::open(&store, &the_wave(&store)).unwrap();
+        let mut bob = Wavelet::open(&store, &the_wave(&store), ROOT_WAVELET).unwrap();
         ada.edit_blip(blip, ADA, 4, 0, " A").unwrap();
         bob.edit_blip(blip, BOB, 0, 0, "Our ").unwrap();
         bob.reply(blip, BOB, "Agreed").unwrap();
 
-        let replayed = Wave::replay(&store, &the_wave(&store)).unwrap();
+        let replayed = Wavelet::replay(&store, &the_wave(&store), ROOT_WAVELET).unwrap();
         assert_eq!(replayed.blip(blip).unwrap().text, "Our Plan A");
         assert_eq!(replayed.blips_under(Some(blip)).unwrap().len(), 1);
 
@@ -865,8 +964,8 @@ mod tests {
             2
         );
 
-        let opened = Wave::open(&store, &the_wave(&store)).unwrap();
-        let replayed = Wave::replay(&store, &the_wave(&store)).unwrap();
+        let opened = Wavelet::open(&store, &the_wave(&store), ROOT_WAVELET).unwrap();
+        let replayed = Wavelet::replay(&store, &the_wave(&store), ROOT_WAVELET).unwrap();
         assert_eq!(opened.content(), replayed.content());
         assert_eq!(opened.content(), live.content());
         assert_eq!(opened.seq(), 7);
@@ -878,16 +977,18 @@ mod tests {
         let store = store();
         let mut ada = wave(&store);
         let blip = ada.add_blip(ADA, "Plan").unwrap();
-        let mut bob = Wave::open(&store, &the_wave(&store)).unwrap();
+        let mut bob = Wavelet::open(&store, &the_wave(&store), ROOT_WAVELET).unwrap();
         ada.edit_blip(blip, ADA, 4, 0, " A").unwrap();
 
         // Bob has not seen Ada's edit, but his snapshot must not lose it.
         assert_eq!(bob.snapshot().unwrap(), 2);
-        let opened = Wave::open(&store, &the_wave(&store)).unwrap();
+        let opened = Wavelet::open(&store, &the_wave(&store), ROOT_WAVELET).unwrap();
         assert_eq!(opened.blip(blip).unwrap().text, "Plan A");
         assert_eq!(
             opened.content(),
-            Wave::replay(&store, &the_wave(&store)).unwrap().content()
+            Wavelet::replay(&store, &the_wave(&store), ROOT_WAVELET)
+                .unwrap()
+                .content()
         );
     }
 
@@ -895,11 +996,11 @@ mod tests {
     fn snapshot_free_wave_opens_empty() {
         let store = store();
         wave(&store);
-        let opened = Wave::open(&store, &the_wave(&store)).unwrap();
+        let opened = Wavelet::open(&store, &the_wave(&store), ROOT_WAVELET).unwrap();
         assert!(opened.blips_under(None).unwrap().is_empty());
         assert_eq!(opened.seq(), 0);
         assert!(matches!(
-            Wave::open(&store, "example.org/w+none"),
+            Wavelet::open(&store, "example.org/w+none", ROOT_WAVELET),
             Err(WaveError::Store(StoreError::UnknownWave(_)))
         ));
     }
@@ -960,7 +1061,9 @@ mod tests {
         assert_eq!(wave.blip(blip).unwrap().text, "Plan B");
         assert_eq!(wave.content(), bob.content());
         assert_eq!(
-            Wave::replay(&store, &the_wave(&store)).unwrap().content(),
+            Wavelet::replay(&store, &the_wave(&store), ROOT_WAVELET)
+                .unwrap()
+                .content(),
             wave.content()
         );
 
@@ -1022,7 +1125,9 @@ mod tests {
             "operations from a refused update were held and applied later"
         );
         assert_eq!(
-            Wave::replay(&store, &the_wave(&store)).unwrap().content(),
+            Wavelet::replay(&store, &the_wave(&store), ROOT_WAVELET)
+                .unwrap()
+                .content(),
             wave.content()
         );
 
@@ -1033,7 +1138,9 @@ mod tests {
         assert_eq!(wave.blips_under(Some(blip)).unwrap().len(), 1);
         assert_eq!(wave.content(), bob.content());
         assert_eq!(
-            Wave::replay(&store, &the_wave(&store)).unwrap().content(),
+            Wavelet::replay(&store, &the_wave(&store), ROOT_WAVELET)
+                .unwrap()
+                .content(),
             wave.content()
         );
     }
@@ -1074,5 +1181,122 @@ mod tests {
                 .is_some()
         );
         assert_eq!(late.content(), ada.content());
+    }
+
+    #[test]
+    fn wavelet_documents_are_separate_and_each_replays_from_its_own_log() {
+        let store = store();
+        let wave = Wave::create(&store, "Trip plan", ADA).unwrap();
+        assert_eq!(wave.wavelets().unwrap(), [ROOT_WAVELET]);
+        let mut root = wave.root().unwrap();
+        root.add_participant(BOB).unwrap();
+        let blip = root.add_blip(ADA, "Where shall we go?").unwrap();
+        root.reply(blip, BOB, "Lisbon").unwrap();
+
+        // A further conversation that only Ada is part of.
+        let mut private = wave.new_conversation(ADA).unwrap();
+        assert!(private.id().starts_with("conv+"));
+        assert_ne!(private.id(), ROOT_WAVELET);
+        assert_eq!(private.wave_id(), wave.id());
+        assert_eq!(private.participants().unwrap(), [ADA]);
+        let secret = private.add_blip(ADA, "A surprise for Bob").unwrap();
+
+        // Bob is in the main conversation but cannot write to this one.
+        assert!(matches!(
+            private.add_blip(BOB, "What surprise?"),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert!(matches!(
+            private.edit_blip(secret, BOB, 0, 0, "x"),
+            Err(WaveError::NotParticipant(_))
+        ));
+
+        // Each wavelet has its own document: neither holds the other's blips.
+        assert_eq!(root.blips_under(None).unwrap().len(), 1);
+        assert_eq!(private.blips_under(None).unwrap().len(), 1);
+        assert_eq!(
+            private.blips_under(None).unwrap()[0].text,
+            "A surprise for Bob"
+        );
+        assert_ne!(root.content(), private.content());
+
+        // Each has its own log, counted from one.
+        assert_eq!(root.seq(), 2);
+        assert_eq!(private.seq(), 1);
+        assert_eq!(
+            store
+                .changes_after(wave.id(), ROOT_WAVELET, 0)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .changes_after(wave.id(), private.id(), 0)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A snapshot of one does not touch the other.
+        private.snapshot().unwrap();
+        assert_eq!(
+            store.latest_snapshot(wave.id(), ROOT_WAVELET).unwrap(),
+            None
+        );
+
+        // Rebuilt from its own log, each wavelet equals the live one.
+        let reopened = Wave::open(&store, wave.id()).unwrap();
+        assert_eq!(reopened.wavelets().unwrap().len(), 2);
+        for live in [&root, &private] {
+            let replayed = Wavelet::replay(&store, wave.id(), live.id()).unwrap();
+            assert_eq!(replayed.content(), live.content());
+            assert_eq!(
+                reopened.wavelet(live.id()).unwrap().content(),
+                live.content()
+            );
+        }
+    }
+
+    #[test]
+    fn wavelet_documents_for_a_participants_own_data_belong_to_them_alone() {
+        let store = store();
+        let wave = Wave::create(&store, "Trip plan", ADA).unwrap();
+        wave.root().unwrap().add_participant(BOB).unwrap();
+
+        let mut adas = wave.user_data("Ada@Example.org").unwrap();
+        assert_eq!(adas.id(), "user+ada@example.org");
+        assert_eq!(adas.participants().unwrap(), [ADA]);
+        adas.add_blip(ADA, "note to self").unwrap();
+        assert!(matches!(
+            adas.add_blip(BOB, "peeking"),
+            Err(WaveError::NotParticipant(_))
+        ));
+
+        // Bob's is a different wavelet with nothing of Ada's in it.
+        let bobs = wave.user_data(BOB).unwrap();
+        assert_eq!(bobs.id(), "user+bob@example.org");
+        assert!(bobs.blips_under(None).unwrap().is_empty());
+
+        // Asking again opens the same wavelet with its content.
+        let again = wave.user_data(ADA).unwrap();
+        assert_eq!(again.content(), adas.content());
+        assert_eq!(wave.wavelets().unwrap().len(), 3);
+
+        // Someone who takes no part in the wave gets no wavelet in it, and
+        // cannot start a conversation in it.
+        assert!(matches!(
+            wave.user_data("eve@example.org"),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert!(matches!(
+            wave.new_conversation("eve@example.org"),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert_eq!(wave.wavelets().unwrap().len(), 3);
+        assert!(matches!(
+            Wave::open(&store, "example.org/w+none"),
+            Err(WaveError::Store(StoreError::UnknownWave(_)))
+        ));
     }
 }

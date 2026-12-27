@@ -11,7 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use toskr_store::{ROOT_WAVELET, Store};
-use toskr_wave::{BlipId, Document, Wave};
+use toskr_wave::{BlipId, Document, Wave, Wavelet};
 
 use crate::protocol::{ClientMessage, ErrorCode, Frame, FrameKind, ServerMessage, from_hex};
 
@@ -28,8 +28,10 @@ struct TestServer {
     path: PathBuf,
     /// The id of the wave the tests work in.
     wave: String,
-    /// The blip the wave starts with, holding the text "Plan".
+    /// The blip the wave's main conversation starts with, holding "Plan".
     blip: BlipId,
+    /// A second conversation in the wave that only Ada takes part in.
+    private: String,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -50,11 +52,14 @@ impl TestServer {
         for (address, name) in [(ADA, "Ada"), (BOB, "Bob"), (EVE, "Eve")] {
             store.create_account(address, name, PASSWORD).unwrap();
         }
-        let (wave, blip) = {
-            let mut wave = Wave::create(&store, "Trip plan", ADA).unwrap();
-            wave.add_participant(BOB).unwrap();
-            let blip = wave.add_blip(ADA, "Plan").unwrap();
-            (wave.id().to_owned(), blip)
+        let (wave, blip, private) = {
+            let wave = Wave::create(&store, "Trip plan", ADA).unwrap();
+            let mut root = wave.root().unwrap();
+            root.add_participant(BOB).unwrap();
+            let blip = root.add_blip(ADA, "Plan").unwrap();
+            let mut private = wave.new_conversation(ADA).unwrap();
+            private.add_blip(ADA, "A surprise for Bob").unwrap();
+            (wave.id().to_owned(), blip, private.id().to_owned())
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -67,6 +72,7 @@ impl TestServer {
             path,
             wave,
             blip,
+            private,
             task,
         }
     }
@@ -80,7 +86,7 @@ impl TestServer {
     /// second connection to the same store file, equals `document`.
     fn assert_log_matches(&self, document: &Document) {
         let store = self.store();
-        let replayed = Wave::replay(&store, &self.wave).unwrap();
+        let replayed = Wavelet::replay(&store, &self.wave, ROOT_WAVELET).unwrap();
         assert_eq!(replayed.content(), document.content());
     }
 }
@@ -127,10 +133,16 @@ impl Client {
         self.socket.send(WsMessage::text(text)).await.unwrap();
     }
 
+    /// Sends an update for the wave's main conversation.
     async fn send_update(&mut self, wave: &str, payload: Vec<u8>) {
+        self.send_update_to(wave, ROOT_WAVELET, payload).await;
+    }
+
+    async fn send_update_to(&mut self, wave: &str, wavelet: &str, payload: Vec<u8>) {
         let frame = Frame {
             kind: FrameKind::Update,
             wave: wave.to_owned(),
+            wavelet: wavelet.to_owned(),
             payload,
         };
         let bytes = frame.encode().unwrap();
@@ -172,27 +184,40 @@ impl Client {
         self.next_control().await
     }
 
+    /// Asks to open the wave's main conversation.
     async fn request_open(&mut self, wave: &str) -> ServerMessage {
+        self.request_open_wavelet(wave, ROOT_WAVELET).await
+    }
+
+    async fn request_open_wavelet(&mut self, wave: &str, wavelet: &str) -> ServerMessage {
         self.send(&ClientMessage::Open {
             wave: wave.to_owned(),
+            wavelet: wavelet.to_owned(),
         })
         .await;
         self.next_control().await
     }
 
-    /// Opens the wave and returns a replica built from its snapshot.
+    /// Opens the wave's main conversation and returns a replica built from
+    /// its snapshot.
     async fn open(&mut self, wave: &str) -> Document {
-        let opened = self.request_open(wave).await;
+        self.open_wavelet(wave, ROOT_WAVELET).await
+    }
+
+    /// Opens a wavelet and returns a replica built from its snapshot.
+    async fn open_wavelet(&mut self, wave: &str, wavelet: &str) -> Document {
+        let opened = self.request_open_wavelet(wave, wavelet).await;
         assert!(
-            matches!(&opened, ServerMessage::Opened { wave: id, .. } if id == wave),
+            matches!(&opened, ServerMessage::Opened { wave: w, wavelet: l, .. } if w == wave && l == wavelet),
             "unexpected answer to open: {opened:?}"
         );
         match self.next().await {
             Incoming::Frame(Frame {
                 kind: FrameKind::Snapshot,
-                wave: id,
+                wave: w,
+                wavelet: l,
                 payload,
-            }) if id == wave => Document::from_snapshot(&payload).unwrap(),
+            }) if w == wave && l == wavelet => Document::from_snapshot(&payload).unwrap(),
             other => panic!("expected the snapshot, got {other:?}"),
         }
     }
@@ -200,14 +225,29 @@ impl Client {
     /// Sends the replica's pending changes and waits for the server to
     /// confirm them, applying any updates from others that arrive meanwhile.
     async fn submit(&mut self, wave: &str, document: &mut Document) -> Option<u64> {
+        self.submit_to(wave, ROOT_WAVELET, document).await
+    }
+
+    async fn submit_to(
+        &mut self,
+        wave: &str,
+        wavelet: &str,
+        document: &mut Document,
+    ) -> Option<u64> {
         let update = document.take_update().unwrap().expect("nothing to submit");
-        self.send_update(wave, update).await;
+        self.send_update_to(wave, wavelet, update).await;
         loop {
             match self.next().await {
-                Incoming::Control(ServerMessage::Submitted { wave: id, seq }) if id == wave => {
+                Incoming::Control(ServerMessage::Submitted {
+                    wave: w,
+                    wavelet: l,
+                    seq,
+                }) if w == wave && l == wavelet => {
                     return seq;
                 }
-                Incoming::Frame(frame) if frame.kind == FrameKind::Update => {
+                Incoming::Frame(frame)
+                    if frame.kind == FrameKind::Update && frame.wavelet == wavelet =>
+                {
                     document.import(&frame.payload).unwrap();
                 }
                 other => panic!("expected submitted, got {other:?}"),
@@ -287,6 +327,7 @@ async fn late_joiner_gets_current_state_and_then_updates() {
         opened,
         ServerMessage::Opened {
             wave: server.wave.clone(),
+            wavelet: ROOT_WAVELET.to_owned(),
             seq: 2
         }
     );
@@ -403,6 +444,7 @@ async fn bad_requests_are_refused_and_not_passed_on() {
     let snapshot = Frame {
         kind: FrameKind::Snapshot,
         wave: server.wave.clone(),
+        wavelet: ROOT_WAVELET.to_owned(),
         payload: Vec::new(),
     };
     ada.socket
@@ -423,6 +465,7 @@ async fn bad_requests_are_refused_and_not_passed_on() {
         ada.next_control().await,
         ServerMessage::Submitted {
             wave: server.wave.clone(),
+            wavelet: ROOT_WAVELET.to_owned(),
             seq: Some(2)
         }
     );
@@ -431,6 +474,7 @@ async fn bad_requests_are_refused_and_not_passed_on() {
         ada.next_control().await,
         ServerMessage::Submitted {
             wave: server.wave.clone(),
+            wavelet: ROOT_WAVELET.to_owned(),
             seq: None
         }
     );
@@ -456,7 +500,7 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
 
     // He is told what the server has, not that there was nothing new.
     let have = match bob.next_control().await {
-        ServerMessage::MissingDependencies { wave, have } if wave == server.wave => {
+        ServerMessage::MissingDependencies { wave, have, .. } if wave == server.wave => {
             from_hex(&have).expect("the version is hexadecimal")
         }
         other => panic!("expected missing-dependencies, got {other:?}"),
@@ -476,7 +520,7 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
                 .len(),
             2
         );
-        let logged = Wave::replay(&store, &server.wave).unwrap();
+        let logged = Wavelet::replay(&store, &server.wave, ROOT_WAVELET).unwrap();
         assert_eq!(logged.blip(server.blip).unwrap().text, "The Plan");
         assert!(logged.blips_under(Some(server.blip)).unwrap().is_empty());
     }
@@ -491,6 +535,7 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
         bob.next_control().await,
         ServerMessage::Submitted {
             wave: server.wave.clone(),
+            wavelet: ROOT_WAVELET.to_owned(),
             seq: Some(3)
         }
     );
@@ -499,4 +544,116 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
     assert_eq!(ada_doc.blips_under(Some(server.blip)).unwrap().len(), 1);
     assert_eq!(ada_doc.content(), bob_doc.content());
     server.assert_log_matches(&ada_doc);
+}
+
+#[tokio::test]
+async fn wavelet_access_is_decided_wavelet_by_wavelet() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut bob_root = bob.open(&server.wave).await;
+
+    // Bob is in the wave's main conversation but not in Ada's private one.
+    // He is refused exactly as for a wavelet that does not exist.
+    let refused = bob
+        .request_open_wavelet(&server.wave, &server.private)
+        .await;
+    assert!(is_error(&refused, ErrorCode::Forbidden));
+    assert_eq!(
+        bob.request_open_wavelet(&server.wave, "conv+none").await,
+        refused
+    );
+
+    // Ada opens it and writes. Bob, who has the main conversation open,
+    // hears nothing of it and cannot write to it.
+    let mut ada_private = ada.open_wavelet(&server.wave, &server.private).await;
+    assert_eq!(
+        ada_private.blips_under(None).unwrap()[0].text,
+        "A surprise for Bob"
+    );
+    assert!(bob_root.blips_under(None).unwrap().len() == 1);
+    ada_private.add_blip(ADA, "Cake at four").unwrap();
+    assert_eq!(
+        ada.submit_to(&server.wave, &server.private, &mut ada_private)
+            .await,
+        Some(2)
+    );
+    bob.expect_silence().await;
+    let stolen = ada_private
+        .updates_since(&Document::new().version())
+        .unwrap();
+    bob.send_update_to(&server.wave, &server.private, stolen)
+        .await;
+    assert!(is_error(&bob.next_control().await, ErrorCode::Forbidden));
+
+    // What Bob writes in the main conversation does not reach the private one.
+    let mut ada_root = ada.open(&server.wave).await;
+    bob_root.edit_blip(server.blip, 4, 0, " B").unwrap();
+    assert_eq!(bob.submit(&server.wave, &mut bob_root).await, Some(2));
+    ada.follow_until(&mut ada_root, server.blip, "Plan B").await;
+    ada.expect_silence().await;
+
+    // Each wavelet's log holds only its own changes.
+    let store = server.store();
+    assert_eq!(
+        store
+            .changes_after(&server.wave, ROOT_WAVELET, 0)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .changes_after(&server.wave, &server.private, 0)
+            .unwrap()
+            .len(),
+        2
+    );
+    let logged = Wavelet::replay(&store, &server.wave, &server.private).unwrap();
+    assert_eq!(logged.content(), ada_private.content());
+}
+
+#[tokio::test]
+async fn wavelet_access_to_own_data_is_for_its_owner_alone() {
+    let server = TestServer::start().await;
+    let adas = format!("user+{ADA}");
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut eve = Client::signed_in(&server, EVE).await;
+
+    // Ada's own wavelet is made when she first opens it, and starts empty.
+    let mut ada_own = ada.open_wavelet(&server.wave, &adas).await;
+    assert!(ada_own.blips_under(None).unwrap().is_empty());
+    ada_own.add_blip(ADA, "note to self").unwrap();
+    assert_eq!(
+        ada.submit_to(&server.wave, &adas, &mut ada_own).await,
+        Some(1)
+    );
+
+    // Bob takes part in the wave but may not open Ada's wavelet.
+    assert!(is_error(
+        &bob.request_open_wavelet(&server.wave, &adas).await,
+        ErrorCode::Forbidden
+    ));
+    // He has one of his own, with nothing of Ada's in it.
+    let bob_own = bob.open_wavelet(&server.wave, &format!("user+{BOB}")).await;
+    assert!(bob_own.blips_under(None).unwrap().is_empty());
+    bob.expect_silence().await;
+
+    // Eve takes no part in the wave, so she gets no wavelet in it, not even
+    // one named after her, and none is created by her asking.
+    assert!(is_error(
+        &eve.request_open_wavelet(&server.wave, &format!("user+{EVE}"))
+            .await,
+        ErrorCode::Forbidden
+    ));
+    let store = server.store();
+    let wavelets = store.wavelets(&server.wave).unwrap();
+    assert_eq!(wavelets.len(), 4, "{wavelets:?}");
+    assert!(!wavelets.iter().any(|id| id.contains(EVE)));
+
+    // Ada's wavelet is there when she comes back on a new connection.
+    let mut again = Client::signed_in(&server, ADA).await;
+    let reopened = again.open_wavelet(&server.wave, &adas).await;
+    assert_eq!(reopened.content(), ada_own.content());
 }

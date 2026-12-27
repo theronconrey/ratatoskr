@@ -1,8 +1,8 @@
 //! Ratatoskr's server: live wave sync over WebSocket.
 //!
-//! A client connects to `/ws`, signs in, opens waves and submits changes.
-//! The server applies each change to the wave, appends it to the wave's
-//! change log and passes it on to everyone else who has the wave open. The
+//! A client connects to `/ws`, signs in, opens wavelets and submits changes.
+//! The server applies each change to the wavelet, appends it to the wavelet's
+//! change log and passes it on to everyone else who has the wavelet open. The
 //! wire format is described in [`protocol`].
 //!
 //! All state lives in the [`Hub`], a single thread that owns the store. The
@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use toskr_store::Store;
 
 pub use crate::hub::Hub;
-use crate::hub::{ConnId, Refusal, Updates};
+use crate::hub::{ConnId, Refusal, Updates, WaveletName};
 use crate::protocol::{ClientMessage, ErrorCode, Frame, FrameKind, ServerMessage, to_hex};
 
 /// Serves `store` to clients connecting to `listener` until the task is
@@ -114,14 +114,15 @@ impl Session {
                     }
                 }
             }
-            ClientMessage::Open { wave } => {
+            ClientMessage::Open { wave, wavelet } => {
                 let Some(user) = self.user.clone() else {
                     return vec![unauthenticated()];
                 };
-                let opened = self
-                    .hub
-                    .open(self.conn, user, wave.clone(), updates.clone())
-                    .await;
+                let name = WaveletName {
+                    wave: wave.clone(),
+                    wavelet: wavelet.clone(),
+                };
+                let opened = self.hub.open(self.conn, user, name, updates.clone()).await;
                 let opened = match opened {
                     Ok(opened) => opened,
                     Err(refusal) => return vec![refused(refusal)],
@@ -129,14 +130,16 @@ impl Session {
                 let snapshot = Frame {
                     kind: FrameKind::Snapshot,
                     wave: wave.clone(),
+                    wavelet: wavelet.clone(),
                     payload: opened.snapshot,
                 };
                 let Some(bytes) = snapshot.encode() else {
-                    return vec![refuse(ErrorCode::BadRequest, "the wave id is too long")];
+                    return vec![refuse(ErrorCode::BadRequest, "an id is too long")];
                 };
                 vec![
                     control(&ServerMessage::Opened {
                         wave,
+                        wavelet,
                         seq: opened.seq,
                     }),
                     Message::Binary(bytes.into()),
@@ -154,17 +157,23 @@ impl Session {
         else {
             return refuse(ErrorCode::BadRequest, "the frame is not an update");
         };
+        let name = WaveletName {
+            wave: frame.wave,
+            wavelet: frame.wavelet,
+        };
         let submitted = self
             .hub
-            .submit(self.conn, user, frame.wave.clone(), frame.payload)
+            .submit(self.conn, user, name.clone(), frame.payload)
             .await;
         match submitted {
             Ok(seq) => control(&ServerMessage::Submitted {
-                wave: frame.wave,
+                wave: name.wave,
+                wavelet: name.wavelet,
                 seq,
             }),
             Err(Refusal::Missing(have)) => control(&ServerMessage::MissingDependencies {
-                wave: frame.wave,
+                wave: name.wave,
+                wavelet: name.wavelet,
                 have: to_hex(&have),
             }),
             Err(refusal) => refused(refusal),
@@ -194,7 +203,7 @@ fn refused(refusal: Refusal) -> Message {
     match refusal {
         Refusal::Forbidden => refuse(
             ErrorCode::Forbidden,
-            "there is no such wave, or you may not do this with it",
+            "there is no such wavelet, or you may not do this with it",
         ),
         // Only a submitted update can be missing dependencies, and that case
         // is answered where the wave is known. Anywhere else it is a refusal.

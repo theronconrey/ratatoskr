@@ -1,10 +1,14 @@
-//! The hub: one thread that owns the store and every open wave.
+//! The hub: one thread that owns the store and every open wavelet.
 //!
 //! This is Hula's store agent, in process. Connections never touch the store
 //! or a document themselves. They send the hub a command and wait for the
-//! answer, so every change to a wave happens in one place, in one order, and
-//! opening a wave and subscribing to its updates is a single step with
+//! answer, so every change to a wavelet happens in one place, in one order,
+//! and opening a wavelet and subscribing to its updates is a single step with
 //! nothing able to slip in between.
+//!
+//! Access is decided wavelet by wavelet. A conversation wavelet can be opened
+//! by its participants. A participant's own wavelet, `user+<address>`, can be
+//! opened only by that participant, and only if they take part in the wave.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,26 +18,26 @@ use std::thread;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
-use toskr_store::{ROOT_WAVELET, Store};
-use toskr_wave::{Wave, WaveError};
+use toskr_store::{Store, USER_DATA_PREFIX};
+use toskr_wave::{Wave, WaveError, Wavelet};
 
 use crate::protocol::{Frame, FrameKind};
 
 /// Identifies one connection for as long as it lasts.
 pub(crate) type ConnId = u64;
 
-/// Where a connection receives the update frames of the waves it has open.
+/// Where a connection receives the update frames of the wavelets it has open.
 pub(crate) type Updates = UnboundedSender<Arc<Frame>>;
 
 /// Why the hub refused a request.
 #[derive(Debug)]
 pub(crate) enum Refusal {
-    /// The wave does not exist, or the user may not do this with it.
+    /// The wavelet does not exist, or the user may not do this with it.
     Forbidden,
     /// The update is not one the document engine accepts.
     Rejected,
-    /// The update builds on changes the wave does not have. Carries the
-    /// wave's version, so the client can send everything since then.
+    /// The update builds on changes the wavelet does not have. Carries the
+    /// wavelet's version, so the client can send everything since then.
     Missing(Vec<u8>),
     /// The store or the hub failed.
     Internal(String),
@@ -50,7 +54,14 @@ impl From<WaveError> for Refusal {
     }
 }
 
-/// A wave's state when it was opened: its log position and a snapshot.
+/// Names one wavelet: the wave it belongs to and its id within that wave.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct WaveletName {
+    pub wave: String,
+    pub wavelet: String,
+}
+
+/// A wavelet's state when it was opened: its log position and a snapshot.
 pub(crate) struct Opened {
     pub seq: u64,
     pub snapshot: Vec<u8>,
@@ -65,14 +76,14 @@ enum Command {
     Open {
         conn: ConnId,
         address: String,
-        wave: String,
+        name: WaveletName,
         updates: Updates,
         reply: oneshot::Sender<Result<Opened, Refusal>>,
     },
     Submit {
         conn: ConnId,
         address: String,
-        wave: String,
+        name: WaveletName,
         bytes: Vec<u8>,
         reply: oneshot::Sender<Result<Option<u64>, Refusal>>,
     },
@@ -119,39 +130,39 @@ impl Hub {
         answer.await.ok().flatten()
     }
 
-    /// Opens a wave for a connection and subscribes it to later updates.
+    /// Opens a wavelet for a connection and subscribes it to later updates.
     pub(crate) async fn open(
         &self,
         conn: ConnId,
         address: String,
-        wave: String,
+        name: WaveletName,
         updates: Updates,
     ) -> Result<Opened, Refusal> {
         let (reply, answer) = oneshot::channel();
         self.send(Command::Open {
             conn,
             address,
-            wave,
+            name,
             updates,
             reply,
         });
         answer.await.unwrap_or_else(|_| Err(stopped()))
     }
 
-    /// Applies a connection's update to a wave it has open and passes it on
-    /// to the wave's other subscribers.
+    /// Applies a connection's update to a wavelet it has open and passes it
+    /// on to the wavelet's other subscribers.
     pub(crate) async fn submit(
         &self,
         conn: ConnId,
         address: String,
-        wave: String,
+        name: WaveletName,
         bytes: Vec<u8>,
     ) -> Result<Option<u64>, Refusal> {
         let (reply, answer) = oneshot::channel();
         self.send(Command::Submit {
             conn,
             address,
-            wave,
+            name,
             bytes,
             reply,
         });
@@ -174,14 +185,20 @@ fn stopped() -> Refusal {
     Refusal::Internal("the hub has stopped".to_owned())
 }
 
-/// A wave held open because at least one connection is subscribed to it.
-struct OpenWave<'s> {
-    wave: Wave<'s>,
+fn internal<E: std::fmt::Display>(err: E) -> Refusal {
+    Refusal::Internal(err.to_string())
+}
+
+/// A wavelet held open because at least one connection is subscribed to it.
+struct OpenWavelet<'s> {
+    wavelet: Wavelet<'s>,
     subscribers: Vec<(ConnId, Updates)>,
 }
 
+type OpenWavelets<'s> = HashMap<WaveletName, OpenWavelet<'s>>;
+
 fn run(store: &Store, inbox: &Receiver<Command>) {
-    let mut waves: HashMap<String, OpenWave<'_>> = HashMap::new();
+    let mut open_wavelets: OpenWavelets<'_> = HashMap::new();
     while let Ok(command) = inbox.recv() {
         match command {
             Command::Authenticate {
@@ -194,23 +211,30 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
             Command::Open {
                 conn,
                 address,
-                wave,
+                name,
                 updates,
                 reply,
             } => {
-                let _ = reply.send(open(store, &mut waves, conn, &address, &wave, updates));
+                let _ = reply.send(open(
+                    store,
+                    &mut open_wavelets,
+                    conn,
+                    &address,
+                    name,
+                    updates,
+                ));
             }
             Command::Submit {
                 conn,
                 address,
-                wave,
+                name,
                 bytes,
                 reply,
             } => {
-                let _ = reply.send(submit(&mut waves, conn, &address, &wave, &bytes));
+                let _ = reply.send(submit(&mut open_wavelets, conn, &address, &name, &bytes));
             }
             Command::Close { conn } => {
-                waves.retain(|_, open| {
+                open_wavelets.retain(|_, open| {
                     open.subscribers.retain(|(id, _)| *id != conn);
                     !open.subscribers.is_empty()
                 });
@@ -230,36 +254,50 @@ fn authenticate(store: &Store, address: &str, password: &str) -> Option<String> 
         .map(|account| account.address)
 }
 
+/// Whether `address`, a signed-in account's address as stored, may open the
+/// wavelet. A wave or wavelet that does not exist is simply not allowed, so
+/// the answer does not reveal what exists.
+fn may_open(store: &Store, address: &str, name: &WaveletName) -> Result<bool, Refusal> {
+    if let Some(owner) = name.wavelet.strip_prefix(USER_DATA_PREFIX) {
+        // A participant's own wavelet: theirs alone, and only while they
+        // take part in the wave.
+        return Ok(owner == address && store.takes_part(&name.wave, address).map_err(internal)?);
+    }
+    store
+        .is_participant(&name.wave, &name.wavelet, address)
+        .map_err(internal)
+}
+
 fn open<'s>(
     store: &'s Store,
-    waves: &mut HashMap<String, OpenWave<'s>>,
+    open_wavelets: &mut OpenWavelets<'s>,
     conn: ConnId,
     address: &str,
-    id: &str,
+    name: WaveletName,
     updates: Updates,
 ) -> Result<Opened, Refusal> {
-    // An unknown wave has no participants, so it is refused the same way as
-    // one the user is not part of.
-    let allowed = store
-        .is_participant(id, ROOT_WAVELET, address)
-        .map_err(|err| Refusal::Internal(err.to_string()))?;
-    if !allowed {
+    if !may_open(store, address, &name)? {
         return Err(Refusal::Forbidden);
     }
-    if !waves.contains_key(id) {
-        let wave = Wave::open(store, id)?;
-        waves.insert(
-            id.to_owned(),
-            OpenWave {
-                wave,
+    if !open_wavelets.contains_key(&name) {
+        let wavelet = if name.wavelet.starts_with(USER_DATA_PREFIX) {
+            // Made on first use.
+            Wave::open(store, &name.wave)?.user_data(address)?
+        } else {
+            Wavelet::open(store, &name.wave, &name.wavelet)?
+        };
+        open_wavelets.insert(
+            name.clone(),
+            OpenWavelet {
+                wavelet,
                 subscribers: Vec::new(),
             },
         );
     }
-    let open = waves.get_mut(id).ok_or_else(stopped)?;
+    let open = open_wavelets.get_mut(&name).ok_or_else(stopped)?;
     let opened = Opened {
-        seq: open.wave.seq(),
-        snapshot: open.wave.export_snapshot()?,
+        seq: open.wavelet.seq(),
+        snapshot: open.wavelet.export_snapshot()?,
     };
     open.subscribers.retain(|(other, _)| *other != conn);
     open.subscribers.push((conn, updates));
@@ -267,27 +305,28 @@ fn open<'s>(
 }
 
 fn submit(
-    waves: &mut HashMap<String, OpenWave<'_>>,
+    open_wavelets: &mut OpenWavelets<'_>,
     conn: ConnId,
     address: &str,
-    id: &str,
+    name: &WaveletName,
     bytes: &[u8],
 ) -> Result<Option<u64>, Refusal> {
-    // A connection may only write to a wave it has opened, which is also
+    // A connection may only write to a wavelet it has opened, which is also
     // what makes sure it was allowed to.
-    let open = waves
-        .get_mut(id)
+    let open = open_wavelets
+        .get_mut(name)
         .filter(|open| open.subscribers.iter().any(|(other, _)| *other == conn))
         .ok_or(Refusal::Forbidden)?;
-    let Some((seq, applied)) = open.wave.apply_update(address, bytes)? else {
+    let Some((seq, applied)) = open.wavelet.apply_update(address, bytes)? else {
         return Ok(None);
     };
     let frame = Arc::new(Frame {
         kind: FrameKind::Update,
-        wave: id.to_owned(),
+        wave: name.wave.clone(),
+        wavelet: name.wavelet.clone(),
         payload: applied,
     });
-    // Everyone else with the wave open gets the change. A subscriber whose
+    // Everyone else with the wavelet open gets the change. A subscriber whose
     // connection has gone is dropped here.
     open.subscribers
         .retain(|(other, updates)| *other == conn || updates.send(Arc::clone(&frame)).is_ok());

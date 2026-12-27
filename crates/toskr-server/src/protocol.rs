@@ -6,15 +6,21 @@
 //!
 //! ```text
 //! byte 0        kind: 1 = snapshot, 2 = update
-//! bytes 1..3    length of the wave id in bytes, big-endian
+//! 2 bytes       length of the wave id in bytes, big-endian
 //! then          the wave id, UTF-8
+//! 2 bytes       length of the wavelet id in bytes, big-endian
+//! then          the wavelet id, UTF-8
 //! then          the payload
 //! ```
 //!
-//! A session runs: `authenticate`, then `open` for each wave of interest. The
-//! server answers `open` with `opened` followed by a snapshot frame, and from
-//! then on sends an update frame whenever another participant changes that
-//! wave. A client submits its own changes as update frames and gets
+//! A wave is a container of wavelets, and it is a wavelet that is opened,
+//! changed and subscribed to: `conv+root` is a wave's main conversation, and
+//! `user+<address>` is one participant's own data, which only they can open.
+//!
+//! A session runs: `authenticate`, then `open` for each wavelet of interest.
+//! The server answers `open` with `opened` followed by a snapshot frame, and
+//! from then on sends an update frame whenever another participant changes
+//! that wavelet. A client submits its own changes as update frames and gets
 //! `submitted` back for each.
 //!
 //! An update that builds on changes the server does not have is refused with
@@ -31,8 +37,13 @@ use serde::{Deserialize, Serialize};
 pub enum ClientMessage {
     /// Sign in. Must come before anything else.
     Authenticate { address: String, password: String },
-    /// Ask for a wave's current state and its later updates.
-    Open { wave: String },
+    /// Ask for a wavelet's current state and its later updates. Without
+    /// `wavelet`, the wave's main conversation is meant.
+    Open {
+        wave: String,
+        #[serde(default = "root_wavelet")]
+        wavelet: String,
+    },
 }
 
 /// A control message from the server.
@@ -41,19 +52,35 @@ pub enum ClientMessage {
 pub enum ServerMessage {
     /// The connection is signed in as `address`.
     Authenticated { address: String },
-    /// The wave is open. Its snapshot frame follows; `seq` is the position in
-    /// the wave's change log that the snapshot stands at.
-    Opened { wave: String, seq: u64 },
+    /// The wavelet is open. Its snapshot frame follows; `seq` is the position
+    /// in the wavelet's change log that the snapshot stands at.
+    Opened {
+        wave: String,
+        wavelet: String,
+        seq: u64,
+    },
     /// An update frame was applied. `seq` is its position in the change log,
     /// or absent if the update held nothing the server did not already have.
-    Submitted { wave: String, seq: Option<u64> },
+    Submitted {
+        wave: String,
+        wavelet: String,
+        seq: Option<u64>,
+    },
     /// An update frame was refused because it builds on changes the server
     /// does not have, and nothing from it was kept. `have` is the server's
     /// version of the wave in hexadecimal (see [`to_hex`]); the client should
     /// send one update holding everything since that version.
-    MissingDependencies { wave: String, have: String },
+    MissingDependencies {
+        wave: String,
+        wavelet: String,
+        have: String,
+    },
     /// The last request was refused.
     Error { code: ErrorCode, message: String },
+}
+
+fn root_wavelet() -> String {
+    toskr_store::ROOT_WAVELET.to_owned()
 }
 
 /// Bytes as lower-case hexadecimal, for carrying a version in JSON.
@@ -106,27 +133,30 @@ pub enum FrameKind {
     Update,
 }
 
-/// A binary frame: document data for one wave.
+/// A binary frame: document data for one wavelet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub kind: FrameKind,
     pub wave: String,
+    pub wavelet: String,
     pub payload: Vec<u8>,
 }
 
 impl Frame {
-    /// The frame as bytes for the wire. Returns `None` if the wave id is too
-    /// long for its two-byte length.
+    /// The frame as bytes for the wire. Returns `None` if an id is too long
+    /// for its two-byte length.
     pub fn encode(&self) -> Option<Vec<u8>> {
-        let id = self.wave.as_bytes();
-        let length = u16::try_from(id.len()).ok()?;
-        let mut bytes = Vec::with_capacity(3 + id.len() + self.payload.len());
+        let mut bytes =
+            Vec::with_capacity(5 + self.wave.len() + self.wavelet.len() + self.payload.len());
         bytes.push(match self.kind {
             FrameKind::Snapshot => 1,
             FrameKind::Update => 2,
         });
-        bytes.extend_from_slice(&length.to_be_bytes());
-        bytes.extend_from_slice(id);
+        for id in [&self.wave, &self.wavelet] {
+            let length = u16::try_from(id.len()).ok()?;
+            bytes.extend_from_slice(&length.to_be_bytes());
+            bytes.extend_from_slice(id.as_bytes());
+        }
         bytes.extend_from_slice(&self.payload);
         Some(bytes)
     }
@@ -139,18 +169,26 @@ impl Frame {
             2 => FrameKind::Update,
             _ => return None,
         };
-        let (length, rest) = rest.split_first_chunk::<2>()?;
-        let length = usize::from(u16::from_be_bytes(*length));
-        if rest.len() < length {
-            return None;
-        }
-        let (id, payload) = rest.split_at(length);
+        let (wave, rest) = take_id(rest)?;
+        let (wavelet, payload) = take_id(rest)?;
         Some(Self {
             kind,
-            wave: std::str::from_utf8(id).ok()?.to_owned(),
+            wave,
+            wavelet,
             payload: payload.to_vec(),
         })
     }
+}
+
+/// Reads a length-prefixed id from the front of `bytes`.
+fn take_id(bytes: &[u8]) -> Option<(String, &[u8])> {
+    let (length, rest) = bytes.split_first_chunk::<2>()?;
+    let length = usize::from(u16::from_be_bytes(*length));
+    if rest.len() < length {
+        return None;
+    }
+    let (id, rest) = rest.split_at(length);
+    Some((std::str::from_utf8(id).ok()?.to_owned(), rest))
 }
 
 #[cfg(test)]
@@ -159,14 +197,25 @@ mod tests {
 
     #[test]
     fn frames_round_trip() {
-        for (kind, wave, payload) in [
-            (FrameKind::Snapshot, "w+1", b"abc".as_slice()),
-            (FrameKind::Update, "", b"".as_slice()),
-            (FrameKind::Update, "wåve", &[0, 255, 2]),
+        for (kind, wave, wavelet, payload) in [
+            (
+                FrameKind::Snapshot,
+                "example.org/w+1",
+                "conv+root",
+                b"abc".as_slice(),
+            ),
+            (FrameKind::Update, "", "", b"".as_slice()),
+            (
+                FrameKind::Update,
+                "wåve",
+                "user+ada@example.org",
+                &[0, 255, 2],
+            ),
         ] {
             let frame = Frame {
                 kind,
                 wave: wave.to_owned(),
+                wavelet: wavelet.to_owned(),
                 payload: payload.to_vec(),
             };
             assert_eq!(Frame::decode(&frame.encode().unwrap()), Some(frame));
@@ -179,13 +228,19 @@ mod tests {
         assert_eq!(Frame::decode(&[9, 0, 0]), None);
         assert_eq!(Frame::decode(&[1, 0]), None);
         assert_eq!(Frame::decode(&[1, 0, 5, b'w']), None);
-        assert_eq!(Frame::decode(&[1, 0, 1, 0xff]), None);
-        let long = Frame {
-            kind: FrameKind::Update,
-            wave: "w".repeat(70_000),
-            payload: Vec::new(),
-        };
-        assert_eq!(long.encode(), None);
+        assert_eq!(Frame::decode(&[1, 0, 1, 0xff, 0, 0]), None);
+        // A wave id with no wavelet id after it.
+        assert_eq!(Frame::decode(&[1, 0, 1, b'w']), None);
+        assert_eq!(Frame::decode(&[1, 0, 1, b'w', 0, 3, b'c']), None);
+        for (wave, wavelet) in [(70_000, 1), (1, 70_000)] {
+            let long = Frame {
+                kind: FrameKind::Update,
+                wave: "w".repeat(wave),
+                wavelet: "c".repeat(wavelet),
+                payload: Vec::new(),
+            };
+            assert_eq!(long.encode(), None);
+        }
     }
 
     #[test]
@@ -200,8 +255,23 @@ mod tests {
 
     #[test]
     fn control_messages_use_kebab_case_tags() {
+        // Without a wavelet, a wave's main conversation is meant.
         let open: ClientMessage = serde_json::from_str(r#"{"type":"open","wave":"w+1"}"#).unwrap();
-        assert!(open == ClientMessage::Open { wave: "w+1".into() });
+        assert!(
+            open == ClientMessage::Open {
+                wave: "w+1".into(),
+                wavelet: "conv+root".into()
+            }
+        );
+        let own: ClientMessage =
+            serde_json::from_str(r#"{"type":"open","wave":"w+1","wavelet":"user+a@b.example"}"#)
+                .unwrap();
+        assert!(
+            own == ClientMessage::Open {
+                wave: "w+1".into(),
+                wavelet: "user+a@b.example".into()
+            }
+        );
         let error = ServerMessage::Error {
             code: ErrorCode::BadCredentials,
             message: "no".into(),
