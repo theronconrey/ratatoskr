@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 mod contacts;
 mod search;
 
-pub use contacts::{Contact, MAX_CONTACT_NAME_BYTES, MAX_CONTACTS};
+pub use contacts::{Contact, MAX_CONTACT_ADDRESS_BYTES, MAX_CONTACT_NAME_BYTES, MAX_CONTACTS};
 pub use search::{MAX_QUERY_BYTES, MAX_SEARCH_HITS, SEARCH_INDEX_VERSION, SearchHit};
 
 /// The schema version this build reads and writes.
@@ -694,6 +694,8 @@ pub enum StoreError {
     UnknownAccount(String),
     /// A contact's name is too long or holds control characters.
     InvalidContactName(String),
+    /// A contact's address is longer than an address can be.
+    ContactAddressTooLong(usize),
     /// The account already has as many contacts as it can keep.
     TooManyContacts(usize),
     /// The search index beside the store cannot be used. It holds nothing
@@ -752,6 +754,9 @@ impl fmt::Display for StoreError {
                 "'{name}' cannot be a contact's name: at most {MAX_CONTACT_NAME_BYTES} bytes \
                  and no control characters"
             ),
+            Self::ContactAddressTooLong(limit) => {
+                write!(f, "a contact's address can be at most {limit} bytes long")
+            }
             Self::TooManyContacts(limit) => {
                 write!(f, "an account can keep at most {limit} contacts")
             }
@@ -1135,7 +1140,10 @@ impl Store {
                 params![wave.id, ROOT_WAVELET, created_at],
             )?;
             tx.commit()?;
-            search::index_title(&self.conn, &wave.id, &wave.title)?;
+            // The wave is made whatever becomes of the search index, which
+            // holds nothing the store does not: a title that could not be
+            // indexed is put right when the index is next caught up.
+            let _ = search::index_title(&self.conn, &wave.id, &wave.title);
             return Ok(wave);
         }
         Err(StoreError::WaveExists(format!("{}/w+…", self.domain)))
@@ -1182,7 +1190,9 @@ impl Store {
         if changed == 0 {
             return Err(StoreError::UnknownWave(id.to_owned()));
         }
-        search::index_title(&self.conn, id, title)?;
+        // As in `create_wave`: the title is set whether or not it could be
+        // indexed.
+        let _ = search::index_title(&self.conn, id, title);
         self.wave(id)?
             .ok_or_else(|| StoreError::UnknownWave(id.to_owned()))
     }

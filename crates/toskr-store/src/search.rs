@@ -23,13 +23,13 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{
-    CONVERSATION_PREFIX, KIND_UPDATE, Result, Store, StoreError, normalize_address, seq_from_sql,
-    seq_to_sql,
+    CONVERSATION_PREFIX, Hash, KIND_UPDATE, Result, Store, StoreError, chain_start,
+    normalize_address, seq_from_sql, seq_to_sql,
 };
 
 /// The version of the index's own layout. An index of another version is
 /// emptied and laid out afresh when the store is opened.
-pub const SEARCH_INDEX_VERSION: u32 = 1;
+pub const SEARCH_INDEX_VERSION: u32 = 2;
 
 /// The longest query that is searched for, in bytes. A longer one finds
 /// nothing.
@@ -83,6 +83,19 @@ pub(crate) fn attach(conn: &Connection, path: Option<&Path>) -> Result<()> {
     );
     let ready = || -> rusqlite::Result<()> {
         conn.execute("ATTACH DATABASE ?1 AS search", params![target])?;
+        // A path SQLite reads as something other than a plain file name
+        // could name the store itself. The index is emptied and laid out
+        // afresh below, so that must never be the store.
+        let files: Vec<String> = conn
+            .prepare("SELECT file FROM pragma_database_list WHERE name IN ('main', 'search')")?
+            .query_map([], |row| row.get::<_, Option<String>>(0))?
+            .map(|file| file.map(Option::unwrap_or_default))
+            .collect::<rusqlite::Result<_>>()?;
+        if files.len() == 2 && !files[0].is_empty() && files[0] == files[1] {
+            return Err(rusqlite::Error::InvalidPath(std::path::PathBuf::from(
+                format!("{target} is the store's own file"),
+            )));
+        }
         let version: u32 =
             conn.pragma_query_value(Some("search"), "user_version", |row| row.get(0))?;
         if version != SEARCH_INDEX_VERSION {
@@ -105,6 +118,7 @@ pub(crate) fn attach(conn: &Connection, path: Option<&Path>) -> Result<()> {
                      wave_id    TEXT NOT NULL,
                      wavelet_id TEXT NOT NULL,
                      seq        INTEGER NOT NULL,
+                     hash       BLOB NOT NULL,
                      PRIMARY KEY (wave_id, wavelet_id)
                  ) STRICT, WITHOUT ROWID;
                  PRAGMA search.user_version = {SEARCH_INDEX_VERSION};
@@ -135,6 +149,10 @@ fn put(
     if let Some(id) = id {
         tx.execute("DELETE FROM search.body WHERE rowid = ?1", params![id])?;
     }
+    // The two characters that mark matched words in a snippet are kept out
+    // of the text, so text cannot pass itself off as a match.
+    let cleaned = text.map(|text| text.replace([MARK_START, MARK_END], " "));
+    let text = cleaned.as_deref();
     match (text.filter(|text| !text.trim().is_empty()), id) {
         (Some(text), Some(id)) => {
             tx.execute(
@@ -168,13 +186,69 @@ pub(crate) fn index_title(conn: &Connection, wave_id: &str, title: &str) -> Resu
     Ok(())
 }
 
+/// The hash of a wavelet's log at position `seq`, or the hash its chain
+/// starts from at position 0.
+fn hash_at(conn: &Connection, wave_id: &str, wavelet_id: &str, seq: u64) -> Result<Hash> {
+    if seq == 0 {
+        return Ok(chain_start(wave_id, wavelet_id));
+    }
+    let hash: Option<Hash> = conn
+        .query_row(
+            "SELECT hash FROM main.wavelet_change
+             WHERE wave_id = ?1 AND wavelet_id = ?2 AND seq = ?3",
+            params![wave_id, wavelet_id, seq_to_sql(seq)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    hash.ok_or_else(|| {
+        StoreError::Inconsistent(format!(
+            "the log of {wave_id} {wavelet_id} has no entry at position {seq}"
+        ))
+    })
+}
+
+/// Records that the index has a conversation as its log stood at `seq`,
+/// with the log's hash there. The hash ties what is indexed to this log:
+/// another store's, or a restored one's, that happens to be as long does
+/// not pass for it.
 fn set_indexed(tx: &Transaction<'_>, wave_id: &str, wavelet_id: &str, seq: u64) -> Result<()> {
+    let hash = hash_at(tx, wave_id, wavelet_id, seq)?;
     tx.execute(
-        "INSERT INTO search.indexed (wave_id, wavelet_id, seq) VALUES (?1, ?2, ?3)
-         ON CONFLICT (wave_id, wavelet_id) DO UPDATE SET seq = excluded.seq",
-        params![wave_id, wavelet_id, seq_to_sql(seq)],
+        "INSERT INTO search.indexed (wave_id, wavelet_id, seq, hash) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (wave_id, wavelet_id)
+         DO UPDATE SET seq = excluded.seq, hash = excluded.hash",
+        params![wave_id, wavelet_id, seq_to_sql(seq), hash],
     )?;
     Ok(())
+}
+
+/// The log position of a wavelet's newest update at or before `through`,
+/// or 0.
+fn last_update(conn: &Connection, wave_id: &str, wavelet_id: &str, through: u64) -> Result<u64> {
+    let seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM main.wavelet_change
+         WHERE wave_id = ?1 AND wavelet_id = ?2 AND kind = ?3 AND seq <= ?4",
+        params![wave_id, wavelet_id, KIND_UPDATE, seq_to_sql(through)],
+        |row| row.get(0),
+    )?;
+    Ok(seq_from_sql(seq))
+}
+
+/// Whether the index holds a conversation as its log stood at `seq`.
+fn indexed_is(conn: &Connection, wave_id: &str, wavelet_id: &str, seq: u64) -> Result<bool> {
+    let indexed: Option<(i64, Hash)> = conn
+        .query_row(
+            "SELECT seq, hash FROM search.indexed WHERE wave_id = ?1 AND wavelet_id = ?2",
+            params![wave_id, wavelet_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match indexed {
+        None => seq == 0,
+        Some((at, hash)) => {
+            seq_from_sql(at) == seq && hash_at(conn, wave_id, wavelet_id, seq).ok() == Some(hash)
+        }
+    })
 }
 
 /// The full-text expression for what someone typed: every word must be
@@ -286,21 +360,8 @@ impl Store {
             return Ok(true);
         }
         let tx = self.conn.unchecked_transaction()?;
-        let indexed: i64 = tx
-            .query_row(
-                "SELECT seq FROM search.indexed WHERE wave_id = ?1 AND wavelet_id = ?2",
-                params![wave_id, wavelet_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        let before: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM wavelet_change
-             WHERE wave_id = ?1 AND wavelet_id = ?2 AND kind = ?3 AND seq < ?4",
-            params![wave_id, wavelet_id, KIND_UPDATE, seq_to_sql(seq)],
-            |row| row.get(0),
-        )?;
-        if indexed != before {
+        let before = last_update(&tx, wave_id, wavelet_id, seq.saturating_sub(1))?;
+        if !indexed_is(&tx, wave_id, wavelet_id, before)? {
             return Ok(false);
         }
         for (item, text) in items {
@@ -313,22 +374,60 @@ impl Store {
 
     /// The conversation wavelets whose text in the index is not that of
     /// their newest logged change, as (wave id, wavelet id): all of them
-    /// after the index was deleted or emptied.
+    /// after the index was deleted or emptied, and any whose log is not
+    /// the one that was indexed.
     pub fn search_index_behind(&self) -> Result<Vec<(String, String)>> {
-        let mut query = self.conn.prepare(
-            "SELECT l.wave_id, l.id FROM main.wavelet l
-             WHERE substr(l.id, 1, length(?1)) = ?1
-               AND COALESCE((SELECT MAX(c.seq) FROM main.wavelet_change c
-                             WHERE c.wave_id = l.wave_id AND c.wavelet_id = l.id
-                               AND c.kind = ?2), 0)
-                != COALESCE((SELECT x.seq FROM search.indexed x
-                             WHERE x.wave_id = l.wave_id AND x.wavelet_id = l.id), 0)
-             ORDER BY l.wave_id, l.id",
+        let conversations: Vec<(String, String)> = {
+            let mut query = self.conn.prepare(
+                "SELECT wave_id, id FROM main.wavelet
+                 WHERE substr(id, 1, length(?1)) = ?1 ORDER BY wave_id, id",
+            )?;
+            let rows = query.query_map(params![CONVERSATION_PREFIX], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut behind = Vec::new();
+        for (wave, wavelet) in conversations {
+            let newest = last_update(&self.conn, &wave, &wavelet, u64::MAX >> 1)?;
+            if !indexed_is(&self.conn, &wave, &wavelet, newest)? {
+                behind.push((wave, wavelet));
+            }
+        }
+        Ok(behind)
+    }
+
+    /// The log position of a wavelet's newest update at or before position
+    /// `through`, or 0 if it has none.
+    pub fn last_update(&self, wave_id: &str, wavelet_id: &str, through: u64) -> Result<u64> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        last_update(&self.conn, wave_id, wavelet_id, through.min(u64::MAX >> 1))
+    }
+
+    /// Removes from the index whatever is there for a wave or a
+    /// conversation the store does not have, as an index left beside a
+    /// store that was replaced would hold. Returns how many items went.
+    pub fn prune_search_index(&self) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let orphan = "wave_id NOT IN (SELECT id FROM main.wave)
+             OR (wavelet_id <> '' AND NOT EXISTS (
+                 SELECT 1 FROM main.wavelet l
+                 WHERE l.wave_id = search.item.wave_id AND l.id = search.item.wavelet_id))";
+        tx.execute(
+            &format!(
+                "DELETE FROM search.body WHERE rowid IN (SELECT id FROM search.item WHERE {orphan})"
+            ),
+            [],
         )?;
-        let rows = query.query_map(params![CONVERSATION_PREFIX, KIND_UPDATE], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<(String, String)>>>()?)
+        let gone = tx.execute(&format!("DELETE FROM search.item WHERE {orphan}"), [])?;
+        tx.execute(
+            "DELETE FROM search.indexed WHERE NOT EXISTS (
+                 SELECT 1 FROM main.wavelet l
+                 WHERE l.wave_id = search.indexed.wave_id AND l.id = search.indexed.wavelet_id)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(gone)
     }
 
     /// Indexes the title of every wave whose title the index does not

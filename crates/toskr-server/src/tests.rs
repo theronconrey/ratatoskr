@@ -3502,6 +3502,11 @@ async fn contacts_over_the_wire_are_kept_for_and_shown_to_their_owner_alone() {
         &ada.add_contact(BOB, &long).await.unwrap_err(),
         ErrorCode::BadRequest
     ));
+    let endless = format!("{}@example.net", "a".repeat(5000));
+    assert!(is_error(
+        &ada.add_contact(&endless, "").await.unwrap_err(),
+        ErrorCode::BadRequest
+    ));
     assert!(is_error(
         &ada.remove_contact("not an address").await.unwrap_err(),
         ErrorCode::BadRequest

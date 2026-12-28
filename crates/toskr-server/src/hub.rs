@@ -70,6 +70,7 @@ impl From<WaveError> for Refusal {
             WaveError::MissingDependencies { have } => Self::Missing(have),
             WaveError::NoSuchPosition { .. } => Self::NoSuchPosition,
             WaveError::Store(StoreError::InvalidContactName(_)) => Self::BadName,
+            WaveError::Store(StoreError::ContactAddressTooLong(_)) => Self::BadAddress,
             WaveError::Store(StoreError::TooManyContacts(_)) => Self::LimitReached,
             other => Self::Internal(other.to_string()),
         }

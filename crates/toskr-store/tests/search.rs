@@ -194,6 +194,73 @@ fn search_finds_wave_text_as_it_is_typed_changed_and_deleted() {
 
     // The index says it is level with every conversation.
     assert!(store.search_index_behind().unwrap().is_empty());
+
+    // Two handles on one conversation, each writing without having seen
+    // what the other just wrote, as two processes would: what is found is
+    // the text as it really is, with both their words, never one handle's
+    // out-of-date view of a message the other changed.
+    let mut one = Wavelet::open(&store, &trip_id, ROOT_WAVELET).unwrap();
+    let mut two = Wavelet::open(&store, &trip_id, ROOT_WAVELET).unwrap();
+    let shared = one.add_blip(ADA, "ocelot").unwrap();
+    two.refresh().unwrap();
+    for round in 0..3 {
+        one.edit_blip(shared, ADA, 0, 0, &format!("narwhal{round} "))
+            .unwrap();
+        // `two` has not seen that edit when it makes its own.
+        two.edit_blip(shared, ADA, 0, 0, &format!("pangolin{round} "))
+            .unwrap();
+        for word in [format!("narwhal{round}"), format!("pangolin{round}")] {
+            assert_eq!(found(&store, ADA, &word), [trip_id.as_str()], "{word}");
+        }
+        assert_eq!(found(&store, ADA, "ocelot"), [trip_id.as_str()]);
+    }
+    let text = Wavelet::open(&store, &trip_id, ROOT_WAVELET)
+        .unwrap()
+        .blip(shared)
+        .unwrap()
+        .text;
+    let hit = &store.search(ADA, "ocelot", 50).unwrap()[0];
+    let indexed: String = hit.snippet.iter().map(|(text, _)| text.as_str()).collect();
+    assert_eq!(indexed, text);
+    assert!(store.search_index_behind().unwrap().is_empty());
+
+    // Everything above was indexed a change at a time. Indexed whole, from
+    // the store alone, every search answers the same.
+    let words = [
+        "ocelot",
+        "narwhal0",
+        "pangolin2",
+        "numbat",
+        "quokka",
+        "wombat",
+        "zanzibar",
+        "numbers",
+        "accounts",
+        "budget",
+        "porto",
+        "cafe",
+        "trip",
+        "n",
+    ];
+    let as_typed: Vec<_> = words
+        .iter()
+        .map(|word| store.search(ADA, word, 50).unwrap())
+        .collect();
+    rebuild_search_index(&store).unwrap();
+    let rebuilt: Vec<_> = words
+        .iter()
+        .map(|word| store.search(ADA, word, 50).unwrap())
+        .collect();
+    assert_eq!(as_typed, rebuilt);
+
+    // Text cannot pass itself off as a match by holding the marks that
+    // surround one.
+    root.add_blip(ADA, "mark \u{2}fake\u{3} axolotl here")
+        .unwrap();
+    assert_eq!(
+        matched(&store.search(ADA, "axolotl", 50).unwrap()[0]),
+        ["axolotl"]
+    );
 }
 
 /// Ada writes everything in these tests; the name says a reply could be
@@ -543,6 +610,202 @@ fn index_rebuilds_from_store_with_the_same_results_after_being_deleted() {
     assert_eq!(store.search(ADA, "lisbon", 50).unwrap(), before[0]);
 }
 
+/// A second, plain connection to a store's file or its index, for doing to
+/// them what the store itself never would.
+fn raw(path: &std::path::Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(path).unwrap()
+}
+
+#[test]
+fn index_rebuilds_from_store_after_it_breaks_and_the_store_is_unharmed_meanwhile() {
+    let file = TempStore::new();
+    let store = Store::open(&file.0, DOMAIN).unwrap();
+    accounts(&store);
+    let wave = Wave::create(&store, "Before", ADA).unwrap();
+    let wave_id = wave.id().to_owned();
+    let mut root = wave.root().unwrap();
+    root.add_blip(ADA, "heron").unwrap();
+    assert_eq!(found(&store, ADA, "heron"), [wave_id.as_str()]);
+
+    // The index breaks under a running store: its tables are gone.
+    raw(&file.index())
+        .execute_batch("DROP TABLE body; DROP TABLE item; DROP TABLE indexed;")
+        .unwrap();
+    assert!(store.search(ADA, "heron", 50).is_err());
+
+    // Everything that is not search goes on working, and is kept: changes
+    // are logged, waves are made with their makers in them, titles are
+    // set. None of it is refused because it could not be indexed.
+    let blip = root.add_blip(ADA, "egret").unwrap();
+    root.edit_blip(blip, ADA, 5, 0, " and ibis").unwrap();
+    root.delete_blip(blip, ADA).unwrap();
+    root.add_blip(ADA, "kingfisher").unwrap();
+    let during = Wave::create(&store, "During", ADA).unwrap();
+    let during_id = during.id().to_owned();
+    assert_eq!(during.root().unwrap().participants().unwrap(), [ADA]);
+    during.root().unwrap().add_blip(ADA, "osprey").unwrap();
+    assert_eq!(
+        store.set_wave_title(&during_id, "Meanwhile").unwrap().title,
+        "Meanwhile"
+    );
+    for id in [&wave_id, &during_id] {
+        store.verify_log(id, ROOT_WAVELET).unwrap();
+    }
+    let texts = |id: &str| -> Vec<String> {
+        let wavelet = Wavelet::replay(&store, id, ROOT_WAVELET).unwrap();
+        wavelet
+            .blips_in(None)
+            .unwrap()
+            .into_iter()
+            .map(|blip| blip.text)
+            .collect()
+    };
+    assert_eq!(texts(&wave_id), ["heron", "kingfisher"]);
+    assert_eq!(texts(&during_id), ["osprey"]);
+    drop(root);
+    drop(store);
+
+    // The cure is to delete the index. Opened again and caught up, search
+    // finds everything, including what happened while it was broken.
+    std::fs::remove_file(file.index()).unwrap();
+    let store = Store::open(&file.0, DOMAIN).unwrap();
+    assert_eq!(catch_up_search_index(&store).unwrap(), 2);
+    assert_eq!(found(&store, ADA, "heron"), [wave_id.as_str()]);
+    assert_eq!(found(&store, ADA, "kingfisher"), [wave_id.as_str()]);
+    assert_eq!(found(&store, ADA, "osprey"), [during_id.as_str()]);
+    assert_eq!(found(&store, ADA, "meanwhile"), [during_id.as_str()]);
+    assert!(found(&store, ADA, "egret").is_empty());
+    assert!(found(&store, ADA, "during").is_empty());
+
+    // An index that claims a position it does not hold the log of, as one
+    // left beside a restored store would, is known to be behind: the
+    // position alone does not pass.
+    raw(&file.index())
+        .execute(
+            "UPDATE indexed SET hash = zeroblob(32) WHERE wave_id = ?1",
+            [&wave_id],
+        )
+        .unwrap();
+    assert_eq!(
+        store.search_index_behind().unwrap(),
+        [(wave_id.clone(), ROOT_WAVELET.to_owned())]
+    );
+    assert_eq!(catch_up_search_index(&store).unwrap(), 1);
+    assert!(store.search_index_behind().unwrap().is_empty());
+
+    // A conversation that cannot be read does not stop the others being
+    // indexed: the failure is reported, and the rest are found.
+    let third = Wave::create(&store, "Third", ADA).unwrap();
+    let third_id = third.id().to_owned();
+    third.root().unwrap().add_blip(ADA, "avocet").unwrap();
+    drop(third);
+    drop(store);
+    std::fs::remove_file(file.index()).unwrap();
+    let mut ids = [wave_id.clone(), during_id.clone(), third_id.clone()];
+    ids.sort();
+    {
+        // The first conversation in order is damaged, by hand, in a way
+        // the store's own code cannot do.
+        let damage = raw(&file.0);
+        damage
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS wavelet_change_no_update;
+                 DROP TRIGGER IF EXISTS wave_change_no_update;",
+            )
+            .unwrap();
+        let triggers: Vec<String> = damage
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for trigger in triggers {
+            damage
+                .execute_batch(&format!("DROP TRIGGER \"{trigger}\""))
+                .unwrap();
+        }
+        let changed = damage
+            .execute(
+                "UPDATE wavelet_change SET bytes = x'00' WHERE wave_id = ?1 AND kind = 'update'",
+                [&ids[0]],
+            )
+            .unwrap();
+        assert!(changed > 0);
+    }
+    let store = Store::open(&file.0, DOMAIN).unwrap();
+    assert!(catch_up_search_index(&store).is_err());
+    assert_eq!(
+        store.search_index_behind().unwrap(),
+        [(ids[0].clone(), ROOT_WAVELET.to_owned())]
+    );
+    let word = |id: &str| {
+        if id == wave_id {
+            "kingfisher"
+        } else if id == during_id {
+            "osprey"
+        } else {
+            "avocet"
+        }
+    };
+    assert!(found(&store, ADA, word(&ids[0])).is_empty());
+    for id in &ids[1..] {
+        assert_eq!(found(&store, ADA, word(id)), [id.as_str()]);
+    }
+}
+
+#[test]
+fn index_rebuilds_from_store_and_holds_nothing_the_store_does_not() {
+    let file = TempStore::new();
+    {
+        let store = Store::open(&file.0, DOMAIN).unwrap();
+        accounts(&store);
+        let wave = Wave::create(&store, "Old secrets", ADA).unwrap();
+        wave.root()
+            .unwrap()
+            .add_blip(ADA, "the old cormorant")
+            .unwrap();
+    }
+    // The store is replaced by a new one, and the index beside it is left.
+    std::fs::remove_file(&file.0).unwrap();
+    let store = Store::open(&file.0, DOMAIN).unwrap();
+    accounts(&store);
+    let wave = Wave::create(&store, "New", ADA).unwrap();
+    wave.root().unwrap().add_blip(ADA, "a new plover").unwrap();
+    // Nobody finds what the old store held.
+    assert!(found(&store, ADA, "cormorant").is_empty());
+    assert!(found(&store, ADA, "secrets").is_empty());
+    let held = |index: &std::path::Path| -> i64 {
+        raw(index)
+            .query_row("SELECT COUNT(*) FROM item", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(held(&file.index()), 4);
+    // And catching up removes it from the index's file: what is left is
+    // the new store's title and message.
+    catch_up_search_index(&store).unwrap();
+    assert_eq!(held(&file.index()), 2);
+    assert_eq!(store.prune_search_index().unwrap(), 0);
+    assert_eq!(found(&store, ADA, "plover").len(), 1);
+    drop(store);
+
+    // A store path that SQLite would read as naming the store itself for
+    // the index is refused, and the store is not touched by the attempt.
+    let plain = Store::open(&file.0, DOMAIN).unwrap();
+    let version = plain.schema_version().unwrap();
+    drop(plain);
+    let tricky = format!("file:{}?x=1", file.0.display());
+    assert!(matches!(
+        Store::open(&tricky, DOMAIN),
+        Err(StoreError::SearchIndex { .. })
+    ));
+    let store = Store::open(&file.0, DOMAIN).unwrap();
+    assert_eq!(store.schema_version().unwrap(), version);
+    assert_eq!(found(&store, ADA, "plover").len(), 1);
+    let _ = std::fs::remove_file(format!("{tricky}.search"));
+    let _ = std::fs::remove_file(&tricky);
+}
+
 #[test]
 fn contact_round_trip_add_list_and_remove() {
     let store = store();
@@ -636,6 +899,14 @@ fn contact_round_trip_add_list_and_remove() {
     assert!(matches!(
         store.add_contact(ADA, BOB, "two\nlines"),
         Err(StoreError::InvalidContactName(_))
+    ));
+    // An address has a longest length, so a list cannot be made huge.
+    let longest = format!("{}@example.net", "a".repeat(254 - "@example.net".len()));
+    assert!(store.add_contact(ADA, &longest, "").unwrap());
+    assert!(store.remove_contact(ADA, &longest).unwrap());
+    assert!(matches!(
+        store.add_contact(ADA, &format!("a{longest}"), ""),
+        Err(StoreError::ContactAddressTooLong(254))
     ));
     for refused in [
         store

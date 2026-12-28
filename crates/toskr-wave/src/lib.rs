@@ -2152,7 +2152,9 @@ impl<'s> Wavelet<'s> {
             // data.
             return Ok(());
         }
-        if level {
+        // A change that names no blip, such as one to a thread alone, may
+        // still have removed or restored blips, so it too is indexed whole.
+        if level && !touched.is_empty() {
             let items: Vec<(String, Option<String>)> = touched
                 .iter()
                 .map(|id| (id.to_string(), self.searchable(*id)))
@@ -2192,22 +2194,12 @@ impl<'s> Wavelet<'s> {
             .into_iter()
             .filter_map(|id| Some((id.to_string(), self.searchable(id)?)))
             .collect();
+        // The position recorded is that of the newest change to the
+        // document that this handle has seen.
+        let seq = self.store.last_update(&self.wave, &self.id, self.seq)?;
         self.store
-            .index_wavelet(&self.wave, &self.id, self.last_update()?, &items)?;
+            .index_wavelet(&self.wave, &self.id, seq, &items)?;
         Ok(())
-    }
-
-    /// The log position of the newest change to the document that this
-    /// handle has seen.
-    fn last_update(&self) -> Result<u64> {
-        Ok(self
-            .store
-            .log_entries(&self.wave, &self.id, 0, usize::MAX)?
-            .into_iter()
-            .filter(|entry| entry.kind == KIND_UPDATE && entry.seq <= self.seq)
-            .map(|entry| entry.seq)
-            .next_back()
-            .unwrap_or(0))
     }
 }
 
@@ -2216,13 +2208,26 @@ impl<'s> Wavelet<'s> {
 /// Returns how many conversations were indexed. After the index has been
 /// deleted or emptied that is all of them: the index holds nothing that
 /// this cannot put back from the store.
+///
+/// A conversation that cannot be read does not stop the others being
+/// indexed: they all are, and then the first such failure is returned.
 pub fn catch_up_search_index(store: &Store) -> Result<usize> {
+    store.prune_search_index()?;
     store.index_titles()?;
     let behind = store.search_index_behind()?;
+    let mut failed = None;
+    let mut indexed = 0;
     for (wave, wavelet) in &behind {
-        Wavelet::open(store, wave, wavelet)?.index_for_search()?;
+        let done = Wavelet::open(store, wave, wavelet).and_then(|mut it| it.index_for_search());
+        match done {
+            Ok(()) => indexed += 1,
+            Err(err) => failed = failed.or(Some(err)),
+        }
     }
-    Ok(behind.len())
+    match failed {
+        None => Ok(indexed),
+        Some(err) => Err(err),
+    }
 }
 
 /// Empties the search index and builds it again from the store. Returns

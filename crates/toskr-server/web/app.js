@@ -34,7 +34,12 @@ function el(tag, className, text) {
 function button(label, action, title) {
   const node = el("button", null, label);
   node.type = "button";
-  if (title) node.title = title;
+  if (title) {
+    node.title = title;
+    // Buttons that look alike, such as one for each contact, are told
+    // apart by what they are said to do.
+    node.setAttribute("aria-label", title);
+  }
   node.addEventListener("click", action);
   return node;
 }
@@ -133,9 +138,9 @@ async function signIn(address, password) {
   $("sign-in").hidden = true;
   $("app").hidden = false;
   status("");
+  loadContacts();
   await refreshWaves();
   await route();
-  loadContacts();
 }
 
 function signOut() {
@@ -148,6 +153,9 @@ function signOut() {
   state.waves = [];
   state.contacts = [];
   $("search").value = "";
+  $("contact-address").value = "";
+  $("contact-name").value = "";
+  $("contact-problem").textContent = "";
   clearTimeout(searchTimer);
   showSearch(null);
   drawContacts();
@@ -181,6 +189,7 @@ async function lostConnection() {
       const open = state.open;
       if (open) await openWave(open.wave, open);
       await refreshWaves();
+      loadContacts();
       break;
     } catch (error) {
       if (error instanceof ServerError && error.code === "bad-credentials") {
@@ -282,12 +291,18 @@ function showSearch(answer) {
 // --------------------------------------------------------------- contacts
 
 async function loadContacts() {
-  if (!state.connection) return;
+  const connection = state.connection;
+  if (!connection) return;
+  let contacts = [];
   try {
-    state.contacts = await state.connection.contacts();
+    contacts = await connection.contacts();
   } catch {
-    state.contacts = [];
+    contacts = [];
   }
+  // An answer that arrives after signing out, or for a connection since
+  // replaced, is someone else's or out of date.
+  if (state.connection !== connection) return;
+  state.contacts = contacts;
   drawContacts();
 }
 
@@ -338,8 +353,11 @@ function drawContacts() {
 
 async function changeContacts(change) {
   $("contact-problem").textContent = "";
+  const connection = state.connection;
   try {
-    state.contacts = await change(state.connection);
+    const contacts = await change(connection);
+    if (state.connection !== connection) return false;
+    state.contacts = contacts;
     drawContacts();
     return true;
   } catch (error) {

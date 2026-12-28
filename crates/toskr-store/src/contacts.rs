@@ -9,6 +9,10 @@ use crate::{Result, Store, StoreError, normalize_address, now};
 /// The most contacts one account can keep.
 pub const MAX_CONTACTS: usize = 2000;
 
+/// The longest address a contact can have, in bytes: the longest an email
+/// address can be.
+pub const MAX_CONTACT_ADDRESS_BYTES: usize = 254;
+
 /// The longest name a contact can be given, in bytes.
 pub const MAX_CONTACT_NAME_BYTES: usize = 120;
 
@@ -37,6 +41,9 @@ impl Store {
     pub fn add_contact(&self, owner: &str, address: &str, name: &str) -> Result<bool> {
         let owner = self.require_account(owner)?;
         let address = normalize_address(address)?;
+        if address.len() > MAX_CONTACT_ADDRESS_BYTES {
+            return Err(StoreError::ContactAddressTooLong(MAX_CONTACT_ADDRESS_BYTES));
+        }
         let name = name.trim();
         if name.len() > MAX_CONTACT_NAME_BYTES || name.chars().any(char::is_control) {
             return Err(StoreError::InvalidContactName(name.to_owned()));
