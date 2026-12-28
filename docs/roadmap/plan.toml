@@ -1188,3 +1188,6 @@ note = "Writer ids, from G1.3f: (1) a client is told who owns each writer id whe
 
 [[backlog]]
 note = "Hash chain, from G1.3g: (1) nothing verifies a log yet except the tests; add a `toskr` command that verifies every wavelet, and decide whether the server verifies on open. (2) entries removed from the end of a log cannot be detected from the log alone; clients and peers need to be given the head (position and hash) so that someone holds it, which fits G1.3i. (3) a snapshot records its log position but not the hash there. (4) removing an entry's content is allowed for by the schema and the hash but has no operation yet; the append-only triggers forbid it."
+
+[[backlog]]
+note = "Membership in the log, from G1.3h: (1) subscribers are sent document updates only, so a client sees log positions skip where a participant was added and is not told who was added; send membership entries to subscribers, which fits G1.3i and G1.4. (2) the version 8 migration rewrote every log's positions and hashes to put membership entries in their place in time. That was acceptable only because no store is deployed and nobody holds a head; from the first release on, a migration must never renumber or rehash a log. (3) a membership entry's content is the participant's address as plain text; removal and roles in G1.4 need either new kinds or a second encoding version."
