@@ -62,6 +62,15 @@
 //! The client answers with one update holding everything since that version.
 //! The server keeps nothing from the refused update.
 //!
+//! # Read state
+//!
+//! What a participant has read is theirs alone. It is kept in their own
+//! wavelet of the wave, `user+<address>`, which they open and change like
+//! any other and nobody else can open. The server reads it to answer
+//! `unread`: the number of blips in the wave that someone else has changed
+//! since the participant's read position for the blip, or for its whole
+//! conversation, whichever is later.
+//!
 //! # Frames
 //!
 //! ```text
@@ -124,6 +133,9 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
     },
+    /// Ask how many blips of a wave are unread for the signed-in
+    /// participant.
+    Unread { id: u32, wave: String },
 }
 
 /// How the frame that follows `opened` brings the client level.
@@ -186,6 +198,9 @@ pub enum ServerMessage {
         wavelet: String,
         have: String,
     },
+    /// How many blips of the wave are unread for the signed-in participant,
+    /// over the conversations they take part in.
+    Unread { id: u32, wave: String, count: u64 },
     /// The request with this id was refused. `wave` and `wavelet` are given
     /// when the request was about a wavelet. `supported` lists the protocol
     /// versions the server speaks, when the refusal is about the version.

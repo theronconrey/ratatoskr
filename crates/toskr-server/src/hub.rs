@@ -114,6 +114,11 @@ enum Command {
         bytes: Vec<u8>,
         reply: oneshot::Sender<Result<Submitted, Refusal>>,
     },
+    Unread {
+        address: String,
+        wave: String,
+        reply: oneshot::Sender<Result<u64, Refusal>>,
+    },
     Close {
         conn: ConnId,
     },
@@ -198,6 +203,17 @@ impl Hub {
         answer.await.unwrap_or_else(|_| Err(stopped()))
     }
 
+    /// How many blips of a wave are unread for `address`.
+    pub(crate) async fn unread(&self, address: String, wave: String) -> Result<u64, Refusal> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Unread {
+            address,
+            wave,
+            reply,
+        });
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
     /// Ends a connection's subscriptions.
     pub(crate) fn close(&self, conn: ConnId) {
         self.send(Command::Close { conn });
@@ -272,6 +288,13 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
             } => {
                 let _ = reply.send(submit(&mut open_wavelets, conn, &address, &name, &bytes));
             }
+            Command::Unread {
+                address,
+                wave,
+                reply,
+            } => {
+                let _ = reply.send(unread(store, &address, &wave));
+            }
             Command::Close { conn } => {
                 open_wavelets.retain(|_, open| {
                     open.subscribers
@@ -297,6 +320,16 @@ fn authenticate(store: &Store, address: &str, password: &str) -> Option<String> 
 /// Whether `address`, a signed-in account's address as stored, may open the
 /// wavelet. A wave or wavelet that does not exist is simply not allowed, so
 /// the answer does not reveal what exists.
+/// Counts a participant's unread blips in a wave, from the store: the
+/// conversations' logs and the participant's own read positions. A wave
+/// that does not exist and one the participant is not in are refused alike.
+fn unread(store: &Store, address: &str, wave: &str) -> Result<u64, Refusal> {
+    if !store.takes_part(wave, address).map_err(internal)? {
+        return Err(Refusal::Forbidden);
+    }
+    Ok(Wave::open(store, wave)?.unread_count(address)?)
+}
+
 fn may_open(store: &Store, address: &str, name: &WaveletName) -> Result<bool, Refusal> {
     if let Some(owner) = name.wavelet.strip_prefix(USER_DATA_PREFIX) {
         // A participant's own wavelet: theirs alone, and only while they

@@ -24,7 +24,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// The longest name a local account can have, in bytes. This is also the
 /// limit on the part of an email address before the `@`.
@@ -318,6 +318,29 @@ fn migrate_to_v8(conn: &Connection, domain: &str) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+
+/// Version 9: for each item of a wavelet's document, the log position of
+/// the last change each author made to it. An item is whatever the document
+/// engine's caller names when it logs a change; for a conversation it is a
+/// blip. This is kept from the log as it grows and says, without reading
+/// any document, whether something changed after a position and who by.
+///
+/// Changes logged before this version named no items, so nothing is on
+/// record for them.
+const SCHEMA_V9: &str = "
+BEGIN;
+CREATE TABLE wavelet_item_change (
+    wave_id    TEXT NOT NULL,
+    wavelet_id TEXT NOT NULL,
+    item       TEXT NOT NULL,
+    author     TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    PRIMARY KEY (wave_id, wavelet_id, item, author),
+    FOREIGN KEY (wave_id, wavelet_id) REFERENCES wavelet (wave_id, id)
+) STRICT, WITHOUT ROWID;
+PRAGMA user_version = 9;
+COMMIT;
+";
 
 /// A SHA-256 hash.
 pub type Hash = [u8; 32];
@@ -741,6 +764,19 @@ pub struct NewChange<'a> {
     pub engine: &'a str,
     pub encoding: u32,
     pub bytes: &'a [u8],
+    /// The items of the document this change modified, by whatever ids the
+    /// caller gives them. See [`Store::item_changes`].
+    pub touches: &'a [String],
+}
+
+/// The last change one author made to one item of a wavelet's document.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ItemChange {
+    pub item: String,
+    /// The author's address, or empty for a change logged without one.
+    pub author: String,
+    /// The log position of the change.
+    pub seq: u64,
 }
 
 /// A position in a wavelet's change log with the hash of the entry there.
@@ -818,6 +854,9 @@ impl Store {
             }
             if found < 8 {
                 migrate_to_v8(&conn, &domain)?;
+            }
+            if found < 9 {
+                conn.execute_batch(SCHEMA_V9)?;
             }
             let broken: Option<String> = conn
                 .query_row(
@@ -1318,8 +1357,73 @@ impl Store {
                 bytes: change.bytes,
             },
         )?;
+        for item in change.touches {
+            tx.execute(
+                "INSERT INTO wavelet_item_change (wave_id, wavelet_id, item, author, seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (wave_id, wavelet_id, item, author)
+                 DO UPDATE SET seq = excluded.seq",
+                params![
+                    wave_id,
+                    wavelet_id,
+                    item,
+                    author.as_deref().unwrap_or(""),
+                    seq_to_sql(seq)
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(seq)
+    }
+
+    /// For each item of a wavelet's document and each author who has
+    /// changed it, the log position of that author's last change to it, in
+    /// order of item and author.
+    pub fn item_changes(&self, wave_id: &str, wavelet_id: &str) -> Result<Vec<ItemChange>> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        let mut query = self.conn.prepare(
+            "SELECT item, author, seq FROM wavelet_item_change
+             WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY item, author",
+        )?;
+        let rows = query.query_map(params![wave_id, wavelet_id], |row| {
+            Ok(ItemChange {
+                item: row.get(0)?,
+                author: row.get(1)?,
+                seq: seq_from_sql(row.get(2)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<ItemChange>>>()?)
+    }
+
+    /// Replaces what is on record about a wavelet's items with `changes`,
+    /// for a caller that has worked it out again from the log.
+    pub fn replace_item_changes(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        changes: &[ItemChange],
+    ) -> Result<()> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM wavelet_item_change WHERE wave_id = ?1 AND wavelet_id = ?2",
+            params![wave_id, wavelet_id],
+        )?;
+        for change in changes {
+            tx.execute(
+                "INSERT INTO wavelet_item_change (wave_id, wavelet_id, item, author, seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    wave_id,
+                    wavelet_id,
+                    change.item,
+                    change.author,
+                    seq_to_sql(change.seq)
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// The entries of a wavelet's change log after position `seq`, oldest
@@ -2173,6 +2277,7 @@ mod tests {
             engine: "test",
             encoding: 3,
             bytes,
+            touches: &[],
         }
     }
 
@@ -2749,6 +2854,7 @@ mod tests {
                     engine: "loro",
                     encoding: 1,
                     bytes: b"two",
+                    touches: &[],
                 },
             )
             .unwrap();
@@ -3532,5 +3638,54 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(store.head(w, ROOT_WAVELET).unwrap().seq, 7);
+    }
+
+    #[test]
+    fn item_changes_keep_each_authors_last_position_per_item() {
+        let (store, w) = store_with_wave();
+        let (ada, bob) = ("ada@example.org", "bob@example.org");
+        let touching = |bytes: &'static [u8], author: Option<&'static str>, items: &[&str]| {
+            let touches: Vec<String> = items.iter().map(|item| (*item).to_owned()).collect();
+            store
+                .append_change(
+                    &w,
+                    ROOT_WAVELET,
+                    &NewChange {
+                        touches: &touches,
+                        ..update(bytes, author)
+                    },
+                )
+                .unwrap()
+        };
+        assert_eq!(store.item_changes(&w, ROOT_WAVELET).unwrap(), []);
+        assert_eq!(touching(b"1", Some(ada), &["a", "b"]), 1);
+        assert_eq!(touching(b"2", Some(bob), &["b"]), 2);
+        assert_eq!(touching(b"3", Some(" ADA@example.org "), &["b"]), 3);
+        assert_eq!(touching(b"4", None, &["a"]), 4);
+        assert_eq!(touching(b"5", Some(bob), &[]), 5);
+        let change = |item: &str, author: &str, seq| ItemChange {
+            item: item.to_owned(),
+            author: author.to_owned(),
+            seq,
+        };
+        let expected = [
+            change("a", "", 4),
+            change("a", ada, 1),
+            change("b", ada, 3),
+            change("b", bob, 2),
+        ];
+        assert_eq!(store.item_changes(&w, ROOT_WAVELET).unwrap(), expected);
+
+        // Each wavelet has its own record, and it can be put back.
+        let other = store.create_conversation_wavelet(&w).unwrap();
+        assert_eq!(store.item_changes(&w, &other).unwrap(), []);
+        store
+            .replace_item_changes(&w, ROOT_WAVELET, &expected[2..])
+            .unwrap();
+        assert_eq!(store.item_changes(&w, ROOT_WAVELET).unwrap(), expected[2..]);
+        assert!(matches!(
+            store.item_changes(&w, "conv+none"),
+            Err(StoreError::UnknownWavelet { .. })
+        ));
     }
 }

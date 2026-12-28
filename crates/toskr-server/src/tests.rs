@@ -193,6 +193,34 @@ impl Client {
         self.socket.send(WsMessage::binary(bytes)).await.unwrap();
     }
 
+    /// Asks how many blips of a wave are unread for this client's user.
+    async fn request_unread(&mut self, wave: &str) -> ServerMessage {
+        let id = self.next_id();
+        self.send(&ClientMessage::Unread {
+            id,
+            wave: wave.to_owned(),
+        })
+        .await;
+        // Updates from others may arrive first; they are not the answer.
+        loop {
+            match self.next().await {
+                Incoming::Control(message) => return message,
+                Incoming::Frame(frame) if frame.id == 0 => {}
+                Incoming::Frame(frame) => panic!("expected an answer, got {frame:?}"),
+            }
+        }
+    }
+
+    /// The number of unread blips the server reports for a wave.
+    async fn unread(&mut self, wave: &str) -> u64 {
+        match self.request_unread(wave).await {
+            ServerMessage::Unread { id, wave: w, count } if id == self.last_id && w == wave => {
+                count
+            }
+            other => panic!("expected an unread count, got {other:?}"),
+        }
+    }
+
     /// Waits for the server to close the connection.
     async fn expect_closed(&mut self) {
         loop {
@@ -1451,4 +1479,104 @@ async fn oversized_message_is_refused_without_closing_other_connections() {
     assert_eq!(logged(), before + 2);
     let mut late = Client::signed_in(&server, ADA).await;
     assert_eq!(late.open(&server.wave).await.content(), ada_doc.content());
+}
+
+#[tokio::test]
+async fn unread_count_is_reported_and_read_state_is_private() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let adas = format!("user+{ADA}");
+
+    // Ada wrote everything so far, so nothing is unread for her, and one
+    // blip is for Bob. (He is not in her private conversation.)
+    assert_eq!(ada.unread(&server.wave).await, 0);
+    assert_eq!(bob.unread(&server.wave).await, 1);
+
+    // Bob changes the blip and adds a reply: two unread for Ada.
+    let mut bob_doc = bob.open(&server.wave).await;
+    bob_doc.edit_blip(server.blip, 4, 0, " B").unwrap();
+    assert_eq!(bob.submit(&server.wave, &mut bob_doc).await, Some(4));
+    let reply = bob_doc.reply(server.blip, "Agreed").unwrap();
+    assert_eq!(bob.submit(&server.wave, &mut bob_doc).await, Some(5));
+    assert_eq!(ada.unread(&server.wave).await, 2);
+    // His own changes are not unread for him.
+    assert_eq!(bob.unread(&server.wave).await, 1);
+
+    // Ada records what she has read in her own wavelet, which she opens
+    // and changes like any other: first one blip, as it stood at 5.
+    let mut ada_own = ada.open_wavelet(&server.wave, &adas).await;
+    assert!(
+        ada_own
+            .mark_blip_read(ROOT_WAVELET, server.blip, 5)
+            .unwrap()
+    );
+    ada.submit_to(&server.wave, &adas, &mut ada_own)
+        .await
+        .unwrap();
+    assert_eq!(ada.unread(&server.wave).await, 1);
+    // Then the whole conversation.
+    assert!(ada_own.mark_all_read(ROOT_WAVELET, 5).unwrap());
+    ada.submit_to(&server.wave, &adas, &mut ada_own)
+        .await
+        .unwrap();
+    assert_eq!(ada.unread(&server.wave).await, 0);
+    // Bob's count is his own, and a later change is unread again.
+    assert_eq!(bob.unread(&server.wave).await, 1);
+    bob_doc.edit_blip(reply, 0, 0, "Yes. ").unwrap();
+    assert_eq!(bob.submit(&server.wave, &mut bob_doc).await, Some(6));
+    assert_eq!(ada.unread(&server.wave).await, 1);
+    // Her own change to the conversation does not add to it.
+    let mut ada_doc = ada.open(&server.wave).await;
+    ada_doc.edit_blip(server.blip, 0, 0, "The ").unwrap();
+    assert_eq!(ada.submit(&server.wave, &mut ada_doc).await, Some(7));
+    assert_eq!(ada.unread(&server.wave).await, 1);
+    assert_eq!(bob.unread(&server.wave).await, 1);
+
+    // Nobody else can open Ada's wavelet, so nobody else can see or change
+    // what she has read: not Bob, who is in the wave, nor Eve, who is not.
+    let refused = bob.request_open_wavelet(&server.wave, &adas).await;
+    assert!(
+        matches!(
+            &refused,
+            ServerMessage::Error { code: ErrorCode::Forbidden, wavelet: Some(wavelet), .. }
+                if *wavelet == adas
+        ),
+        "{refused:?}"
+    );
+    let mut forged = Document::from_snapshot(&ada_own.export_snapshot().unwrap()).unwrap();
+    forged.mark_all_read(ROOT_WAVELET, 99).unwrap();
+    let update = forged.take_update().unwrap().unwrap();
+    bob.send_update_to(&server.wave, &adas, update).await;
+    assert!(is_error(&bob.next_control().await, ErrorCode::Forbidden));
+    assert_eq!(ada.unread(&server.wave).await, 1);
+    let mut eve = Client::signed_in(&server, EVE).await;
+    assert!(is_error(
+        &eve.request_open_wavelet(&server.wave, &adas).await,
+        ErrorCode::Forbidden
+    ));
+
+    // Someone outside the wave gets no count, and is told no more than for
+    // a wave that does not exist. A count needs a sign-in.
+    let refused = eve.request_unread(&server.wave).await;
+    assert_eq!(
+        refused,
+        ServerMessage::Error {
+            id: eve.last_id,
+            code: ErrorCode::Forbidden,
+            message: "there is no such wavelet, or you may not do this with it".to_owned(),
+            wave: Some(server.wave.clone()),
+            wavelet: None,
+            supported: None,
+        }
+    );
+    assert_eq!(
+        refusal(&eve.request_unread("example.org/w+none").await),
+        refusal(&refused)
+    );
+    let mut anonymous = Client::connect(&server).await;
+    assert!(is_error(
+        &anonymous.request_unread(&server.wave).await,
+        ErrorCode::Unauthenticated
+    ));
 }

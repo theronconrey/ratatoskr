@@ -127,22 +127,37 @@ struct Session {
     user: Option<String>,
 }
 
-/// The request an error answers: its id and the wavelet it was about.
+/// The request an error answers: its id and the wave and wavelet it was
+/// about.
 #[derive(Clone, Copy, Default)]
 struct About<'a> {
     id: u32,
-    wavelet: Option<(&'a str, &'a str)>,
+    wave: Option<&'a str>,
+    wavelet: Option<&'a str>,
 }
 
 impl<'a> About<'a> {
     fn request(id: u32) -> Self {
-        Self { id, wavelet: None }
+        Self {
+            id,
+            wave: None,
+            wavelet: None,
+        }
+    }
+
+    fn wave(id: u32, wave: &'a str) -> Self {
+        Self {
+            id,
+            wave: Some(wave),
+            wavelet: None,
+        }
     }
 
     fn wavelet(id: u32, wave: &'a str, wavelet: &'a str) -> Self {
         Self {
             id,
-            wavelet: Some((wave, wavelet)),
+            wave: Some(wave),
+            wavelet: Some(wavelet),
         }
     }
 
@@ -151,8 +166,8 @@ impl<'a> About<'a> {
             id: self.id,
             code,
             message: message.to_owned(),
-            wave: self.wavelet.map(|(wave, _)| wave.to_owned()),
-            wavelet: self.wavelet.map(|(_, wavelet)| wavelet.to_owned()),
+            wave: self.wave.map(str::to_owned),
+            wavelet: self.wavelet.map(str::to_owned),
             supported: None,
         })
     }
@@ -226,7 +241,9 @@ impl Session {
                     version: PROTOCOL_VERSION,
                 }))
             }
-            ClientMessage::Authenticate { id, .. } | ClientMessage::Open { id, .. }
+            ClientMessage::Authenticate { id, .. }
+            | ClientMessage::Open { id, .. }
+            | ClientMessage::Unread { id, .. }
                 if !self.greeted =>
             {
                 Answer::last(About::request(id).refuse(ErrorCode::HelloRequired, HELLO_FIRST))
@@ -257,6 +274,16 @@ impl Session {
                 replies: self.open(id, wave, wavelet, version, updates).await,
                 close: false,
             },
+            ClientMessage::Unread { id, wave } => {
+                let about = About::wave(id, &wave);
+                let Some(user) = self.user.clone() else {
+                    return Answer::one(about.refuse(ErrorCode::Unauthenticated, "sign in first"));
+                };
+                Answer::one(match self.hub.unread(user, wave.clone()).await {
+                    Ok(count) => control(&ServerMessage::Unread { id, wave, count }),
+                    Err(refusal) => about.refused(refusal),
+                })
+            }
         }
     }
 

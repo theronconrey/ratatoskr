@@ -21,7 +21,10 @@ use loro::{
     ContainerID, ContainerTrait, ExportMode, ID, JsonOpContent, JsonTreeOp, LoroDoc, LoroMap,
     LoroText, LoroTree, LoroValue, TreeID, TreeParentId, VersionVector,
 };
-use toskr_store::{Head, KIND_UPDATE, NewChange, ROOT_WAVELET, Store, StoreError};
+use toskr_store::{
+    CONVERSATION_PREFIX, Head, ItemChange, KIND_UPDATE, NewChange, ROOT_WAVELET, Store, StoreError,
+    USER_DATA_PREFIX,
+};
 
 /// The document's root container holding the tree of blips.
 /// The document engine whose updates this crate logs, and the version of
@@ -37,6 +40,10 @@ const ANCHOR: &str = "anchor";
 /// The key that marks a node of the tree as a thread, and its value.
 const KIND: &str = "kind";
 const KIND_THREAD: &str = "thread";
+/// A participant's read positions for one conversation wavelet are kept in
+/// their own user-data wavelet, in a map at the document's root named this
+/// followed by the conversation wavelet's id.
+const READ_PREFIX: &str = "read:";
 
 /// Why a wave operation failed.
 #[derive(Debug)]
@@ -725,6 +732,133 @@ impl Document {
         self.doc.get_deep_value()
     }
 
+    /// Every blip of the conversation, in reading order: each blip is
+    /// followed by the blips of its threads.
+    pub fn all_blips(&self) -> Vec<BlipId> {
+        let mut found = Vec::new();
+        let mut pending = self.blip_nodes(TreeParentId::Root);
+        pending.reverse();
+        while let Some(blip) = pending.pop() {
+            found.push(blip);
+            let mut below: Vec<BlipId> = self
+                .threads(blip)
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|thread| thread.blips)
+                .collect();
+            below.reverse();
+            pending.extend(below);
+        }
+        found
+    }
+
+    /// The blips that the changes between two versions of this document
+    /// modified: created, edited, moved or deleted. A reply does not modify
+    /// the blip it answers.
+    fn touched(&self, before: &VersionVector, after: &VersionVector) -> Result<Vec<BlipId>> {
+        let changes = self
+            .doc
+            .export_json_updates_without_peer_compression(before, after)
+            .map_err(document)?;
+        let tree = self.tree();
+        let mut touched: Vec<BlipId> = Vec::new();
+        for op in changes.changes.iter().flat_map(|change| &change.ops) {
+            let node = match &op.content {
+                JsonOpContent::Tree(
+                    JsonTreeOp::Create { target, .. }
+                    | JsonTreeOp::Move { target, .. }
+                    | JsonTreeOp::Delete { target },
+                ) if op.container == tree.id() => Some(*target),
+                // Anything else belongs to the node whose map it is in, or
+                // whose map holds the container it is in.
+                _ => self
+                    .doc
+                    .get_path_to_container(&op.container)
+                    .and_then(|path| {
+                        path.into_iter().rev().find_map(|(_, index)| match index {
+                            loro::Index::Node(node) => Some(node),
+                            _ => None,
+                        })
+                    }),
+            };
+            if let Some(node) = node
+                && tree.contains(node)
+                && !self.is_thread(node)
+                && !touched.contains(&BlipId(node))
+            {
+                touched.push(BlipId(node));
+            }
+        }
+        Ok(touched)
+    }
+
+    // Read positions. These live in a participant's own user-data wavelet,
+    // one map per conversation wavelet. A position is a place in that
+    // conversation's change log: everything logged up to it has been read.
+    //
+    // A position is stored as a key of the map, `all/<position>` for the
+    // whole wavelet or `b/<blip>/<position>` for one blip, and the position
+    // in force is the largest one present. Raising a position adds a key
+    // and removes the smaller ones. Two of a participant's devices can do
+    // that at once without either undoing the other: both keys arrive, and
+    // the larger wins.
+
+    fn read_map(&self, wavelet: &str) -> LoroMap {
+        self.doc.get_map(format!("{READ_PREFIX}{wavelet}"))
+    }
+
+    /// The largest position stored under `prefix`, and every position there.
+    fn read_positions(&self, wavelet: &str, prefix: &str) -> (u64, Vec<u64>) {
+        let positions: Vec<u64> = self
+            .read_map(wavelet)
+            .keys()
+            .filter_map(|key| key.strip_prefix(prefix)?.parse().ok())
+            .collect();
+        (positions.iter().copied().max().unwrap_or(0), positions)
+    }
+
+    /// Moves a read position forward to `seq`. Returns whether it moved: a
+    /// position is never moved back.
+    fn raise_read(&self, wavelet: &str, prefix: &str, seq: u64) -> Result<bool> {
+        let (current, stored) = self.read_positions(wavelet, prefix);
+        if seq <= current {
+            return Ok(false);
+        }
+        let map = self.read_map(wavelet);
+        map.insert(&format!("{prefix}{seq}"), true)
+            .map_err(document)?;
+        for smaller in stored {
+            map.delete(&format!("{prefix}{smaller}"))
+                .map_err(document)?;
+        }
+        Ok(true)
+    }
+
+    /// Records that everything logged in conversation `wavelet` up to
+    /// position `seq` has been read. Returns whether that was news.
+    pub fn mark_all_read(&self, wavelet: &str, seq: u64) -> Result<bool> {
+        self.raise_read(wavelet, "all/", seq)
+    }
+
+    /// Records that `blip` of conversation `wavelet` has been read as it
+    /// stood at log position `seq`. Returns whether that was news.
+    pub fn mark_blip_read(&self, wavelet: &str, blip: BlipId, seq: u64) -> Result<bool> {
+        self.raise_read(wavelet, &format!("b/{blip}/"), seq)
+    }
+
+    /// The position up to which `blip` of conversation `wavelet` has been
+    /// read: the later of the blip's own read position and the wavelet's.
+    pub fn read_position(&self, wavelet: &str, blip: BlipId) -> u64 {
+        let own = self.read_positions(wavelet, &format!("b/{blip}/")).0;
+        own.max(self.all_read_position(wavelet))
+    }
+
+    /// The position up to which the whole of conversation `wavelet` has
+    /// been marked read.
+    pub fn all_read_position(&self, wavelet: &str) -> u64 {
+        self.read_positions(wavelet, "all/").0
+    }
+
     fn tree(&self) -> LoroTree {
         let tree = self.doc.get_tree(BLIPS);
         // Ordered children: blips keep the order they were added in.
@@ -895,6 +1029,99 @@ impl<'s> Wave<'s> {
         self.require_taking_part(address)?;
         let id = self.store.user_data_wavelet(&self.id, address)?;
         self.wavelet(&id)
+    }
+
+    /// The blips of this wave that are unread for `address`, grouped by the
+    /// conversation they are in, for the conversations `address` takes part
+    /// in.
+    ///
+    /// A blip is unread when someone else changed it at a log position
+    /// later than both the participant's read position for that blip and
+    /// their read position for its whole wavelet. A participant's own
+    /// changes never make a blip unread for them.
+    pub fn unread(&self, address: &str) -> Result<Vec<(String, Vec<BlipId>)>> {
+        self.require_taking_part(address)?;
+        let address = address.trim().to_lowercase();
+        // Their read positions, if they have recorded any. Looking does
+        // not create their wavelet.
+        let own = format!("{USER_DATA_PREFIX}{address}");
+        let read = if self.store.wavelets(&self.id)?.contains(&own) {
+            Some(self.wavelet(&own)?)
+        } else {
+            None
+        };
+        let mut unread = Vec::new();
+        for id in self.store.wavelets(&self.id)? {
+            if !id.starts_with(CONVERSATION_PREFIX)
+                || !self.store.is_participant(&self.id, &id, &address)?
+            {
+                continue;
+            }
+            let conversation = self.wavelet(&id)?;
+            let mut changed: HashMap<String, u64> = HashMap::new();
+            for change in self.store.item_changes(&self.id, &id)? {
+                if change.author != address {
+                    let latest = changed.entry(change.item).or_insert(0);
+                    *latest = (*latest).max(change.seq);
+                }
+            }
+            let blips: Vec<BlipId> = conversation
+                .all_blips()
+                .into_iter()
+                .filter(|blip| {
+                    let changed = changed.get(&blip.to_string()).copied().unwrap_or(0);
+                    let read = read
+                        .as_ref()
+                        .map_or(0, |read| read.read_position(&id, *blip));
+                    changed > read
+                })
+                .collect();
+            unread.push((id, blips));
+        }
+        Ok(unread)
+    }
+
+    /// How many blips of this wave are unread for `address`.
+    pub fn unread_count(&self, address: &str) -> Result<u64> {
+        Ok(self
+            .unread(address)?
+            .iter()
+            .map(|(_, blips)| blips.len() as u64)
+            .sum())
+    }
+
+    /// Marks one blip read for `address`, as it stands now.
+    pub fn mark_blip_read(&self, address: &str, conversation: &str, blip: BlipId) -> Result<()> {
+        self.require_conversation_of(address, conversation)?;
+        let seq = self.store.head(&self.id, conversation)?.seq;
+        self.user_data(address)?
+            .mark_blip_read(address, conversation, blip, seq)?;
+        Ok(())
+    }
+
+    /// Marks the whole wave read for `address`: every conversation they
+    /// take part in, as it stands now.
+    pub fn mark_read(&self, address: &str) -> Result<()> {
+        let mut own = self.user_data(address)?;
+        for id in self.store.wavelets(&self.id)? {
+            if id.starts_with(CONVERSATION_PREFIX)
+                && self.store.is_participant(&self.id, &id, address)?
+            {
+                let seq = self.store.head(&self.id, &id)?.seq;
+                own.mark_all_read(address, &id, seq)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn require_conversation_of(&self, address: &str, conversation: &str) -> Result<()> {
+        if conversation.starts_with(CONVERSATION_PREFIX)
+            && self.store.is_participant(&self.id, conversation, address)?
+        {
+            Ok(())
+        } else {
+            Err(WaveError::NotParticipant(address.to_owned()))
+        }
     }
 
     fn require_taking_part(&self, address: &str) -> Result<()> {
@@ -1144,6 +1371,7 @@ impl<'s> Wavelet<'s> {
         let mut owns = |writer: u64| -> Result<bool> {
             Ok(store.writer_owner(wave, id, writer)?.as_deref() == Some(author.as_str()))
         };
+        let before = self.document.doc.oplog_vv();
         match self.document.import_from(bytes, &mut owns) {
             Ok(Some(_)) => {}
             Ok(None) => return Ok(None),
@@ -1163,7 +1391,10 @@ impl<'s> Wavelet<'s> {
         // and passed on. An accepted update was applied whole: one that
         // could not be is refused above. It may repeat changes the log
         // already has, which do no harm when the log is replayed.
-        let seq = self.append(bytes, &author)?;
+        let touched = self
+            .document
+            .touched(&before, &self.document.doc.oplog_vv())?;
+        let seq = self.append(bytes, &author, &touched)?;
         Ok(Some((seq, bytes.to_vec())))
     }
 
@@ -1187,6 +1418,89 @@ impl<'s> Wavelet<'s> {
     /// One blip as it stands now.
     pub fn blip(&self, id: BlipId) -> Result<Blip> {
         self.with_author(self.document.blip(id)?)
+    }
+
+    /// Every blip of the conversation, in reading order.
+    pub fn all_blips(&self) -> Vec<BlipId> {
+        self.document.all_blips()
+    }
+
+    /// The log position at which a blip last changed, or `None` if no
+    /// change to it is on record.
+    pub fn last_modified(&self, blip: BlipId) -> Result<Option<u64>> {
+        self.last_modified_by_others(blip, "")
+    }
+
+    /// The log position of the last change to a blip made by someone other
+    /// than `address`, or `None` if nobody else has changed it.
+    pub fn last_modified_by_others(&self, blip: BlipId, address: &str) -> Result<Option<u64>> {
+        let blip = blip.to_string();
+        let address = address.trim().to_lowercase();
+        Ok(self
+            .store
+            .item_changes(&self.wave, &self.id)?
+            .into_iter()
+            .filter(|change| change.item == blip && change.author != address)
+            .map(|change| change.seq)
+            .max())
+    }
+
+    /// Works out, by replaying a wavelet's whole log, what the store keeps
+    /// as the log grows: for each blip and each author, the position of
+    /// that author's last change to it.
+    pub fn modified_from_log(store: &Store, wave: &str, id: &str) -> Result<Vec<ItemChange>> {
+        let mut document = Document::new();
+        let mut last: HashMap<(String, String), u64> = HashMap::new();
+        for change in store.changes_after(wave, id, 0)? {
+            if change.kind != KIND_UPDATE {
+                continue;
+            }
+            let Some(bytes) = &change.bytes else {
+                continue;
+            };
+            let before = document.doc.oplog_vv();
+            document.import(bytes)?;
+            let author = change.author.unwrap_or_default();
+            for blip in document.touched(&before, &document.doc.oplog_vv())? {
+                last.insert((blip.to_string(), author.clone()), change.seq);
+            }
+        }
+        let mut changes: Vec<ItemChange> = last
+            .into_iter()
+            .map(|((item, author), seq)| ItemChange { item, author, seq })
+            .collect();
+        changes.sort();
+        Ok(changes)
+    }
+
+    /// In a participant's own wavelet: records that they have read `blip`
+    /// of conversation `conversation` as it stood at log position `seq`.
+    pub fn mark_blip_read(
+        &mut self,
+        owner: &str,
+        conversation: &str,
+        blip: BlipId,
+        seq: u64,
+    ) -> Result<bool> {
+        let owner = self.write_as(owner)?;
+        let moved = self.document.mark_blip_read(conversation, blip, seq)?;
+        self.log(&owner)?;
+        Ok(moved)
+    }
+
+    /// In a participant's own wavelet: records that they have read all of
+    /// conversation `conversation` up to log position `seq`.
+    pub fn mark_all_read(&mut self, owner: &str, conversation: &str, seq: u64) -> Result<bool> {
+        let owner = self.write_as(owner)?;
+        let moved = self.document.mark_all_read(conversation, seq)?;
+        self.log(&owner)?;
+        Ok(moved)
+    }
+
+    /// In a participant's own wavelet: the position up to which they have
+    /// read `blip` of conversation `conversation`.
+    pub fn read_position(&self, conversation: &str, blip: BlipId) -> u64 {
+        self.document.read_position(conversation, blip)
     }
 
     /// One thread as it stands now.
@@ -1255,13 +1569,16 @@ impl<'s> Wavelet<'s> {
     /// Appends what has changed in the document since the last call to the
     /// wave's change log.
     fn log(&mut self, author: &str) -> Result<()> {
+        let before = self.document.synced.clone();
         if let Some(bytes) = self.document.take_update()? {
-            self.append(&bytes, author)?;
+            let touched = self.document.touched(&before, &self.document.synced)?;
+            self.append(&bytes, author, &touched)?;
         }
         Ok(())
     }
 
-    fn append(&mut self, bytes: &[u8], author: &str) -> Result<u64> {
+    fn append(&mut self, bytes: &[u8], author: &str, touched: &[BlipId]) -> Result<u64> {
+        let touches: Vec<String> = touched.iter().map(BlipId::to_string).collect();
         let seq = self.store.append_change(
             &self.wave,
             &self.id,
@@ -1272,6 +1589,7 @@ impl<'s> Wavelet<'s> {
                 engine: ENGINE,
                 encoding: ENCODING,
                 bytes,
+                touches: &touches,
             },
         )?;
         // If nobody else wrote in between, this wave is now level with the
@@ -2689,5 +3007,279 @@ mod tests {
         assert!(wave.edit_blip(BlipId(no_text), ADA, 0, 0, "x").is_err());
         assert!(read_all(&wave).contains(&"first in here".to_owned()));
         assert_eq!(wave.blip(good).unwrap().text, "Oh, Hello world");
+    }
+
+    #[test]
+    fn blip_last_modified_position_is_tracked_and_the_same_after_replay() {
+        let store = store();
+        // Positions 1 and 2 add Ada and Bob.
+        let mut wave = wave(&store);
+        let a = wave.add_blip(ADA, "Plan").unwrap(); // 3
+        let b = wave.add_blip(ADA, "Other").unwrap(); // 4
+        assert_eq!(wave.last_modified(a).unwrap(), Some(3));
+        assert_eq!(wave.last_modified(b).unwrap(), Some(4));
+
+        // Bob edits the first blip from his replica.
+        let mut bob = replica(&wave, BOB);
+        bob.edit_blip(a, 4, 0, " B").unwrap();
+        let update = bob.take_update().unwrap().unwrap();
+        assert_eq!(wave.apply_update(BOB, &update).unwrap().unwrap().0, 5);
+        assert_eq!(wave.last_modified(a).unwrap(), Some(5));
+        assert_eq!(wave.last_modified(b).unwrap(), Some(4));
+
+        // A reply is a change to the new blip, not to the one it answers.
+        let reply = wave.reply(a, BOB, "Agreed").unwrap(); // 6
+        assert_eq!(wave.last_modified(reply).unwrap(), Some(6));
+        assert_eq!(wave.last_modified(a).unwrap(), Some(5));
+        // Nor is an inline reply, though its anchor points into the text.
+        let inline = wave.reply_inline(b, 2, BOB, "which?").unwrap(); // 7
+        assert_eq!(wave.last_modified(inline).unwrap(), Some(7));
+        assert_eq!(wave.last_modified(b).unwrap(), Some(4));
+        // Adding a participant moves the log on and changes no blip.
+        wave.add_participant(ADA, "zed@elsewhere.example").unwrap(); // 8
+        assert_eq!(wave.seq(), 8);
+
+        // One update that changes two blips counts for both.
+        bob.import(&wave.export_snapshot().unwrap()).unwrap();
+        bob.edit_blip(a, 0, 0, "The ").unwrap();
+        bob.edit_blip(b, 0, 0, "An").unwrap();
+        let update = bob.take_update().unwrap().unwrap();
+        assert_eq!(wave.apply_update(BOB, &update).unwrap().unwrap().0, 9);
+        assert_eq!(wave.last_modified(a).unwrap(), Some(9));
+        assert_eq!(wave.last_modified(b).unwrap(), Some(9));
+        assert_eq!(wave.last_modified(reply).unwrap(), Some(6));
+        // Continuing a thread changes only the new blip.
+        let thread = wave.blip(reply).unwrap().thread.unwrap();
+        let more = wave.continue_thread(thread, ADA, "Good").unwrap(); // 10
+        assert_eq!(wave.last_modified(more).unwrap(), Some(10));
+        assert_eq!(wave.last_modified(reply).unwrap(), Some(6));
+
+        // Who changed it last is known too: for each participant, the last
+        // change that was someone else's.
+        assert_eq!(wave.last_modified_by_others(a, ADA).unwrap(), Some(9));
+        assert_eq!(wave.last_modified_by_others(a, BOB).unwrap(), Some(3));
+        assert_eq!(wave.last_modified_by_others(reply, BOB).unwrap(), None);
+        assert_eq!(
+            wave.last_modified_by_others(more, " Ada@Example.org ")
+                .unwrap(),
+            None
+        );
+        // A blip that does not exist has no changes on record.
+        let nowhere: BlipId = "9@77".parse().unwrap();
+        assert_eq!(wave.last_modified(nowhere).unwrap(), None);
+
+        // The record is kept as the log grows. A replay of the whole log
+        // works out the same record from nothing.
+        let kept = store.item_changes(wave.wave_id(), ROOT_WAVELET).unwrap();
+        let replayed = Wavelet::modified_from_log(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert_eq!(replayed, kept);
+        assert_eq!(kept.len(), 7, "{kept:?}");
+        // So a lost record can be put back.
+        store
+            .replace_item_changes(wave.wave_id(), ROOT_WAVELET, &[])
+            .unwrap();
+        assert_eq!(wave.last_modified(a).unwrap(), None);
+        store
+            .replace_item_changes(wave.wave_id(), ROOT_WAVELET, &replayed)
+            .unwrap();
+        let again = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        for (blip, at) in [(a, 9), (b, 9), (reply, 6), (inline, 7), (more, 10)] {
+            assert_eq!(again.last_modified(blip).unwrap(), Some(at));
+        }
+    }
+
+    /// The ids of the blips of the main conversation that are unread.
+    fn unread_in_root(wave: &Wave<'_>, address: &str) -> Vec<BlipId> {
+        wave.unread(address)
+            .unwrap()
+            .into_iter()
+            .find(|(wavelet, _)| wavelet == ROOT_WAVELET)
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn read_state_follows_the_unread_rule() {
+        let store = store();
+        let wave = Wave::create(&store, "Trip plan", ADA).unwrap();
+        let mut root = wave.root().unwrap();
+        root.add_participant(ADA, BOB).unwrap();
+        let a = root.add_blip(ADA, "Plan").unwrap(); // 3
+        let b = root.add_blip(BOB, "Counter-plan").unwrap(); // 4
+
+        // A blip someone else wrote is unread; your own is not. Asking
+        // does not create anyone's own wavelet.
+        assert_eq!(unread_in_root(&wave, ADA), [b]);
+        assert_eq!(unread_in_root(&wave, BOB), [a]);
+        assert_eq!(wave.unread_count(ADA).unwrap(), 1);
+        assert_eq!(wave.wavelets().unwrap(), [ROOT_WAVELET]);
+
+        // Marking one blip read.
+        wave.mark_blip_read(ADA, ROOT_WAVELET, b).unwrap();
+        assert_eq!(unread_in_root(&wave, ADA), []);
+        // It is kept in Ada's own wavelet; the conversation is untouched,
+        // and Bob's view is his own.
+        let own = format!("user+{ADA}");
+        assert_eq!(wave.wavelets().unwrap(), [ROOT_WAVELET, own.as_str()]);
+        assert_eq!(store.head(wave.id(), ROOT_WAVELET).unwrap().seq, 4);
+        assert_eq!(unread_in_root(&wave, BOB), [a]);
+
+        // A changed blip is unread again.
+        root.edit_blip(b, BOB, 0, 0, "A ").unwrap(); // 5
+        assert_eq!(unread_in_root(&wave, ADA), [b]);
+        // A participant's own change does not make a blip unread for them,
+        // and does not hide someone else's change either.
+        root.edit_blip(b, ADA, 0, 0, "Hm. ").unwrap(); // 6
+        assert_eq!(unread_in_root(&wave, ADA), [b]);
+        assert_eq!(unread_in_root(&wave, BOB), [a, b]);
+        wave.mark_blip_read(ADA, ROOT_WAVELET, b).unwrap();
+        assert_eq!(unread_in_root(&wave, ADA), []);
+        root.edit_blip(a, ADA, 0, 0, "The ").unwrap(); // 7
+        root.edit_blip(b, ADA, 0, 0, "So. ").unwrap(); // 8
+        assert_eq!(unread_in_root(&wave, ADA), []);
+
+        // Marking the whole wave read.
+        assert_eq!(wave.unread_count(BOB).unwrap(), 2);
+        wave.mark_read(BOB).unwrap();
+        assert_eq!(wave.unread_count(BOB).unwrap(), 0);
+        // What comes after is unread, replies included, wherever they are.
+        let c = root.add_blip(ADA, "Third").unwrap(); // 9
+        let reply = root.reply(b, ADA, "Reply").unwrap(); // 10
+        assert_eq!(unread_in_root(&wave, BOB), [b, reply, c][1..]);
+        // One of them read, the other still unread.
+        wave.mark_blip_read(BOB, ROOT_WAVELET, reply).unwrap();
+        assert_eq!(unread_in_root(&wave, BOB), [c]);
+        // Reading the whole wavelet covers a blip never read on its own.
+        wave.mark_read(BOB).unwrap();
+        assert_eq!(unread_in_root(&wave, BOB), []);
+        let bobs = wave.user_data(BOB).unwrap();
+        assert_eq!(bobs.read_position(ROOT_WAVELET, c), 10);
+        assert_eq!(bobs.read_position(ROOT_WAVELET, reply), 10);
+
+        // A further conversation counts only for those in it.
+        let mut private = wave.new_conversation(BOB).unwrap();
+        private.add_participant(BOB, ADA).unwrap();
+        let secret = private.add_blip(BOB, "Between us").unwrap();
+        let mut bobs_alone = wave.new_conversation(BOB).unwrap();
+        bobs_alone.add_blip(BOB, "Note").unwrap();
+        let unread = wave.unread(ADA).unwrap();
+        assert_eq!(
+            unread,
+            [
+                (ROOT_WAVELET.to_owned(), vec![]),
+                (private.id().to_owned(), vec![secret]),
+            ]
+        );
+        assert_eq!(wave.unread_count(ADA).unwrap(), 1);
+        assert_eq!(wave.unread_count(BOB).unwrap(), 0);
+        wave.mark_read(ADA).unwrap();
+        assert_eq!(wave.unread_count(ADA).unwrap(), 0);
+
+        // Only someone in a conversation has read state for it.
+        assert!(matches!(
+            wave.unread("eve@example.org"),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert!(matches!(
+            wave.mark_blip_read(ADA, bobs_alone.id(), secret),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert!(matches!(
+            wave.mark_blip_read(ADA, &own, b),
+            Err(WaveError::NotParticipant(_))
+        ));
+    }
+
+    #[test]
+    fn read_position_only_moves_forward_across_two_devices() {
+        let store = store();
+        let wave = Wave::create(&store, "Trip plan", ADA).unwrap();
+        let mut root = wave.root().unwrap();
+        let a = root.add_blip(ADA, "Plan").unwrap();
+        let b = root.add_blip(ADA, "Other").unwrap();
+        let mut own = wave.user_data(ADA).unwrap();
+        let positions = |document: &Document| {
+            (
+                document.read_position(ROOT_WAVELET, a),
+                document.read_position(ROOT_WAVELET, b),
+                document.all_read_position(ROOT_WAVELET),
+            )
+        };
+
+        // Two of Ada's devices, and a third that will fall behind.
+        let mut phone = replica(&own, ADA);
+        let mut laptop = replica(&own, ADA);
+        let mut stale = replica(&own, ADA);
+
+        // Both write read positions at once, each higher on one thing.
+        assert!(phone.mark_blip_read(ROOT_WAVELET, a, 10).unwrap());
+        assert!(phone.mark_all_read(ROOT_WAVELET, 4).unwrap());
+        assert!(laptop.mark_blip_read(ROOT_WAVELET, a, 7).unwrap());
+        assert!(laptop.mark_all_read(ROOT_WAVELET, 9).unwrap());
+        let from_phone = phone.take_update().unwrap().unwrap();
+        let from_laptop = laptop.take_update().unwrap().unwrap();
+        // The server and the devices take them in different orders.
+        own.apply_update(ADA, &from_laptop).unwrap().unwrap();
+        own.apply_update(ADA, &from_phone).unwrap().unwrap();
+        phone.import(&from_laptop).unwrap();
+        laptop.import(&from_phone).unwrap();
+        // Neither lowered the other: the blip stands at 10, the wavelet at
+        // 9, and the second blip is covered by the wavelet's position.
+        for document in [&phone, &laptop, &own.document] {
+            assert_eq!(positions(document), (10, 9, 9));
+        }
+
+        // A position cannot be moved back, on a device or through the log.
+        assert!(!laptop.mark_blip_read(ROOT_WAVELET, a, 8).unwrap());
+        assert!(!laptop.mark_blip_read(ROOT_WAVELET, a, 10).unwrap());
+        assert!(!laptop.mark_all_read(ROOT_WAVELET, 0).unwrap());
+        assert!(laptop.take_update().unwrap().is_none());
+        assert!(!own.mark_all_read(ADA, ROOT_WAVELET, 5).unwrap());
+        assert_eq!(positions(&own.document), (10, 9, 9));
+
+        // The device that fell behind writes lower positions, believing
+        // them news. They change nothing once they meet the others.
+        assert!(stale.mark_blip_read(ROOT_WAVELET, a, 3).unwrap());
+        assert!(stale.mark_all_read(ROOT_WAVELET, 2).unwrap());
+        let from_stale = stale.take_update().unwrap().unwrap();
+        own.apply_update(ADA, &from_stale).unwrap().unwrap();
+        phone.import(&from_stale).unwrap();
+        assert_eq!(positions(&own.document), (10, 9, 9));
+        assert_eq!(positions(&phone), (10, 9, 9));
+
+        // One device raises a position, clearing the old one away, while
+        // another that has not seen it writes a value in between.
+        stale.import(&own.export_snapshot().unwrap()).unwrap();
+        assert!(phone.mark_blip_read(ROOT_WAVELET, a, 20).unwrap());
+        assert!(stale.mark_blip_read(ROOT_WAVELET, a, 15).unwrap());
+        assert!(stale.mark_blip_read(ROOT_WAVELET, b, 12).unwrap());
+        let from_phone = phone.take_update().unwrap().unwrap();
+        let from_stale = stale.take_update().unwrap().unwrap();
+        own.apply_update(ADA, &from_phone).unwrap().unwrap();
+        own.apply_update(ADA, &from_stale).unwrap().unwrap();
+        stale.import(&from_phone).unwrap();
+        phone.import(&from_stale).unwrap();
+        for document in [&phone, &stale, &own.document] {
+            assert_eq!(positions(document), (20, 12, 9));
+        }
+
+        // Old positions are cleared as new ones are written: a device that
+        // raises one keeps a single entry for it.
+        for seq in 21..40 {
+            assert!(phone.mark_blip_read(ROOT_WAVELET, a, seq).unwrap());
+        }
+        assert_eq!(
+            phone.read_positions(ROOT_WAVELET, &format!("b/{a}/")).1,
+            [39]
+        );
+
+        // Read positions of one conversation are not another's.
+        assert_eq!(phone.read_position("conv+other", a), 0);
+        assert_eq!(phone.all_read_position("conv+other"), 0);
+
+        // The log of Ada's own wavelet replays to the same positions.
+        let replayed = Wavelet::replay(&store, wave.id(), own.id()).unwrap();
+        assert_eq!(positions(&replayed.document), (20, 12, 9));
+        assert_eq!(replayed.read_position(ROOT_WAVELET, a), 20);
     }
 }
