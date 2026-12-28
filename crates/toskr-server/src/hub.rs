@@ -18,10 +18,10 @@ use std::thread;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
-use toskr_store::{Store, USER_DATA_PREFIX};
+use toskr_store::{Head, Store, USER_DATA_PREFIX};
 use toskr_wave::{Wave, WaveError, Wavelet};
 
-use crate::protocol::{Frame, FrameKind};
+use crate::protocol::{Frame, FrameKind, Position};
 
 /// Identifies one connection for as long as it lasts.
 pub(crate) type ConnId = u64;
@@ -36,6 +36,8 @@ pub(crate) enum Refusal {
     Forbidden,
     /// The update is not one the document engine accepts.
     Rejected,
+    /// The version sent with `open` is not a document version.
+    BadVersion,
     /// The update holds changes under a writer id that is not the sender's.
     UnownedWriter,
     /// The update builds on changes the wavelet does not have. Carries the
@@ -64,14 +66,31 @@ pub(crate) struct WaveletName {
     pub wavelet: String,
 }
 
-/// A wavelet's state when it was opened: its log position and a snapshot,
-/// the writer id issued to the connection, and who owns each writer id that
-/// has changed the document.
+/// A wavelet's state when it was opened: where its log stands, what brings
+/// the client level with it, the writer id issued to the connection, and
+/// who owns each writer id that has changed the document.
 pub(crate) struct Opened {
-    pub seq: u64,
-    pub snapshot: Vec<u8>,
+    pub head: Head,
+    pub catch_up: CaughtUp,
     pub writer: u64,
     pub authors: Vec<(u64, String)>,
+}
+
+/// What brings a client that opens a wavelet level with the server.
+pub(crate) enum CaughtUp {
+    /// The whole document, for a client that holds nothing.
+    Snapshot(Vec<u8>),
+    /// The changes the client's copy lacks.
+    Update(Vec<u8>),
+    /// The client's copy lacks nothing.
+    Nothing,
+}
+
+/// The result of an accepted update: whether it was logged, and the log
+/// position it was logged at, or where the log stands if it was not.
+pub(crate) struct Submitted {
+    pub logged: bool,
+    pub head: Head,
 }
 
 enum Command {
@@ -84,6 +103,7 @@ enum Command {
         conn: ConnId,
         address: String,
         name: WaveletName,
+        version: Option<Vec<u8>>,
         updates: Updates,
         reply: oneshot::Sender<Result<Opened, Refusal>>,
     },
@@ -92,7 +112,7 @@ enum Command {
         address: String,
         name: WaveletName,
         bytes: Vec<u8>,
-        reply: oneshot::Sender<Result<Option<u64>, Refusal>>,
+        reply: oneshot::Sender<Result<Submitted, Refusal>>,
     },
     Close {
         conn: ConnId,
@@ -143,6 +163,7 @@ impl Hub {
         conn: ConnId,
         address: String,
         name: WaveletName,
+        version: Option<Vec<u8>>,
         updates: Updates,
     ) -> Result<Opened, Refusal> {
         let (reply, answer) = oneshot::channel();
@@ -150,6 +171,7 @@ impl Hub {
             conn,
             address,
             name,
+            version,
             updates,
             reply,
         });
@@ -164,7 +186,7 @@ impl Hub {
         address: String,
         name: WaveletName,
         bytes: Vec<u8>,
-    ) -> Result<Option<u64>, Refusal> {
+    ) -> Result<Submitted, Refusal> {
         let (reply, answer) = oneshot::channel();
         self.send(Command::Submit {
             conn,
@@ -227,6 +249,7 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
                 conn,
                 address,
                 name,
+                version,
                 updates,
                 reply,
             } => {
@@ -236,6 +259,7 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
                     conn,
                     &address,
                     name,
+                    version.as_deref(),
                     updates,
                 ));
             }
@@ -290,6 +314,7 @@ fn open<'s>(
     conn: ConnId,
     address: &str,
     name: WaveletName,
+    version: Option<&[u8]>,
     updates: Updates,
 ) -> Result<Opened, Refusal> {
     if !may_open(store, address, &name)? {
@@ -319,12 +344,23 @@ fn open<'s>(
         .map(|subscriber| subscriber.writer);
     let issued = match held {
         Some(writer) => Ok(writer),
-        None => open.wavelet.issue_writer(address),
+        None => open.wavelet.issue_writer(address).map_err(Refusal::from),
     };
-    let opened = issued.and_then(|writer| {
+    let opened = issued.and_then(|writer| -> Result<Opened, Refusal> {
+        // Level with the log before saying where it stands.
+        open.wavelet.refresh()?;
+        let catch_up = match version {
+            None => CaughtUp::Snapshot(open.wavelet.export_snapshot()?),
+            Some(version) => match open.wavelet.catch_up(version) {
+                Ok(Some(update)) => CaughtUp::Update(update),
+                Ok(None) => CaughtUp::Nothing,
+                Err(WaveError::Document(_)) => return Err(Refusal::BadVersion),
+                Err(other) => return Err(other.into()),
+            },
+        };
         Ok(Opened {
-            seq: open.wavelet.seq(),
-            snapshot: open.wavelet.export_snapshot()?,
+            head: open.wavelet.head()?,
+            catch_up,
             writer,
             authors: open.wavelet.authors()?,
         })
@@ -336,7 +372,7 @@ fn open<'s>(
             if open.subscribers.is_empty() {
                 open_wavelets.remove(&name);
             }
-            return Err(err.into());
+            return Err(err);
         }
     };
     open.subscribers
@@ -355,7 +391,7 @@ fn submit(
     address: &str,
     name: &WaveletName,
     bytes: &[u8],
-) -> Result<Option<u64>, Refusal> {
+) -> Result<Submitted, Refusal> {
     // A connection may only write to a wavelet it has opened, which is also
     // what makes sure it was allowed to.
     let open = open_wavelets
@@ -366,13 +402,31 @@ fn submit(
                 .any(|subscriber| subscriber.conn == conn)
         })
         .ok_or(Refusal::Forbidden)?;
-    let Some((seq, applied)) = open.wavelet.apply_update(address, bytes)? else {
-        return Ok(None);
+    let applied = open.wavelet.apply_update(address, bytes)?;
+    let head = open.wavelet.head()?;
+    let Some((seq, applied)) = applied else {
+        return Ok(Submitted {
+            logged: false,
+            head,
+        });
     };
+    if head.seq != seq {
+        // Only this thread writes to an open wavelet's log.
+        return Err(Refusal::Internal(format!(
+            "the log of {} {} moved from {seq} to {} under the hub",
+            name.wave, name.wavelet, head.seq
+        )));
+    }
+    // Others are told the position and hash of the entry they are sent.
     let frame = Arc::new(Frame {
         kind: FrameKind::Update,
+        id: 0,
         wave: name.wave.clone(),
         wavelet: name.wavelet.clone(),
+        header: Frame::position_header(Position {
+            seq: head.seq,
+            hash: head.hash,
+        }),
         payload: applied,
     });
     // Everyone else with the wavelet open gets the change. A subscriber whose
@@ -380,5 +434,5 @@ fn submit(
     open.subscribers.retain(|subscriber| {
         subscriber.conn == conn || subscriber.updates.send(Arc::clone(&frame)).is_ok()
     });
-    Ok(Some(seq))
+    Ok(Submitted { logged: true, head })
 }

@@ -21,7 +21,7 @@ use loro::{
     ContainerID, ExportMode, ID, JsonOpContent, JsonTreeOp, LoroDoc, LoroMap, LoroText, LoroTree,
     LoroValue, TreeID, TreeParentId, VersionVector,
 };
-use toskr_store::{KIND_UPDATE, NewChange, ROOT_WAVELET, Store, StoreError};
+use toskr_store::{Head, KIND_UPDATE, NewChange, ROOT_WAVELET, Store, StoreError};
 
 /// The document's root container holding the tree of blips.
 /// The document engine whose updates this crate logs, and the version of
@@ -427,6 +427,25 @@ impl Document {
         let version = VersionVector::decode(version).map_err(document)?;
         self.doc
             .export(ExportMode::updates(&version))
+            .map_err(document)
+    }
+
+    /// What a replica at `version` lacks of this document, as one update,
+    /// or `None` if it lacks nothing.
+    pub fn catch_up(&self, version: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.doc.commit();
+        let theirs = VersionVector::decode(version).map_err(document)?;
+        let level = self
+            .doc
+            .oplog_vv()
+            .iter()
+            .all(|(peer, counter)| theirs.get(peer).copied().unwrap_or(0) >= *counter);
+        if level {
+            return Ok(None);
+        }
+        self.doc
+            .export(ExportMode::updates(&theirs))
+            .map(Some)
             .map_err(document)
     }
 
@@ -955,6 +974,18 @@ impl<'s> Wavelet<'s> {
     /// The whole document, for a replica to start from.
     pub fn export_snapshot(&self) -> Result<Vec<u8>> {
         self.document.export_snapshot()
+    }
+
+    /// What a replica at `version` lacks of this wavelet's document, as one
+    /// update, or `None` if it lacks nothing.
+    pub fn catch_up(&self, version: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.document.catch_up(version)
+    }
+
+    /// The last position of the wavelet's change log and the hash of the
+    /// entry there: the coordinate for this point in its history.
+    pub fn head(&self) -> Result<Head> {
+        Ok(self.store.head(&self.wave, &self.id)?)
     }
 
     /// One blip as it stands now.

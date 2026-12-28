@@ -1,9 +1,9 @@
 //! Ratatoskr's server: live wave sync over WebSocket.
 //!
-//! A client connects to `/ws`, signs in, opens wavelets and submits changes.
-//! The server applies each change to the wavelet, appends it to the wavelet's
-//! change log and passes it on to everyone else who has the wavelet open. The
-//! wire format is described in [`protocol`].
+//! A client connects to `/ws`, says hello, signs in, opens wavelets and
+//! submits changes. The server applies each change to the wavelet, appends
+//! it to the wavelet's change log and passes it on to everyone else who has
+//! the wavelet open. The wire format is described in [`protocol`].
 //!
 //! All state lives in the [`Hub`], a single thread that owns the store. The
 //! connection tasks here only translate between the socket and the hub.
@@ -20,11 +20,14 @@ use axum::response::Response;
 use axum::routing::get;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use toskr_store::Store;
+use toskr_store::{Head, Store};
 
 pub use crate::hub::Hub;
-use crate::hub::{ConnId, Refusal, Updates, WaveletName};
-use crate::protocol::{ClientMessage, ErrorCode, Frame, FrameKind, ServerMessage, to_hex};
+use crate::hub::{CaughtUp, ConnId, Refusal, Updates, WaveletName};
+use crate::protocol::{
+    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
+    Position, ServerMessage, from_hex, to_hex,
+};
 
 /// Serves `store` to clients connecting to `listener` until the task is
 /// dropped or the listener fails.
@@ -38,7 +41,36 @@ pub fn router(hub: Hub) -> Router {
 }
 
 async fn upgrade(upgrade: WebSocketUpgrade, State(hub): State<Hub>) -> Response {
-    upgrade.on_upgrade(move |socket| connection(socket, hub))
+    // A message up to twice the limit is read so that it can be refused
+    // with an answer. A longer one is not read at all: the connection is
+    // closed.
+    upgrade
+        .max_message_size(2 * MAX_MESSAGE_BYTES)
+        .max_frame_size(2 * MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| connection(socket, hub))
+}
+
+/// What to send back for a message, and whether to close the connection
+/// after sending it.
+struct Answer {
+    replies: Vec<Message>,
+    close: bool,
+}
+
+impl Answer {
+    fn one(reply: Message) -> Self {
+        Self {
+            replies: vec![reply],
+            close: false,
+        }
+    }
+
+    fn last(reply: Message) -> Self {
+        Self {
+            replies: vec![reply],
+            close: true,
+        }
+    }
 }
 
 /// One client connection, from upgrade to close.
@@ -46,6 +78,7 @@ async fn connection(mut socket: WebSocket, hub: Hub) {
     let mut session = Session {
         conn: hub.new_connection(),
         hub,
+        greeted: false,
         user: None,
     };
     let (updates, mut outgoing) = mpsc::unbounded_channel::<Arc<Frame>>();
@@ -54,19 +87,22 @@ async fn connection(mut socket: WebSocket, hub: Hub) {
         tokio::select! {
             incoming = socket.recv() => {
                 let Some(Ok(message)) = incoming else { break };
-                let replies = match message {
-                    Message::Text(text) => session.control(text.as_str(), &updates).await,
-                    Message::Binary(bytes) => vec![session.frame(&bytes).await],
+                let answer = match message {
+                    Message::Text(text) => session.text(text.as_str(), &updates).await,
+                    Message::Binary(bytes) => session.binary(&bytes).await,
                     Message::Close(_) => break,
                     Message::Ping(_) | Message::Pong(_) => continue,
                 };
                 // Replies go out before any update that arrives meanwhile, so
-                // a snapshot always reaches the client ahead of the updates
-                // that follow it.
-                for reply in replies {
+                // what brings a client level always reaches it ahead of the
+                // updates that follow.
+                for reply in answer.replies {
                     if socket.send(reply).await.is_err() {
                         break 'connection;
                     }
+                }
+                if answer.close {
+                    break;
                 }
             }
             Some(frame) = outgoing.recv() => {
@@ -85,106 +121,284 @@ async fn connection(mut socket: WebSocket, hub: Hub) {
 struct Session {
     hub: Hub,
     conn: ConnId,
+    /// Whether the client has said hello with a version the server speaks.
+    greeted: bool,
     /// The signed-in address, once `authenticate` has succeeded.
     user: Option<String>,
 }
 
-impl Session {
-    /// Handles a JSON control message and returns what to send back.
-    async fn control(&mut self, text: &str, updates: &Updates) -> Vec<Message> {
-        let Ok(message) = serde_json::from_str::<ClientMessage>(text) else {
-            return vec![refuse(
-                ErrorCode::BadRequest,
-                "the message is not a known request",
-            )];
-        };
-        match message {
-            ClientMessage::Authenticate { address, password } => {
-                match self.hub.authenticate(address, password).await {
-                    Some(address) => {
-                        self.user = Some(address.clone());
-                        vec![control(&ServerMessage::Authenticated { address })]
-                    }
-                    None => {
-                        self.user = None;
-                        vec![refuse(
-                            ErrorCode::BadCredentials,
-                            "the address or password is wrong",
-                        )]
-                    }
-                }
-            }
-            ClientMessage::Open { wave, wavelet } => {
-                let Some(user) = self.user.clone() else {
-                    return vec![unauthenticated()];
-                };
-                let name = WaveletName {
-                    wave: wave.clone(),
-                    wavelet: wavelet.clone(),
-                };
-                let opened = self.hub.open(self.conn, user, name, updates.clone()).await;
-                let opened = match opened {
-                    Ok(opened) => opened,
-                    Err(refusal) => return vec![refused(refusal)],
-                };
-                let snapshot = Frame {
-                    kind: FrameKind::Snapshot,
-                    wave: wave.clone(),
-                    wavelet: wavelet.clone(),
-                    payload: opened.snapshot,
-                };
-                let Some(bytes) = snapshot.encode() else {
-                    return vec![refuse(ErrorCode::BadRequest, "an id is too long")];
-                };
-                vec![
-                    control(&ServerMessage::Opened {
-                        wave,
-                        wavelet,
-                        seq: opened.seq,
-                        writer: opened.writer.to_string(),
-                        writers: opened
-                            .authors
-                            .into_iter()
-                            .map(|(writer, address)| (writer.to_string(), address))
-                            .collect(),
-                    }),
-                    Message::Binary(bytes.into()),
-                ]
-            }
+/// The request an error answers: its id and the wavelet it was about.
+#[derive(Clone, Copy, Default)]
+struct About<'a> {
+    id: u32,
+    wavelet: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> About<'a> {
+    fn request(id: u32) -> Self {
+        Self { id, wavelet: None }
+    }
+
+    fn wavelet(id: u32, wave: &'a str, wavelet: &'a str) -> Self {
+        Self {
+            id,
+            wavelet: Some((wave, wavelet)),
         }
     }
 
-    /// Handles a binary frame, which from a client can only be an update.
-    async fn frame(&self, bytes: &[u8]) -> Message {
-        let Some(user) = self.user.clone() else {
-            return unauthenticated();
-        };
-        let Some(frame) = Frame::decode(bytes).filter(|frame| frame.kind == FrameKind::Update)
-        else {
-            return refuse(ErrorCode::BadRequest, "the frame is not an update");
-        };
-        let name = WaveletName {
-            wave: frame.wave,
-            wavelet: frame.wavelet,
-        };
-        let submitted = self
-            .hub
-            .submit(self.conn, user, name.clone(), frame.payload)
-            .await;
-        match submitted {
-            Ok(seq) => control(&ServerMessage::Submitted {
-                wave: name.wave,
-                wavelet: name.wavelet,
-                seq,
-            }),
-            Err(Refusal::Missing(have)) => control(&ServerMessage::MissingDependencies {
-                wave: name.wave,
-                wavelet: name.wavelet,
-                have: to_hex(&have),
-            }),
-            Err(refusal) => refused(refusal),
+    fn refuse(self, code: ErrorCode, message: &str) -> Message {
+        control(&ServerMessage::Error {
+            id: self.id,
+            code,
+            message: message.to_owned(),
+            wave: self.wavelet.map(|(wave, _)| wave.to_owned()),
+            wavelet: self.wavelet.map(|(_, wavelet)| wavelet.to_owned()),
+            supported: None,
+        })
+    }
+
+    fn refused(self, refusal: Refusal) -> Message {
+        match refusal {
+            Refusal::Forbidden => self.refuse(
+                ErrorCode::Forbidden,
+                "there is no such wavelet, or you may not do this with it",
+            ),
+            // Only a submitted update can be missing dependencies, and that
+            // case is answered where it arises. Anywhere else it is a
+            // refusal.
+            Refusal::Rejected | Refusal::Missing(_) => {
+                self.refuse(ErrorCode::Rejected, "the update was not accepted")
+            }
+            Refusal::BadVersion => self.refuse(
+                ErrorCode::BadRequest,
+                "the version is not a document version",
+            ),
+            Refusal::UnownedWriter => self.refuse(
+                ErrorCode::UnownedWriter,
+                "the update holds changes under a writer id that was not issued to you",
+            ),
+            // Details of a server failure stay on the server, in its log.
+            Refusal::Internal(reason) => {
+                eprintln!("toskr-server: internal error: {reason}");
+                self.refuse(ErrorCode::Internal, "the server could not do this")
+            }
         }
     }
+}
+
+const TOO_LARGE: &str = "the message is longer than the server accepts";
+const HELLO_FIRST: &str = "say hello first";
+
+impl Session {
+    /// Handles a JSON control message.
+    async fn text(&mut self, text: &str, updates: &Updates) -> Answer {
+        if text.len() > MAX_MESSAGE_BYTES {
+            // Too long to be worth reading for its id.
+            return Answer::one(About::request(0).refuse(ErrorCode::TooLarge, TOO_LARGE));
+        }
+        let Ok(message) = serde_json::from_str::<ClientMessage>(text) else {
+            // Echo the id if the message has one, even though the rest of
+            // it could not be understood.
+            let about = About::request(salvage_id(text));
+            if !self.greeted {
+                return Answer::last(about.refuse(ErrorCode::HelloRequired, HELLO_FIRST));
+            }
+            return Answer::one(
+                about.refuse(ErrorCode::BadRequest, "the message is not a known request"),
+            );
+        };
+        match message {
+            ClientMessage::Hello { id, version } => {
+                if version != PROTOCOL_VERSION {
+                    self.greeted = false;
+                    return Answer::last(control(&ServerMessage::Error {
+                        id,
+                        code: ErrorCode::UnsupportedVersion,
+                        message: format!("the server does not speak protocol version {version}"),
+                        wave: None,
+                        wavelet: None,
+                        supported: Some(vec![PROTOCOL_VERSION]),
+                    }));
+                }
+                self.greeted = true;
+                Answer::one(control(&ServerMessage::Welcome {
+                    id,
+                    version: PROTOCOL_VERSION,
+                }))
+            }
+            ClientMessage::Authenticate { id, .. } | ClientMessage::Open { id, .. }
+                if !self.greeted =>
+            {
+                Answer::last(About::request(id).refuse(ErrorCode::HelloRequired, HELLO_FIRST))
+            }
+            ClientMessage::Authenticate {
+                id,
+                address,
+                password,
+            } => match self.hub.authenticate(address, password).await {
+                Some(address) => {
+                    self.user = Some(address.clone());
+                    Answer::one(control(&ServerMessage::Authenticated { id, address }))
+                }
+                None => {
+                    self.user = None;
+                    Answer::one(About::request(id).refuse(
+                        ErrorCode::BadCredentials,
+                        "the address or password is wrong",
+                    ))
+                }
+            },
+            ClientMessage::Open {
+                id,
+                wave,
+                wavelet,
+                version,
+            } => Answer {
+                replies: self.open(id, wave, wavelet, version, updates).await,
+                close: false,
+            },
+        }
+    }
+
+    async fn open(
+        &self,
+        id: u32,
+        wave: String,
+        wavelet: String,
+        version: Option<String>,
+        updates: &Updates,
+    ) -> Vec<Message> {
+        let about = About::wavelet(id, &wave, &wavelet);
+        let Some(user) = self.user.clone() else {
+            return vec![about.refuse(ErrorCode::Unauthenticated, "sign in first")];
+        };
+        let version = match version.as_deref().map(from_hex) {
+            None => None,
+            Some(Some(version)) => Some(version),
+            Some(None) => {
+                return vec![about.refuse(ErrorCode::BadRequest, "the version is not hexadecimal")];
+            }
+        };
+        let name = WaveletName {
+            wave: wave.clone(),
+            wavelet: wavelet.clone(),
+        };
+        let opened = self
+            .hub
+            .open(self.conn, user, name, version, updates.clone())
+            .await;
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(refusal) => return vec![about.refused(refusal)],
+        };
+        let (catch_up, frame) = match opened.catch_up {
+            CaughtUp::Snapshot(bytes) => (CatchUp::Snapshot, Some((FrameKind::Snapshot, bytes))),
+            CaughtUp::Update(bytes) => (CatchUp::Update, Some((FrameKind::Update, bytes))),
+            CaughtUp::Nothing => (CatchUp::None, None),
+        };
+        let frame = match frame {
+            None => None,
+            Some((kind, payload)) => {
+                let frame = Frame {
+                    kind,
+                    id,
+                    wave: wave.clone(),
+                    wavelet: wavelet.clone(),
+                    header: Frame::position_header(position(opened.head)),
+                    payload,
+                };
+                match frame.encode() {
+                    Some(bytes) => Some(Message::Binary(bytes.into())),
+                    None => return vec![about.refuse(ErrorCode::BadRequest, "an id is too long")],
+                }
+            }
+        };
+        let mut replies = vec![control(&ServerMessage::Opened {
+            id,
+            wave,
+            wavelet,
+            seq: opened.head.seq,
+            hash: to_hex(&opened.head.hash),
+            catch_up,
+            writer: opened.writer.to_string(),
+            writers: opened
+                .authors
+                .into_iter()
+                .map(|(writer, address)| (writer.to_string(), address))
+                .collect(),
+        })];
+        replies.extend(frame);
+        replies
+    }
+
+    /// Handles a binary frame, which from a client can only be an update.
+    async fn binary(&self, bytes: &[u8]) -> Answer {
+        let Some(frame) = Frame::decode(bytes) else {
+            let about = About::request(0);
+            if !self.greeted {
+                return Answer::last(about.refuse(ErrorCode::HelloRequired, HELLO_FIRST));
+            }
+            return Answer::one(about.refuse(ErrorCode::BadRequest, "the frame is malformed"));
+        };
+        let about = About::wavelet(frame.id, &frame.wave, &frame.wavelet);
+        if !self.greeted {
+            return Answer::last(about.refuse(ErrorCode::HelloRequired, HELLO_FIRST));
+        }
+        if bytes.len() > MAX_MESSAGE_BYTES {
+            return Answer::one(about.refuse(ErrorCode::TooLarge, TOO_LARGE));
+        }
+        let Some(user) = self.user.clone() else {
+            return Answer::one(about.refuse(ErrorCode::Unauthenticated, "sign in first"));
+        };
+        if frame.kind != FrameKind::Update {
+            // A kind this server does not take, perhaps from a later
+            // version of the protocol. It is passed over and the connection
+            // carries on.
+            return Answer::one(about.refuse(
+                ErrorCode::Unsupported,
+                "the server does not take frames of this kind",
+            ));
+        }
+        let name = WaveletName {
+            wave: frame.wave.clone(),
+            wavelet: frame.wavelet.clone(),
+        };
+        let submitted = self.hub.submit(self.conn, user, name, frame.payload).await;
+        Answer::one(match submitted {
+            Ok(submitted) => control(&ServerMessage::Submitted {
+                id: frame.id,
+                wave: frame.wave,
+                wavelet: frame.wavelet,
+                logged: submitted.logged,
+                seq: submitted.head.seq,
+                hash: to_hex(&submitted.head.hash),
+            }),
+            Err(Refusal::Missing(have)) => control(&ServerMessage::MissingDependencies {
+                id: frame.id,
+                wave: frame.wave,
+                wavelet: frame.wavelet,
+                have: to_hex(&have),
+            }),
+            Err(refusal) => about.refused(refusal),
+        })
+    }
+}
+
+fn position(head: Head) -> Position {
+    Position {
+        seq: head.seq,
+        hash: head.hash,
+    }
+}
+
+/// The `id` of a message that could not be read as a request, if it is JSON
+/// with a usable one, or 0.
+fn salvage_id(text: &str) -> u32 {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| value.get("id")?.as_u64())
+        .and_then(|id| u32::try_from(id).ok())
+        .unwrap_or(0)
 }
 
 fn control(message: &ServerMessage) -> Message {
@@ -192,40 +406,6 @@ fn control(message: &ServerMessage) -> Message {
     // empty object keeps the connection alive if it ever did.
     let text = serde_json::to_string(message).unwrap_or_else(|_| "{}".to_owned());
     Message::Text(text.into())
-}
-
-fn refuse(code: ErrorCode, message: &str) -> Message {
-    control(&ServerMessage::Error {
-        code,
-        message: message.to_owned(),
-    })
-}
-
-fn unauthenticated() -> Message {
-    refuse(ErrorCode::Unauthenticated, "sign in first")
-}
-
-fn refused(refusal: Refusal) -> Message {
-    match refusal {
-        Refusal::Forbidden => refuse(
-            ErrorCode::Forbidden,
-            "there is no such wavelet, or you may not do this with it",
-        ),
-        // Only a submitted update can be missing dependencies, and that case
-        // is answered where the wave is known. Anywhere else it is a refusal.
-        Refusal::Rejected | Refusal::Missing(_) => {
-            refuse(ErrorCode::Rejected, "the update was not accepted")
-        }
-        Refusal::UnownedWriter => refuse(
-            ErrorCode::UnownedWriter,
-            "the update holds changes under a writer id that was not issued to you",
-        ),
-        // Details of a server failure stay on the server, in its log.
-        Refusal::Internal(reason) => {
-            eprintln!("toskr-server: internal error: {reason}");
-            refuse(ErrorCode::Internal, "the server could not do this")
-        }
-    }
 }
 
 #[cfg(test)]

@@ -13,7 +13,10 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use toskr_store::{ROOT_WAVELET, Store};
 use toskr_wave::{BlipId, Document, Wave, Wavelet};
 
-use crate::protocol::{ClientMessage, ErrorCode, Frame, FrameKind, ServerMessage, from_hex};
+use crate::protocol::{
+    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
+    ServerMessage, from_hex, to_hex,
+};
 
 const ADA: &str = "ada@example.org";
 const BOB: &str = "bob@example.org";
@@ -111,25 +114,56 @@ enum Incoming {
 
 struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    /// The id the last request was sent under.
+    last_id: u32,
 }
 
 impl Client {
-    async fn connect(server: &TestServer) -> Self {
+    /// Connects without saying hello.
+    async fn connect_raw(server: &TestServer) -> Self {
         let (socket, _) = connect_async(format!("ws://{}/ws", server.address))
             .await
             .unwrap();
-        Self { socket }
+        Self { socket, last_id: 0 }
+    }
+
+    /// Connects and says hello.
+    async fn connect(server: &TestServer) -> Self {
+        let mut client = Self::connect_raw(server).await;
+        let id = client.next_id();
+        client
+            .send(&ClientMessage::Hello {
+                id,
+                version: PROTOCOL_VERSION,
+            })
+            .await;
+        assert_eq!(
+            client.next_control().await,
+            ServerMessage::Welcome {
+                id,
+                version: PROTOCOL_VERSION
+            }
+        );
+        client
     }
 
     async fn signed_in(server: &TestServer, address: &str) -> Self {
         let mut client = Self::connect(server).await;
+        let answer = client.authenticate(address, PASSWORD).await;
         assert_eq!(
-            client.authenticate(address, PASSWORD).await,
+            answer,
             ServerMessage::Authenticated {
+                id: client.last_id,
                 address: address.to_owned()
             }
         );
         client
+    }
+
+    /// A fresh request id.
+    fn next_id(&mut self) -> u32 {
+        self.last_id += 1;
+        self.last_id
     }
 
     async fn send(&mut self, message: &ClientMessage) {
@@ -145,12 +179,32 @@ impl Client {
     async fn send_update_to(&mut self, wave: &str, wavelet: &str, payload: Vec<u8>) {
         let frame = Frame {
             kind: FrameKind::Update,
+            id: self.next_id(),
             wave: wave.to_owned(),
             wavelet: wavelet.to_owned(),
+            header: Vec::new(),
             payload,
         };
+        self.send_frame(&frame).await;
+    }
+
+    async fn send_frame(&mut self, frame: &Frame) {
         let bytes = frame.encode().unwrap();
         self.socket.send(WsMessage::binary(bytes)).await.unwrap();
+    }
+
+    /// Waits for the server to close the connection.
+    async fn expect_closed(&mut self) {
+        loop {
+            let next = tokio::time::timeout(PATIENCE, self.socket.next())
+                .await
+                .expect("the server kept the connection open");
+            match next {
+                None | Some(Err(_) | Ok(WsMessage::Close(_))) => return,
+                Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                Some(Ok(other)) => panic!("expected the connection to close, got {other:?}"),
+            }
+        }
     }
 
     async fn next(&mut self) -> Incoming {
@@ -180,7 +234,9 @@ impl Client {
     }
 
     async fn authenticate(&mut self, address: &str, password: &str) -> ServerMessage {
+        let id = self.next_id();
         self.send(&ClientMessage::Authenticate {
+            id,
             address: address.to_owned(),
             password: password.to_owned(),
         })
@@ -194,9 +250,22 @@ impl Client {
     }
 
     async fn request_open_wavelet(&mut self, wave: &str, wavelet: &str) -> ServerMessage {
+        self.request_open_from(wave, wavelet, None).await
+    }
+
+    /// Asks to open a wavelet, saying what version the client holds.
+    async fn request_open_from(
+        &mut self,
+        wave: &str,
+        wavelet: &str,
+        version: Option<&[u8]>,
+    ) -> ServerMessage {
+        let id = self.next_id();
         self.send(&ClientMessage::Open {
+            id,
             wave: wave.to_owned(),
             wavelet: wavelet.to_owned(),
+            version: version.map(to_hex),
         })
         .await;
         self.next_control().await
@@ -225,10 +294,14 @@ impl Client {
         let mut document = match self.next().await {
             Incoming::Frame(Frame {
                 kind: FrameKind::Snapshot,
+                id,
                 wave: w,
                 wavelet: l,
                 payload,
-            }) if w == wave && l == wavelet => Document::from_snapshot(&payload).unwrap(),
+                ..
+            }) if w == wave && l == wavelet && id == self.last_id => {
+                Document::from_snapshot(&payload).unwrap()
+            }
             other => panic!("expected the snapshot, got {other:?}"),
         };
         document.set_writer(writer.parse().unwrap()).unwrap();
@@ -255,11 +328,14 @@ impl Client {
         loop {
             match self.next().await {
                 Incoming::Control(ServerMessage::Submitted {
+                    id,
                     wave: w,
                     wavelet: l,
+                    logged,
                     seq,
-                }) if w == wave && l == wavelet => {
-                    return seq;
+                    ..
+                }) if w == wave && l == wavelet && id == self.last_id => {
+                    return logged.then_some(seq);
                 }
                 Incoming::Frame(frame)
                     if frame.kind == FrameKind::Update && frame.wavelet == wavelet =>
@@ -287,6 +363,15 @@ impl Client {
     async fn expect_silence(&mut self) {
         let waited = tokio::time::timeout(Duration::from_millis(300), self.socket.next()).await;
         assert!(waited.is_err(), "unexpected message: {waited:?}");
+    }
+}
+
+/// What an error says, apart from the request's own id and the wavelet the
+/// request itself named.
+fn refusal(message: &ServerMessage) -> (ErrorCode, String) {
+    match message {
+        ServerMessage::Error { code, message, .. } => (*code, message.clone()),
+        other => panic!("expected an error, got {other:?}"),
     }
 }
 
@@ -402,12 +487,10 @@ async fn unauthenticated_open_is_refused() {
     );
 
     // The same connection can still sign in properly and then open the wave.
-    assert_eq!(
+    assert!(matches!(
         client.authenticate("Ada@Example.org", PASSWORD).await,
-        ServerMessage::Authenticated {
-            address: ADA.to_owned()
-        }
-    );
+        ServerMessage::Authenticated { address, .. } if address == ADA
+    ));
     let document = client.open(&server.wave).await;
     assert_eq!(document.blip(server.blip).unwrap().text, "Plan");
 }
@@ -419,7 +502,10 @@ async fn open_and_submit_require_participation() {
     // A wave Eve is not part of and a wave that does not exist look the same.
     let refused = eve.request_open(&server.wave).await;
     assert!(is_error(&refused, ErrorCode::Forbidden));
-    assert_eq!(eve.request_open("example.org/w+none").await, refused);
+    assert_eq!(
+        refusal(&eve.request_open("example.org/w+none").await),
+        refusal(&refused)
+    );
 
     // Ada has the wave open; Eve cannot write to it, nor Ada to one she has
     // not opened.
@@ -456,15 +542,20 @@ async fn bad_requests_are_refused_and_not_passed_on() {
     ada.send_update(&server.wave, b"not an update".to_vec())
         .await;
     assert!(is_error(&ada.next_control().await, ErrorCode::Rejected));
-    // A frame that is not an update, and text that is not a request.
+    // A frame that is not an update, a frame that cannot be read, and text
+    // that is not a request.
     let snapshot = Frame {
         kind: FrameKind::Snapshot,
+        id: ada.next_id(),
         wave: server.wave.clone(),
         wavelet: ROOT_WAVELET.to_owned(),
+        header: Vec::new(),
         payload: Vec::new(),
     };
+    ada.send_frame(&snapshot).await;
+    assert!(is_error(&ada.next_control().await, ErrorCode::Unsupported));
     ada.socket
-        .send(WsMessage::binary(snapshot.encode().unwrap()))
+        .send(WsMessage::binary(vec![2, 0, 0]))
         .await
         .unwrap();
     assert!(is_error(&ada.next_control().await, ErrorCode::BadRequest));
@@ -477,23 +568,23 @@ async fn bad_requests_are_refused_and_not_passed_on() {
     ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
     let update = ada_doc.take_update().unwrap().unwrap();
     ada.send_update(&server.wave, update.clone()).await;
-    assert_eq!(
+    assert!(matches!(
         ada.next_control().await,
         ServerMessage::Submitted {
-            wave: server.wave.clone(),
-            wavelet: ROOT_WAVELET.to_owned(),
-            seq: Some(4)
+            logged: true,
+            seq: 4,
+            ..
         }
-    );
+    ));
     ada.send_update(&server.wave, update).await;
-    assert_eq!(
+    assert!(matches!(
         ada.next_control().await,
         ServerMessage::Submitted {
-            wave: server.wave.clone(),
-            wavelet: ROOT_WAVELET.to_owned(),
-            seq: None
+            logged: false,
+            seq: 4,
+            ..
         }
-    );
+    ));
     assert!(matches!(bob.next().await, Incoming::Frame(_)));
     bob.expect_silence().await;
 }
@@ -547,14 +638,14 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
     // of his changes arrive together.
     let resent = bob_doc.updates_since(&have).unwrap();
     bob.send_update(&server.wave, resent).await;
-    assert_eq!(
+    assert!(matches!(
         bob.next_control().await,
         ServerMessage::Submitted {
-            wave: server.wave.clone(),
-            wavelet: ROOT_WAVELET.to_owned(),
-            seq: Some(5)
+            logged: true,
+            seq: 5,
+            ..
         }
-    );
+    ));
     ada.follow_until(&mut ada_doc, server.blip, "The Plan B")
         .await;
     assert_eq!(ada_doc.blips_under(Some(server.blip)).unwrap().len(), 1);
@@ -576,8 +667,8 @@ async fn wavelet_access_is_decided_wavelet_by_wavelet() {
         .await;
     assert!(is_error(&refused, ErrorCode::Forbidden));
     assert_eq!(
-        bob.request_open_wavelet(&server.wave, "conv+none").await,
-        refused
+        refusal(&bob.request_open_wavelet(&server.wave, "conv+none").await),
+        refusal(&refused)
     );
 
     // Ada opens it and writes. Bob, who has the main conversation open,
@@ -788,4 +879,576 @@ async fn unowned_writer_updates_are_refused_and_not_logged() {
         }
     ));
     assert_eq!(logged(), before + 1);
+}
+
+#[tokio::test]
+async fn protocol_version_hello_is_required_first() {
+    let server = TestServer::start().await;
+
+    // Signing in, opening and sending a frame are all refused before hello,
+    // and the connection is closed.
+    let mut early = Client::connect_raw(&server).await;
+    assert!(matches!(
+        early.authenticate(ADA, PASSWORD).await,
+        ServerMessage::Error {
+            id: 1,
+            code: ErrorCode::HelloRequired,
+            ..
+        }
+    ));
+    early.expect_closed().await;
+
+    let mut early = Client::connect_raw(&server).await;
+    assert!(is_error(
+        &early.request_open(&server.wave).await,
+        ErrorCode::HelloRequired
+    ));
+    early.expect_closed().await;
+
+    let mut early = Client::connect_raw(&server).await;
+    early.send_update(&server.wave, b"x".to_vec()).await;
+    assert!(matches!(
+        early.next_control().await,
+        ServerMessage::Error {
+            id: 1,
+            code: ErrorCode::HelloRequired,
+            ..
+        }
+    ));
+    early.expect_closed().await;
+
+    let mut early = Client::connect_raw(&server).await;
+    early.socket.send(WsMessage::text("hello")).await.unwrap();
+    assert!(is_error(
+        &early.next_control().await,
+        ErrorCode::HelloRequired
+    ));
+    early.expect_closed().await;
+
+    // After hello the session works, and saying hello again is harmless.
+    let mut client = Client::connect(&server).await;
+    client
+        .send(&ClientMessage::Hello {
+            id: 40,
+            version: PROTOCOL_VERSION,
+        })
+        .await;
+    assert_eq!(
+        client.next_control().await,
+        ServerMessage::Welcome {
+            id: 40,
+            version: PROTOCOL_VERSION
+        }
+    );
+    assert!(matches!(
+        client.authenticate(ADA, PASSWORD).await,
+        ServerMessage::Authenticated { .. }
+    ));
+    client.open(&server.wave).await;
+}
+
+#[tokio::test]
+async fn protocol_version_unsupported_is_refused() {
+    let server = TestServer::start().await;
+    for version in [0, PROTOCOL_VERSION + 1, u32::MAX] {
+        let mut client = Client::connect_raw(&server).await;
+        client.send(&ClientMessage::Hello { id: 9, version }).await;
+        match client.next_control().await {
+            ServerMessage::Error {
+                id,
+                code,
+                supported,
+                ..
+            } => {
+                assert_eq!(id, 9);
+                assert_eq!(code, ErrorCode::UnsupportedVersion);
+                // The refusal says what the server does speak.
+                assert_eq!(supported, Some(vec![PROTOCOL_VERSION]));
+            }
+            other => panic!("version {version} was not refused: {other:?}"),
+        }
+        client.expect_closed().await;
+    }
+    // Others are not affected.
+    let mut ada = Client::signed_in(&server, ADA).await;
+    ada.open(&server.wave).await;
+}
+
+#[tokio::test]
+async fn request_id_answers_pipelined_updates_each_under_its_own_id() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut ada_doc = ada.open(&server.wave).await;
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    let good = ada_doc.take_update().unwrap().unwrap();
+
+    // Two updates are sent before either answer is read: a bad one under
+    // id 500 and a good one under id 77.
+    for (id, payload) in [(500, b"not an update".to_vec()), (77, good)] {
+        ada.send_frame(&Frame {
+            kind: FrameKind::Update,
+            id,
+            wave: server.wave.clone(),
+            wavelet: ROOT_WAVELET.to_owned(),
+            header: Vec::new(),
+            payload,
+        })
+        .await;
+    }
+    // The error carries the bad one's id and names the wavelet.
+    assert_eq!(
+        ada.next_control().await,
+        ServerMessage::Error {
+            id: 500,
+            code: ErrorCode::Rejected,
+            message: "the update was not accepted".to_owned(),
+            wave: Some(server.wave.clone()),
+            wavelet: Some(ROOT_WAVELET.to_owned()),
+            supported: None,
+        }
+    );
+    assert!(matches!(
+        ada.next_control().await,
+        ServerMessage::Submitted {
+            id: 77,
+            logged: true,
+            seq: 4,
+            ..
+        }
+    ));
+
+    // Control requests echo their ids too, in answers and in refusals.
+    ada.send(&ClientMessage::Open {
+        id: 4_000_000_000,
+        wave: server.wave.clone(),
+        wavelet: server.private.clone(),
+        version: None,
+    })
+    .await;
+    ada.send(&ClientMessage::Open {
+        id: 12,
+        wave: "example.org/w+none".to_owned(),
+        wavelet: ROOT_WAVELET.to_owned(),
+        version: None,
+    })
+    .await;
+    assert!(matches!(
+        ada.next_control().await,
+        ServerMessage::Opened { id: 4_000_000_000, wavelet, .. } if wavelet == server.private
+    ));
+    // The frame that follows an open carries the open's id.
+    match ada.next().await {
+        Incoming::Frame(frame) => {
+            assert_eq!((frame.kind, frame.id), (FrameKind::Snapshot, 4_000_000_000));
+            assert_eq!(frame.wavelet, server.private);
+        }
+        other => panic!("expected the snapshot, got {other:?}"),
+    }
+    assert_eq!(
+        ada.next_control().await,
+        ServerMessage::Error {
+            id: 12,
+            code: ErrorCode::Forbidden,
+            message: "there is no such wavelet, or you may not do this with it".to_owned(),
+            wave: Some("example.org/w+none".to_owned()),
+            wavelet: Some(ROOT_WAVELET.to_owned()),
+            supported: None,
+        }
+    );
+    // A request that cannot be understood still has its id echoed.
+    ada.socket
+        .send(WsMessage::text(r#"{"type":"dance","id":31}"#))
+        .await
+        .unwrap();
+    assert!(matches!(
+        ada.next_control().await,
+        ServerMessage::Error {
+            id: 31,
+            code: ErrorCode::BadRequest,
+            ..
+        }
+    ));
+    let mut eve = Client::connect(&server).await;
+    eve.send(&ClientMessage::Authenticate {
+        id: 8,
+        address: EVE.to_owned(),
+        password: "wrong".to_owned(),
+    })
+    .await;
+    assert!(matches!(
+        eve.next_control().await,
+        ServerMessage::Error {
+            id: 8,
+            code: ErrorCode::BadCredentials,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn open_from_version_sends_only_what_the_client_lacks() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut ada_doc = ada.open(&server.wave).await;
+
+    // Bob opens the wave, then goes away with his copy.
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut bob_doc = bob.open(&server.wave).await;
+    drop(bob);
+
+    // Meanwhile Ada writes.
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+    let second = ada_doc.add_blip("Second thread").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+
+    // Bob comes back and says what he holds.
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let version = bob_doc.version();
+    let opened = bob
+        .request_open_from(&server.wave, ROOT_WAVELET, Some(&version))
+        .await;
+    assert!(
+        matches!(
+            &opened,
+            ServerMessage::Opened {
+                seq: 5,
+                catch_up: CatchUp::Update,
+                ..
+            }
+        ),
+        "{opened:?}"
+    );
+    let catch_up = match bob.next().await {
+        Incoming::Frame(frame) => {
+            assert_eq!((frame.kind, frame.id), (FrameKind::Update, bob.last_id));
+            frame.payload
+        }
+        other => panic!("expected an update, got {other:?}"),
+    };
+    // It is not the whole document: a replica that holds nothing cannot use
+    // it, and it is smaller than a snapshot.
+    let whole = ada_doc.export_snapshot().unwrap();
+    assert!(catch_up.len() < whole.len());
+    assert!(Document::new().import(&catch_up).is_err());
+    // It holds what Bob lacked: with it his copy equals Ada's.
+    bob_doc.import(&catch_up).unwrap().unwrap();
+    assert_eq!(bob_doc.content(), ada_doc.content());
+    assert_eq!(bob_doc.blip(server.blip).unwrap().text, "Plan A");
+    assert_eq!(bob_doc.blip(second).unwrap().text, "Second thread");
+
+    // He is subscribed from there on.
+    ada_doc.edit_blip(server.blip, 6, 0, "!").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+    bob.follow_until(&mut bob_doc, server.blip, "Plan A!").await;
+
+    // A client that lacks nothing is sent no frame at all.
+    let mut again = Client::signed_in(&server, BOB).await;
+    let version = bob_doc.version();
+    let opened = again
+        .request_open_from(&server.wave, ROOT_WAVELET, Some(&version))
+        .await;
+    assert!(
+        matches!(
+            &opened,
+            ServerMessage::Opened {
+                seq: 6,
+                catch_up: CatchUp::None,
+                ..
+            }
+        ),
+        "{opened:?}"
+    );
+    again.expect_silence().await;
+
+    // Without a version the whole document is sent, as before.
+    let fresh = again.open_wavelet(&server.wave, ROOT_WAVELET).await;
+    assert_eq!(fresh.content(), ada_doc.content());
+
+    // A version that cannot be read is refused, naming the wavelet.
+    for bad in ["zz", "ff"] {
+        again
+            .send(&ClientMessage::Open {
+                id: 90,
+                wave: server.wave.clone(),
+                wavelet: ROOT_WAVELET.to_owned(),
+                version: Some(bad.to_owned()),
+            })
+            .await;
+        assert!(
+            matches!(
+                again.next_control().await,
+                ServerMessage::Error { id: 90, code: ErrorCode::BadRequest, wavelet: Some(wavelet), .. }
+                    if wavelet == ROOT_WAVELET
+            ),
+            "version {bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn log_position_and_hash_match_the_stores_chain() {
+    let server = TestServer::start().await;
+    let head = |wavelet: &str| server.store().head(&server.wave, wavelet).unwrap();
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+
+    // Opened reports where the log stands, and so does the snapshot frame.
+    let at_open = head(ROOT_WAVELET);
+    let opened = ada.request_open(&server.wave).await;
+    match &opened {
+        ServerMessage::Opened { seq, hash, .. } => {
+            assert_eq!((*seq, hash.as_str()), (3, to_hex(&at_open.hash).as_str()));
+        }
+        other => panic!("unexpected answer to open: {other:?}"),
+    }
+    let mut ada_doc = match ada.next().await {
+        Incoming::Frame(frame) => {
+            let position = frame.position().unwrap();
+            assert_eq!((position.seq, position.hash), (3, at_open.hash));
+            Document::from_snapshot(&frame.payload).unwrap()
+        }
+        other => panic!("expected the snapshot, got {other:?}"),
+    };
+    let mut bob_doc = bob.open(&server.wave).await;
+    // Ada's replica must write under the id she was issued.
+    let ServerMessage::Opened { writer, .. } = opened else {
+        unreachable!()
+    };
+    ada_doc.set_writer(writer.parse().unwrap()).unwrap();
+
+    // Submitted reports the position and hash of the entry just logged.
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    let update = ada_doc.take_update().unwrap().unwrap();
+    ada.send_update(&server.wave, update.clone()).await;
+    let answer = ada.next_control().await;
+    let logged = head(ROOT_WAVELET);
+    assert_eq!(
+        answer,
+        ServerMessage::Submitted {
+            id: ada.last_id,
+            wave: server.wave.clone(),
+            wavelet: ROOT_WAVELET.to_owned(),
+            logged: true,
+            seq: 4,
+            hash: to_hex(&logged.hash),
+        }
+    );
+    assert_ne!(logged.hash, at_open.hash);
+    // The hash is the chain's: the store verifies its log to the same head.
+    let store = server.store();
+    assert_eq!(
+        store.verify_log(&server.wave, ROOT_WAVELET).unwrap().head,
+        logged
+    );
+    assert_eq!(
+        store.changes_after(&server.wave, ROOT_WAVELET, 3).unwrap()[0].hash,
+        logged.hash
+    );
+
+    // The update passed on to Bob carries the same position and hash, and
+    // nobody's request id.
+    match bob.next().await {
+        Incoming::Frame(frame) => {
+            assert_eq!((frame.kind, frame.id), (FrameKind::Update, 0));
+            let position = frame.position().unwrap();
+            assert_eq!((position.seq, position.hash), (4, logged.hash));
+            bob_doc.import(&frame.payload).unwrap();
+        }
+        other => panic!("expected an update, got {other:?}"),
+    }
+
+    // An update that brings nothing new is not logged, and the answer says
+    // where the log stands.
+    ada.send_update(&server.wave, update).await;
+    assert_eq!(
+        ada.next_control().await,
+        ServerMessage::Submitted {
+            id: ada.last_id,
+            wave: server.wave.clone(),
+            wavelet: ROOT_WAVELET.to_owned(),
+            logged: false,
+            seq: 4,
+            hash: to_hex(&logged.hash),
+        }
+    );
+
+    // Each wavelet has its own position and chain.
+    let private_head = head(&server.private);
+    match ada
+        .request_open_wavelet(&server.wave, &server.private)
+        .await
+    {
+        ServerMessage::Opened { seq, hash, .. } => {
+            assert_eq!((seq, hash), (2, to_hex(&private_head.hash)));
+        }
+        other => panic!("unexpected answer to open: {other:?}"),
+    }
+    assert_ne!(private_head.hash, logged.hash);
+    // A later open of the main conversation reports the new head.
+    let mut late = Client::signed_in(&server, BOB).await;
+    match late.request_open(&server.wave).await {
+        ServerMessage::Opened { seq, hash, .. } => {
+            assert_eq!((seq, hash), (4, to_hex(&logged.hash)));
+        }
+        other => panic!("unexpected answer to open: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn frame_wavelet_id_is_carried_and_unknown_kinds_are_skipped() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut ada_root = ada.open(&server.wave).await;
+    let mut ada_private = ada.open_wavelet(&server.wave, &server.private).await;
+    let mut bob_root = bob.open(&server.wave).await;
+
+    // A frame of a kind from some later version: refused under its own id,
+    // naming its wavelet, and the connection carries on.
+    for kind in [0, 3, 200] {
+        ada.send_frame(&Frame {
+            kind: FrameKind::Unknown(kind),
+            id: 600 + u32::from(kind),
+            wave: server.wave.clone(),
+            wavelet: server.private.clone(),
+            header: vec![1, 2, 3],
+            payload: b"something new".to_vec(),
+        })
+        .await;
+        assert_eq!(
+            ada.next_control().await,
+            ServerMessage::Error {
+                id: 600 + u32::from(kind),
+                code: ErrorCode::Unsupported,
+                message: "the server does not take frames of this kind".to_owned(),
+                wave: Some(server.wave.clone()),
+                wavelet: Some(server.private.clone()),
+                supported: None,
+            }
+        );
+    }
+    bob.expect_silence().await;
+
+    // Frames say which wavelet of the wave they are for. The same
+    // connection writes to two wavelets of one wave, and each change goes
+    // only where its frame says.
+    ada_private.add_blip("Cake at four").unwrap();
+    ada_root.edit_blip(server.blip, 4, 0, " A").unwrap();
+    assert_eq!(
+        ada.submit_to(&server.wave, &server.private, &mut ada_private)
+            .await,
+        Some(3)
+    );
+    assert_eq!(ada.submit(&server.wave, &mut ada_root).await, Some(4));
+    match bob.next().await {
+        Incoming::Frame(frame) => {
+            assert_eq!(frame.kind, FrameKind::Update);
+            assert_eq!(
+                (frame.wave.as_str(), frame.wavelet.as_str()),
+                (server.wave.as_str(), ROOT_WAVELET)
+            );
+            bob_root.import(&frame.payload).unwrap();
+        }
+        other => panic!("expected an update, got {other:?}"),
+    }
+    assert_eq!(bob_root.blip(server.blip).unwrap().text, "Plan A");
+    bob.expect_silence().await;
+    let store = server.store();
+    let private = Wavelet::replay(&store, &server.wave, &server.private).unwrap();
+    assert_eq!(private.content(), ada_private.content());
+
+    // A reader that meets a kind it does not know can still read the frame
+    // around it and pass over it.
+    let later = Frame {
+        kind: FrameKind::Unknown(9),
+        id: 0,
+        wave: server.wave.clone(),
+        wavelet: ROOT_WAVELET.to_owned(),
+        header: vec![7; 12],
+        payload: vec![8; 30],
+    };
+    let read = Frame::decode(&later.encode().unwrap()).unwrap();
+    assert_eq!(read, later);
+    assert_eq!(read.position(), None);
+}
+
+#[tokio::test]
+async fn oversized_message_is_refused_without_closing_other_connections() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut ada_doc = ada.open(&server.wave).await;
+    let mut bob_doc = bob.open(&server.wave).await;
+    let logged = || {
+        server
+            .store()
+            .changes_after(&server.wave, ROOT_WAVELET, 0)
+            .unwrap()
+            .len()
+    };
+    let before = logged();
+
+    // A frame just over the limit is refused under its id, naming its
+    // wavelet. One at the limit is read (and refused for what it holds).
+    let frame = |id, total: usize| {
+        let mut frame = Frame {
+            kind: FrameKind::Update,
+            id,
+            wave: server.wave.clone(),
+            wavelet: ROOT_WAVELET.to_owned(),
+            header: Vec::new(),
+            payload: Vec::new(),
+        };
+        let empty = frame.encode().unwrap().len();
+        frame.payload = vec![0; total - empty];
+        assert_eq!(frame.encode().unwrap().len(), total);
+        frame
+    };
+    ada.send_frame(&frame(70, MAX_MESSAGE_BYTES + 1)).await;
+    assert!(matches!(
+        ada.next_control().await,
+        ServerMessage::Error { id: 70, code: ErrorCode::TooLarge, wavelet: Some(wavelet), .. }
+            if wavelet == ROOT_WAVELET
+    ));
+    ada.send_frame(&frame(71, MAX_MESSAGE_BYTES)).await;
+    assert!(matches!(
+        ada.next_control().await,
+        ServerMessage::Error {
+            id: 71,
+            code: ErrorCode::Rejected,
+            ..
+        }
+    ));
+    // Text over the limit is refused too.
+    let long = format!(
+        r#"{{"type":"open","id":72,"wave":"{}"}}"#,
+        "w".repeat(MAX_MESSAGE_BYTES)
+    );
+    ada.socket.send(WsMessage::text(long)).await.unwrap();
+    assert!(is_error(&ada.next_control().await, ErrorCode::TooLarge));
+
+    // Ada's connection is still usable, nothing was logged, and Bob heard
+    // nothing of it.
+    assert_eq!(logged(), before);
+    bob.expect_silence().await;
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+    bob.follow_until(&mut bob_doc, server.blip, "Plan A").await;
+
+    // A message more than twice the limit is not read at all: that
+    // connection is closed.
+    let mut eve = Client::signed_in(&server, EVE).await;
+    let huge = frame(73, 2 * MAX_MESSAGE_BYTES + 1).encode().unwrap();
+    // The server may close while this is still being sent.
+    let _ = eve.socket.send(WsMessage::binary(huge)).await;
+    eve.expect_closed().await;
+
+    // Everyone else carries on, and so does the server.
+    bob_doc.edit_blip(server.blip, 6, 0, "!").unwrap();
+    bob.submit(&server.wave, &mut bob_doc).await.unwrap();
+    ada.follow_until(&mut ada_doc, server.blip, "Plan A!").await;
+    assert_eq!(logged(), before + 2);
+    let mut late = Client::signed_in(&server, ADA).await;
+    assert_eq!(late.open(&server.wave).await.content(), ada_doc.content());
 }
