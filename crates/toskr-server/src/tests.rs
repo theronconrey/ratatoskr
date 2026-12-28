@@ -336,7 +336,7 @@ impl Client {
     async fn contacts_after(
         &mut self,
         request: impl FnOnce(u32) -> ClientMessage,
-    ) -> Result<Vec<(String, String)>, ServerMessage> {
+    ) -> Result<Vec<(String, String)>, Box<ServerMessage>> {
         let id = self.next_id();
         self.send(&request(id)).await;
         match self.next_answer().await {
@@ -344,7 +344,7 @@ impl Client {
                 .into_iter()
                 .map(|ContactEntry { address, name }| (address, name))
                 .collect()),
-            other => Err(other),
+            other => Err(Box::new(other)),
         }
     }
 
@@ -358,7 +358,7 @@ impl Client {
         &mut self,
         address: &str,
         name: &str,
-    ) -> Result<Vec<(String, String)>, ServerMessage> {
+    ) -> Result<Vec<(String, String)>, Box<ServerMessage>> {
         let (address, name) = (address.to_owned(), name.to_owned());
         self.contacts_after(|id| ClientMessage::AddContact { id, address, name })
             .await
@@ -367,7 +367,7 @@ impl Client {
     async fn remove_contact(
         &mut self,
         address: &str,
-    ) -> Result<Vec<(String, String)>, ServerMessage> {
+    ) -> Result<Vec<(String, String)>, Box<ServerMessage>> {
         let address = address.to_owned();
         self.contacts_after(|id| ClientMessage::RemoveContact { id, address })
             .await
