@@ -1192,3 +1192,6 @@ note = "Membership in the log, from G1.3h: (1) subscribers are sent document upd
 
 [[backlog]]
 note = "Protocol, from G1.3i: (1) the message size limit is a constant, 1 MiB; make it a setting. (2) a client is not told of a writer that first writes after it opened a wavelet, nor of participants added; G1.3i's outcome did not include either, and the frame format now has room for new kinds to carry them. (3) request id 0 is meant for what the server sends unasked, but a client that uses it is not refused."
+
+[[backlog]]
+note = "Read state, from G1.3l: (1) the record of which blips each change touched starts with schema version 9; changes logged by an older store name none, so their blips count as read until changed again. `Wavelet::modified_from_log` can work the record out from a log, but nothing runs it on migration. (2) the unread count opens every conversation of the wave and the participant's own wavelet from the store on each request; cache or keep counts before the wave list (G1.5) asks for many at once. (3) marking read is done by the client changing its own wavelet, with log positions it was sent; the server-side `Wave::mark_blip_read` and `mark_read` are not on the wire. (4) per-thread state such as collapse, and the rest of Wave's supplement (archive, mute, folders), are not built."
