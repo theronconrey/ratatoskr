@@ -795,6 +795,21 @@ pub struct Change {
     pub hash: Hash,
 }
 
+/// One entry of a wavelet's change log without an update's content: see
+/// [`Store::log_entries`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub seq: u64,
+    pub kind: String,
+    pub author: Option<String>,
+    /// When this server logged it, in seconds since 1970.
+    pub recorded_at: i64,
+    pub hash: Hash,
+    /// The entry's content, unless it is an update: for a change of who
+    /// takes part, the address or the role and address.
+    pub subject: Option<Vec<u8>>,
+}
+
 /// A snapshot of a wavelet's document as it stood at a log position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -1634,6 +1649,83 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<Change>>>()?)
+    }
+
+    /// The entries of a wavelet's change log after position `after` up to
+    /// and including position `through`, oldest first.
+    pub fn changes_between(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        after: u64,
+        through: u64,
+    ) -> Result<Vec<Change>> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        let mut query = self.conn.prepare(
+            "SELECT seq, kind, author, origin, engine, encoding, recorded_at, bytes,
+                    bytes_hash, hash
+             FROM wavelet_change
+             WHERE wave_id = ?1 AND wavelet_id = ?2 AND seq > ?3 AND seq <= ?4 ORDER BY seq",
+        )?;
+        let rows = query.query_map(
+            params![wave_id, wavelet_id, seq_to_sql(after), seq_to_sql(through)],
+            |row| {
+                Ok(Change {
+                    seq: seq_from_sql(row.get(0)?),
+                    kind: row.get(1)?,
+                    author: row.get(2)?,
+                    origin: row.get(3)?,
+                    engine: row.get(4)?,
+                    encoding: row.get(5)?,
+                    recorded_at: row.get(6)?,
+                    bytes: row.get(7)?,
+                    bytes_hash: row.get(8)?,
+                    hash: row.get(9)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<Change>>>()?)
+    }
+
+    /// Up to `limit` entries of a wavelet's change log after position
+    /// `after`, oldest first, as a list of what happened: each entry's
+    /// place in the chain, kind, author and time. The content of an update
+    /// is not read, so listing a long history does not load its documents;
+    /// the content of any other kind of entry, which is short, is given.
+    pub fn log_entries(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<LogEntry>> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        let mut query = self.conn.prepare(
+            "SELECT seq, kind, author, recorded_at, hash,
+                    CASE WHEN kind = ?5 THEN NULL ELSE bytes END
+             FROM wavelet_change
+             WHERE wave_id = ?1 AND wavelet_id = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4",
+        )?;
+        let rows = query.query_map(
+            params![
+                wave_id,
+                wavelet_id,
+                seq_to_sql(after),
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                KIND_UPDATE
+            ],
+            |row| {
+                Ok(LogEntry {
+                    seq: seq_from_sql(row.get(0)?),
+                    kind: row.get(1)?,
+                    author: row.get(2)?,
+                    recorded_at: row.get(3)?,
+                    hash: row.get(4)?,
+                    subject: row.get(5)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<LogEntry>>>()?)
     }
 
     /// The last position of a wavelet's change log and the hash there.

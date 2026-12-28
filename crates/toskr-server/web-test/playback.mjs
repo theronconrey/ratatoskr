@@ -96,7 +96,20 @@ try {
     return browser.value(PLAYBACK);
   };
   for (let seq = atOpening.end - 1; seq >= 0; seq -= 1) {
-    await browser.click("#playback-back");
+    // From the moment of the click, before the earlier state has arrived,
+    // the live wave is put away and cannot be typed in.
+    const atOnce = await browser.value(`(() => {
+      document.querySelector("#playback-back").click();
+      return {
+        liveShown: !document.querySelector("#conversation").hidden,
+        canAddMessage: !document.querySelector("#add-blip").hidden,
+        focusInLive: document.querySelector("#conversation").contains(document.activeElement),
+      };
+    })()`);
+    check(
+      !atOnce.liveShown && !atOnce.canAddMessage && !atOnce.focusInLive,
+      `the live wave is put away as soon as step ${seq} is asked for`,
+    );
     const step = await shownAt(seq, `step ${seq} going back`);
     check(step.showing === "past" && step.pastShown && !step.liveShown, `step ${seq} is an earlier state`);
     check(step.slider === seq, `the slider is at step ${seq}`);

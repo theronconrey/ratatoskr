@@ -1542,10 +1542,7 @@ impl<'s> Wavelet<'s> {
             seq: 0,
             hash: chain_start(wave, id),
         };
-        for change in store.changes_after(wave, id, 0)? {
-            if change.seq > seq {
-                break;
-            }
+        for change in store.changes_between(wave, id, 0, seq)? {
             head = Head {
                 seq: change.seq,
                 hash: change.hash,
@@ -1579,16 +1576,23 @@ impl<'s> Wavelet<'s> {
         })
     }
 
-    /// The wavelet's history: one entry for each position of its log,
-    /// oldest first, saying what happened there, who did it and when. It
-    /// does not carry the changes themselves: [`Wavelet::at`] reads the
+    /// The wavelet's history: up to `limit` entries of its log after
+    /// position `after`, oldest first, one for each position, saying what
+    /// happened there, who did it and when. It does not carry the changes
+    /// themselves, and does not read them: [`Wavelet::at`] reads the
     /// wavelet at any of these positions.
-    pub fn history(store: &Store, wave: &str, id: &str) -> Result<Vec<HistoryEntry>> {
+    pub fn history(
+        store: &Store,
+        wave: &str,
+        id: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>> {
         let mut entries = Vec::new();
-        for change in store.changes_after(wave, id, 0)? {
+        for change in store.log_entries(wave, id, after, limit)? {
             let text = || {
                 change
-                    .bytes
+                    .subject
                     .as_deref()
                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
                     .map(str::to_owned)
@@ -4472,8 +4476,31 @@ mod tests {
 
         // The list of history has one entry for each position, saying what
         // happened there and who did it.
-        let history = Wavelet::history(&store, &wave_id, ROOT_WAVELET).unwrap();
+        let history = Wavelet::history(&store, &wave_id, ROOT_WAVELET, 0, usize::MAX).unwrap();
         assert_eq!(history.len() as u64, last.seq);
+        // It can be read in parts, from any position, and is the same.
+        assert_eq!(
+            Wavelet::history(&store, &wave_id, ROOT_WAVELET, 0, 4).unwrap(),
+            history[..4]
+        );
+        assert_eq!(
+            Wavelet::history(&store, &wave_id, ROOT_WAVELET, 4, 3).unwrap(),
+            history[4..7]
+        );
+        assert_eq!(
+            Wavelet::history(&store, &wave_id, ROOT_WAVELET, last.seq - 1, 50).unwrap(),
+            history[history.len() - 1..]
+        );
+        assert!(
+            Wavelet::history(&store, &wave_id, ROOT_WAVELET, last.seq, 50)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            Wavelet::history(&store, &wave_id, ROOT_WAVELET, u64::MAX, 50)
+                .unwrap()
+                .is_empty()
+        );
         for (entry, then) in history.iter().zip(&seen) {
             assert_eq!((entry.seq, entry.hash), (then.head.seq, then.head.hash));
         }

@@ -14,8 +14,8 @@ use toskr_store::{ROOT_WAVELET, Store};
 use toskr_wave::{BlipId, Document, Wave, Wavelet};
 
 use crate::protocol::{
-    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, HistoryItem, MAX_MESSAGE_BYTES,
-    PROTOCOL_VERSION, Participant, RoleName, ServerMessage, from_hex, to_hex,
+    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, HistoryItem, MAX_HISTORY_ENTRIES,
+    MAX_MESSAGE_BYTES, PROTOCOL_VERSION, Participant, RoleName, ServerMessage, from_hex, to_hex,
 };
 
 const ADA: &str = "ada@example.org";
@@ -591,8 +591,6 @@ impl Client {
     }
 }
 
-/// What an error says, apart from the request's own id and the wavelet the
-/// request itself named.
 /// A wavelet at a position of its history, as a client was served it.
 struct Past {
     hash: String,
@@ -614,6 +612,8 @@ impl Past {
     }
 }
 
+/// What an error says, apart from the request's own id and the wavelet the
+/// request itself named.
 fn refusal(message: &ServerMessage) -> (ErrorCode, String) {
     match message {
         ServerMessage::Error { code, message, .. } => (*code, message.clone()),
@@ -2626,11 +2626,15 @@ fn describe(blips: Vec<(toskr_wave::Blip, Vec<toskr_wave::Thread>)>) -> serde_js
 #[tokio::test]
 async fn web_client_model_agrees_with_the_server() {
     let server = TestServer::start().await;
+    // A wave whose history takes more than one answer, for the client to
+    // read in parts.
+    let long = long_wave(&server);
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web-test/conformance.mjs");
     let run = tokio::process::Command::new("node")
         .arg(&script)
         .arg(format!("ws://{}/ws", server.address))
         .args([ADA, BOB, PASSWORD])
+        .arg(&long.0)
         .output();
     let output = match tokio::time::timeout(Duration::from_secs(120), run).await {
         Ok(Ok(output)) => output,
@@ -2784,6 +2788,9 @@ async fn web_client_model_agrees_with_the_server() {
         assert_eq!(entry["author"].as_str(), logged.author.as_deref());
     }
 
+    // The client read the whole of a history longer than one answer.
+    assert_eq!(said["history"]["long"].as_u64(), Some(long.1));
+
     // Who wrote what: the writer ids the clients were issued are theirs,
     // and the blips made under them are theirs in the server's eyes.
     for (address, writer) in said["writers"].as_object().unwrap() {
@@ -2823,6 +2830,59 @@ async fn web_client_model_agrees_with_the_server() {
         .unwrap();
     assert_eq!(to_hex(&logged[0].hash), said["hash"].as_str().unwrap());
     assert_eq!(logged[1].kind, toskr_store::KIND_SET_PARTICIPANT_ROLE);
+}
+
+/// Makes a wave of Ada's with Bob in it whose main conversation has a
+/// history longer than one `history` answer carries, written straight to
+/// the store. Returns its id and the length of its log.
+fn long_wave(server: &TestServer) -> (String, u64) {
+    let store = server.store();
+    let wave = Wave::create(&store, "A long history", ADA).unwrap();
+    let mut root = wave.root().unwrap();
+    root.add_participant(ADA, BOB).unwrap();
+    let blip = root.add_blip(ADA, "").unwrap();
+    for at in 0..MAX_HISTORY_ENTRIES + 20 {
+        root.edit_blip(blip, ADA, at, 0, "x").unwrap();
+    }
+    let end = store.head(wave.id(), ROOT_WAVELET).unwrap().seq;
+    (wave.id().to_owned(), end)
+}
+
+#[tokio::test]
+async fn playback_history_longer_than_one_answer_is_served_in_parts() {
+    let server = TestServer::start().await;
+    let (wave, end) = long_wave(&server);
+    let limit = MAX_HISTORY_ENTRIES as u64;
+    assert!(end > limit);
+    let mut bob = Client::signed_in(&server, BOB).await;
+
+    // One answer carries no more than the limit, and says where the log
+    // ends, so the client knows there is more.
+    let (said_end, first) = bob.history(&wave, ROOT_WAVELET, 0).await;
+    assert_eq!(said_end, end);
+    assert_eq!(first.len(), MAX_HISTORY_ENTRIES);
+    assert_eq!((first[0].seq, first[first.len() - 1].seq), (1, limit));
+    // Asked from the last entry it was given, the rest.
+    let (said_end, rest) = bob.history(&wave, ROOT_WAVELET, limit).await;
+    assert_eq!(said_end, end);
+    assert_eq!(rest.len() as u64, end - limit);
+    assert_eq!((rest[0].seq, rest[rest.len() - 1].seq), (limit + 1, end));
+    // Together they are the store's chain, with nothing missed or repeated.
+    let log = server
+        .store()
+        .changes_after(&wave, ROOT_WAVELET, 0)
+        .unwrap();
+    let served: Vec<_> = first.iter().chain(&rest).collect();
+    assert_eq!(served.len(), log.len());
+    for (entry, logged) in served.iter().zip(&log) {
+        assert_eq!(
+            (entry.seq, &entry.hash),
+            (logged.seq, &to_hex(&logged.hash))
+        );
+    }
+    // A position far into it reads as it stood.
+    let past = bob.history_at(&wave, ROOT_WAVELET, 103).await;
+    assert_eq!(past.texts(), [("x".repeat(100), Some(ADA.to_owned()))]);
 }
 
 /// The whole of a wavelet's log as the store holds it.
@@ -3009,6 +3069,10 @@ async fn playback_respects_access_and_serves_history_only_to_participants() {
     assert_eq!(bob.history(&wave, &bobs, 0).await, (0, Vec::new()));
     assert_eq!(bob.history_at(&wave, &bobs, 0).await.texts(), []);
     let (answer, _) = bob.request_history_at(&wave, &bobs, 1, None).await;
+    assert!(is_error(&answer, ErrorCode::NoSuchPosition));
+    let (answer, _) = bob
+        .request_history_at(&wave, &bobs, 0, Some(entries[0].hash.clone()))
+        .await;
     assert!(is_error(&answer, ErrorCode::NoSuchPosition));
     bob.open_wavelet(&wave, &bobs).await;
     let (end, own) = bob.history(&wave, &bobs, 0).await;

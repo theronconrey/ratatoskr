@@ -134,6 +134,7 @@ async function signIn(address, password) {
 }
 
 function signOut() {
+  closePlayback();
   const connection = state.connection;
   state.connection = null;
   state.credentials = null;
@@ -264,6 +265,7 @@ async function openWave(wave, previous) {
     unread = await connection.unread(wave);
   } catch (error) {
     if (state.connection !== connection) return;
+    closePlayback();
     state.open = null;
     $("open-wave").hidden = true;
     $("no-wave").hidden = false;
@@ -274,6 +276,8 @@ async function openWave(wave, previous) {
     return;
   }
   if (state.connection !== connection) return;
+  // Whatever earlier state the wave open before was showing goes first.
+  closePlayback();
   state.open = {
     wave,
     root,
@@ -288,7 +292,6 @@ async function openWave(wave, previous) {
     // Set while the history bar is open: see the playback section.
     playback: null,
   };
-  closePlayback();
   $("no-wave").hidden = true;
   $("open-wave").hidden = false;
   const known = state.waves.find((entry) => entry.wave === wave);
@@ -310,12 +313,16 @@ function drawParticipants() {
   const open = state.open;
   // While an earlier position is shown, so is who took part then, and
   // nothing can be changed.
-  const past = open.playback?.past ?? null;
-  const writable = canWrite() && !past;
+  const playback = open.playback;
+  const lookingBack = Boolean(playback) && playback.at < playback.end;
+  const past = lookingBack && playback.past?.seq === playback.at ? playback.past : null;
+  const writable = canWrite() && !lookingBack;
   $("read-only").hidden = canWrite();
   $("add-participant").hidden = !writable;
   $("add-blip").hidden = !writable;
-  const items = (past ? past.participants : open.root.participants).map((participant) => {
+  // Until the earlier state has arrived, nobody is listed for it.
+  const listed = past ? past.participants : lookingBack ? [] : open.root.participants;
+  const items = listed.map((participant) => {
     const item = el("li");
     item.style.setProperty("--who", colourOf(participant.address));
     item.append(el("span", "name", participant.address));
@@ -779,11 +786,16 @@ async function openPlayback() {
     // The position being fetched, and the one wanted after it.
     fetching: false,
     wanted: null,
+    // Whether the newer entries are being fetched, and whether the wave
+    // changed again meanwhile.
     extending: false,
+    extendAgain: false,
   };
   $("playback").hidden = false;
   $("history-toggle").setAttribute("aria-expanded", "true");
   drawPlayback();
+  // The wave may have changed while the history was being read.
+  if (open.root.seq > history.seq) extendPlayback();
 }
 
 // Takes in the entries logged since the history was read, when the wave
@@ -791,16 +803,25 @@ async function openPlayback() {
 async function extendPlayback() {
   const open = state.open;
   const playback = open?.playback;
-  if (!playback || playback.extending) return;
+  if (!playback) return;
+  if (playback.extending) {
+    // A change that arrives while the last ones are being fetched is
+    // fetched after them, not dropped.
+    playback.extendAgain = true;
+    return;
+  }
   playback.extending = true;
   try {
-    const more = await state.connection.history(open.wave, ROOT, playback.end);
-    if (state.open !== open || open.playback !== playback) return;
-    const atEnd = playback.at === playback.end;
-    playback.entries.push(...more.entries.filter((entry) => entry.seq > playback.end));
-    playback.end = Math.max(playback.end, more.seq);
-    if (atEnd) playback.at = playback.end;
-    drawPlayback();
+    do {
+      playback.extendAgain = false;
+      const more = await state.connection.history(open.wave, ROOT, playback.end);
+      if (state.open !== open || open.playback !== playback) return;
+      const atEnd = playback.at === playback.end;
+      playback.entries.push(...more.entries.filter((entry) => entry.seq > playback.end));
+      playback.end = Math.max(playback.end, more.seq);
+      if (atEnd) playback.at = playback.end;
+      drawPlayback();
+    } while (playback.extendAgain);
   } catch {
     // Tried again the next time the wave changes.
   } finally {
@@ -842,13 +863,23 @@ function drawPlayback() {
     $("conversation").hidden = false;
     where.dataset.seq = String(playback.at);
     where.dataset.showing = "now";
-  } else if (showingPast) {
+  } else {
+    // An earlier step: the live wave is put away at once, before the
+    // earlier state has arrived, so that nothing typed while it is on its
+    // way goes into the wave as it is now under a label that says
+    // otherwise.
     $("conversation").hidden = true;
     $("past").hidden = false;
-    where.dataset.seq = String(playback.at);
-    where.dataset.showing = "past";
-  } else {
-    where.dataset.showing = "loading";
+    if (document.activeElement && $("conversation").contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    if (showingPast) {
+      where.dataset.seq = String(playback.at);
+      where.dataset.showing = "past";
+    } else {
+      $("past").replaceChildren(el("p", "empty", "Fetching this step…"));
+      where.dataset.showing = "loading";
+    }
   }
   drawParticipants();
 }
@@ -895,7 +926,15 @@ async function fetchPast(open, playback, seq) {
   } catch (error) {
     if (state.open === open && open.playback === playback) {
       $("wave-problem").textContent = `That step could not be read: ${error.message}`;
-      if (error instanceof ServerError && error.code === "forbidden") closePlayback();
+      if (error instanceof ServerError && error.code === "forbidden") {
+        closePlayback();
+      } else if (playback.at === seq) {
+        // Back to what was last shown: the earlier state that is still
+        // held, or the wave as it is now.
+        playback.wanted = null;
+        playback.at = playback.past ? playback.past.seq : playback.end;
+        if (playback.past) drawPast(playback.past.conversation);
+      }
     }
   } finally {
     playback.fetching = false;

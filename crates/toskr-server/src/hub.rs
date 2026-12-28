@@ -127,8 +127,6 @@ pub(crate) struct Members {
     pub participants: Vec<(String, Role)>,
 }
 
-/// The result of an accepted update: whether it was logged, and the log
-/// position it was logged at, or where the log stands if it was not.
 /// Entries of a wavelet's history and where its log ends.
 pub(crate) struct History {
     pub head: Head,
@@ -143,6 +141,8 @@ pub(crate) struct Past {
     pub authors: Vec<(u64, String)>,
 }
 
+/// The result of an accepted update: whether it was logged, and the log
+/// position it was logged at, or where the log stands if it was not.
 pub(crate) struct Submitted {
     pub logged: bool,
     pub head: Head,
@@ -793,12 +793,9 @@ fn history(
             entries: Vec::new(),
         });
     }
-    let mut entries = Wavelet::history(store, &name.wave, &name.wavelet)?;
-    entries.retain(|entry| entry.seq > after);
-    entries.truncate(limit);
     Ok(History {
         head: store.head(&name.wave, &name.wavelet).map_err(internal)?,
-        entries,
+        entries: Wavelet::history(store, &name.wave, &name.wavelet, after, limit)?,
     })
 }
 

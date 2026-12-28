@@ -4,13 +4,16 @@
 // server's own model reads from the store, so the two implementations of
 // the conversation's rules are held together.
 //
-// Usage: node conformance.mjs ws://HOST:PORT/ws ADA BOB PASSWORD
+// Usage: node conformance.mjs ws://HOST:PORT/ws ADA BOB PASSWORD LONG
+//
+// LONG is the id of a wave both take part in whose history is longer than
+// one `history` answer carries.
 
 import { readFileSync } from "node:fs";
 import { Conversation, loadEngine } from "../web/model.js";
 import { Connection, ServerError, Session } from "../web/net.js";
 
-const [url, ADA, BOB, PASSWORD] = process.argv.slice(2);
+const [url, ADA, BOB, PASSWORD, LONG] = process.argv.slice(2);
 const ROOT = "conv+root";
 
 function check(condition, what) {
@@ -331,10 +334,20 @@ check(wrongHash instanceof ServerError && wrongHash.code === "no-such-position",
 // The live replicas were not disturbed by any of that.
 check(bob.root.seq <= history.seq, "the live session is where it was");
 
+// A history longer than one answer is read to its end, in order.
+const long = await bob.connection.history(LONG, ROOT);
+check(long.entries.length === long.seq && long.seq > 500, "the long history is read whole");
+check(
+  long.entries.every((entry, at) => entry.seq === at + 1),
+  "the long history is in order with nothing missed or repeated",
+);
+const longTail = await bob.connection.history(LONG, ROOT, long.seq - 7);
+check(same(longTail.entries, long.entries.slice(-7)), "the end of the long history");
+
 process.stdout.write(
   `${JSON.stringify({
     wave,
-    history: { seq: history.seq, entries: history.entries, past },
+    history: { seq: history.seq, entries: history.entries, past, long: long.seq },
     writers: { [ADA]: ada.doc.writer, [BOB]: bob.doc.writer },
     middle,
     conversation: describe(ada.doc),

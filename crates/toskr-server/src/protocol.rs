@@ -96,7 +96,8 @@
 //! position and hash, what it did, who did it and when. At most
 //! [`MAX_HISTORY_ENTRIES`] come in one answer; the answer also says where
 //! the log ends, so a client asks again from the last entry it was given
-//! until it has reached the end.
+//! until it has reached the end. Asked from the end or beyond it, the
+//! answer has no entries.
 //!
 //! `history-at` asks for the wavelet at one position, from 0, before
 //! anything happened, to the log's last, which is the wavelet as it is
@@ -105,6 +106,10 @@
 //! it stood there. A request may give the hash it expects at the position;
 //! if the log holds another, or has no such position, the request is
 //! refused with `no-such-position`.
+//!
+//! A participant's own wavelet is made the first time they open it. Until
+//! then its history is empty: `history` answers no entries and position 0,
+//! and `history-at` serves position 0 only.
 //!
 //! History is read-only, and reading it changes nothing and subscribes to
 //! nothing. Whoever may open a wavelet now may read all of its history,
