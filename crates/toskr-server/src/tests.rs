@@ -14,8 +14,9 @@ use toskr_store::{ROOT_WAVELET, Store};
 use toskr_wave::{BlipId, Document, Wave, Wavelet};
 
 use crate::protocol::{
-    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, HistoryItem, MAX_HISTORY_ENTRIES,
-    MAX_MESSAGE_BYTES, PROTOCOL_VERSION, Participant, RoleName, ServerMessage, from_hex, to_hex,
+    CatchUp, ClientMessage, ContactEntry, ErrorCode, Frame, FrameKind, HistoryItem,
+    MAX_HISTORY_ENTRIES, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, Participant, RoleName, SearchResult,
+    ServerMessage, from_hex, to_hex,
 };
 
 const ADA: &str = "ada@example.org";
@@ -102,6 +103,7 @@ impl Drop for TestServer {
     fn drop(&mut self) {
         self.task.abort();
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(Store::search_index_path(&self.path));
     }
 }
 
@@ -295,6 +297,80 @@ impl Client {
         })
         .await;
         self.next_answer().await
+    }
+
+    /// Asks for the waves a query is found in.
+    async fn request_search(&mut self, query: &str) -> ServerMessage {
+        let id = self.next_id();
+        self.send(&ClientMessage::Search {
+            id,
+            query: query.to_owned(),
+        })
+        .await;
+        self.next_answer().await
+    }
+
+    /// What a search finds, which must be answered.
+    async fn search(&mut self, query: &str) -> Vec<SearchResult> {
+        match self.request_search(query).await {
+            ServerMessage::SearchResults {
+                id,
+                query: said,
+                hits,
+            } if id == self.last_id && said == query => hits,
+            other => panic!("expected search results, got {other:?}"),
+        }
+    }
+
+    /// The ids of the waves a search finds.
+    async fn finds(&mut self, query: &str) -> Vec<String> {
+        self.search(query)
+            .await
+            .into_iter()
+            .map(|hit| hit.wave)
+            .collect()
+    }
+
+    /// Sends a request about contacts and returns the list it is answered
+    /// with, as (address, name).
+    async fn contacts_after(
+        &mut self,
+        request: impl FnOnce(u32) -> ClientMessage,
+    ) -> Result<Vec<(String, String)>, ServerMessage> {
+        let id = self.next_id();
+        self.send(&request(id)).await;
+        match self.next_answer().await {
+            ServerMessage::Contacts { id: said, contacts } if said == id => Ok(contacts
+                .into_iter()
+                .map(|ContactEntry { address, name }| (address, name))
+                .collect()),
+            other => Err(other),
+        }
+    }
+
+    async fn contacts(&mut self) -> Vec<(String, String)> {
+        self.contacts_after(|id| ClientMessage::Contacts { id })
+            .await
+            .unwrap()
+    }
+
+    async fn add_contact(
+        &mut self,
+        address: &str,
+        name: &str,
+    ) -> Result<Vec<(String, String)>, ServerMessage> {
+        let (address, name) = (address.to_owned(), name.to_owned());
+        self.contacts_after(|id| ClientMessage::AddContact { id, address, name })
+            .await
+    }
+
+    async fn remove_contact(
+        &mut self,
+        address: &str,
+    ) -> Result<Vec<(String, String)>, ServerMessage> {
+        let address = address.to_owned();
+        self.contacts_after(|id| ClientMessage::RemoveContact { id, address })
+            .await
     }
 
     /// Asks for a wavelet's history after a position.
@@ -2720,12 +2796,14 @@ async fn web_client_model_agrees_with_the_server() {
     // happened to now, the client read what the server's model reads there:
     // the same blips, text, formatting, threads and anchors, the same
     // authors, the same participants, under the same hash.
-    let end = store.head(wave, ROOT_WAVELET).unwrap();
-    assert_eq!(said["history"]["seq"].as_u64(), Some(end.seq));
+    // (The client read the history before its last message, the one it
+    // then searched for, so the log is one entry longer now.)
+    let end = said["history"]["seq"].as_u64().unwrap();
+    assert_eq!(store.head(wave, ROOT_WAVELET).unwrap().seq, end + 1);
     let past = said["history"]["past"].as_array().unwrap();
-    assert_eq!(past.len() as u64, end.seq + 1);
+    assert_eq!(past.len() as u64, end + 1);
     assert!(
-        end.seq >= 10,
+        end >= 10,
         "the history should be long enough to mean something"
     );
     let mut differing = std::collections::HashSet::new();
@@ -2788,6 +2866,27 @@ async fn web_client_model_agrees_with_the_server() {
         assert_eq!(entry["author"].as_str(), logged.author.as_deref());
     }
 
+    // What the client's search found is where the store's search finds it,
+    // and the contact the client left is the one the store holds.
+    let hits = store
+        .search(BOB, said["found"]["query"].as_str().unwrap(), 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].place,
+        Some((
+            ROOT_WAVELET.to_owned(),
+            said["found"]["blip"].as_str().unwrap().to_owned()
+        ))
+    );
+    let kept: Vec<String> = store
+        .contacts(BOB)
+        .unwrap()
+        .into_iter()
+        .map(|contact| contact.address)
+        .collect();
+    assert_eq!(kept, ["zed@elsewhere.example"]);
+
     // The client read the whole of a history longer than one answer.
     assert_eq!(said["history"]["long"].as_u64(), Some(long.1));
 
@@ -2821,15 +2920,17 @@ async fn web_client_model_agrees_with_the_server() {
         said["read"]["first"]
     );
     let head = store.head(wave, ROOT_WAVELET).unwrap();
-    // After the client's last look the wavelet got two more entries: the
-    // role change and nothing else, since the read-only edit was refused.
-    assert_eq!(head.seq, said["seq"].as_u64().unwrap() + 1);
+    // The client's last change, the message it searched for, is the last
+    // entry: nothing was logged for the read-only edit that was refused.
+    assert_eq!(head.seq, said["seq"].as_u64().unwrap());
     store.verify_log(wave, ROOT_WAVELET).unwrap();
+    // Before it comes the change of Bob's role.
     let logged = store
-        .changes_after(wave, ROOT_WAVELET, said["seq"].as_u64().unwrap() - 1)
+        .changes_after(wave, ROOT_WAVELET, said["seq"].as_u64().unwrap() - 2)
         .unwrap();
-    assert_eq!(to_hex(&logged[0].hash), said["hash"].as_str().unwrap());
-    assert_eq!(logged[1].kind, toskr_store::KIND_SET_PARTICIPANT_ROLE);
+    assert_eq!(logged.len(), 2);
+    assert_eq!(logged[0].kind, toskr_store::KIND_SET_PARTICIPANT_ROLE);
+    assert_eq!(to_hex(&logged[1].hash), said["hash"].as_str().unwrap());
 }
 
 /// Makes a wave of Ada's with Bob in it whose main conversation has a
@@ -3175,4 +3276,276 @@ async fn playback_respects_access_and_serves_history_only_to_participants() {
         eve.history_at(&wave, ROOT_WAVELET, 8).await.texts(),
         [said("Plan A!"), said("Second")]
     );
+}
+
+#[tokio::test]
+async fn search_over_the_wire_finds_what_clients_type_and_only_for_participants() {
+    let server = TestServer::start().await;
+    let wave = server.wave.clone();
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut eve = Client::signed_in(&server, EVE).await;
+    let nothing: [String; 0] = [];
+
+    // What was in the store when the server started is found: the wave's
+    // title and its first message.
+    assert_eq!(ada.finds("trip").await, [wave.as_str()]);
+    let hits = bob.search("plan").await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        (hits[0].wave.as_str(), hits[0].title.as_str()),
+        (wave.as_str(), "Trip plan")
+    );
+
+    // Text a client types is found as soon as the server has accepted it,
+    // at each keystroke, by a query that is itself still being typed.
+    let mut ada_doc = ada.open(&wave).await;
+    assert_eq!(ada.finds("lisbon").await, nothing);
+    let blip = ada_doc.add_blip("").unwrap();
+    ada.submit(&wave, &mut ada_doc).await.unwrap();
+    for (at, c) in "Lisbon".chars().enumerate() {
+        ada_doc.edit_blip(blip, at, 0, &c.to_string()).unwrap();
+        ada.submit(&wave, &mut ada_doc).await.unwrap();
+        let typed = &"lisbon"[..=at];
+        assert_eq!(bob.finds(typed).await, [wave.as_str()], "{typed}");
+    }
+    let hits = bob.search("LISB").await;
+    assert_eq!(hits[0].wavelet.as_deref(), Some(ROOT_WAVELET));
+    assert_eq!(hits[0].blip, Some(blip.to_string()));
+    let marked: Vec<&str> = hits[0]
+        .snippet
+        .iter()
+        .filter(|piece| piece.hit)
+        .map(|piece| piece.text.as_str())
+        .collect();
+    assert_eq!(marked, ["Lisbon"]);
+    // Typed over, it is no longer found.
+    ada_doc.edit_blip(blip, 0, 6, "Porto").unwrap();
+    ada.submit(&wave, &mut ada_doc).await.unwrap();
+    assert_eq!(bob.finds("lisbon").await, nothing);
+    assert_eq!(bob.finds("porto").await, [wave.as_str()]);
+
+    // Someone who takes no part finds none of it, by text or by title.
+    for query in ["porto", "plan", "trip", "surprise", "p"] {
+        assert_eq!(eve.finds(query).await, nothing, "{query}");
+    }
+    // A conversation within the wave is its own participants' alone.
+    assert_eq!(ada.finds("surprise").await, [wave.as_str()]);
+    assert_eq!(bob.finds("surprise").await, nothing);
+    // What a participant keeps for themselves is not searched.
+    let bobs = format!("user+{BOB}");
+    let mut bob_own = bob.open_wavelet(&wave, &bobs).await;
+    bob_own.add_blip("xylophone").unwrap();
+    bob.submit_to(&wave, &bobs, &mut bob_own).await.unwrap();
+    for client in [&mut ada, &mut bob, &mut eve] {
+        assert_eq!(client.finds("xylophone").await, nothing);
+    }
+
+    // A wave made over the wire is found by its title by its maker alone.
+    let id = eve.next_id();
+    eve.send(&ClientMessage::CreateWave {
+        id,
+        title: "Eve's porto notes".to_owned(),
+    })
+    .await;
+    let eves = match eve.next_answer().await {
+        ServerMessage::WaveCreated { wave, .. } => wave.wave,
+        other => panic!("expected the new wave, got {other:?}"),
+    };
+    assert_eq!(eve.finds("porto").await, [eves.as_str()]);
+    assert_eq!(bob.finds("porto").await, [wave.as_str()]);
+    assert_eq!(bob.finds("notes").await, nothing);
+
+    // Added, a participant finds the wave, read-only or not; removed, they
+    // stop finding it at once, on the connection they searched with.
+    ada.add_participant(&wave, EVE, RoleName::ReadOnly).await;
+    let mut both = eve.finds("porto").await;
+    both.sort();
+    let mut expected = vec![wave.clone(), eves.clone()];
+    expected.sort();
+    assert_eq!(both, expected);
+    ada.remove_participant(&wave, BOB).await;
+    for query in ["porto", "plan", "trip"] {
+        assert_eq!(bob.finds(query).await, nothing, "{query}");
+    }
+
+    // Queries with nothing to search for, or too long, find nothing and
+    // are not errors; what is typed is not read as a query language.
+    for query in ["", "   ", "\"*", "porto OR notes", &"x".repeat(201)] {
+        assert_eq!(eve.finds(query).await, nothing, "{query:?}");
+    }
+
+    // Without signing in, nothing; and before hello, nothing.
+    let mut stranger = Client::connect(&server).await;
+    assert!(is_error(
+        &stranger.request_search("porto").await,
+        ErrorCode::Unauthenticated
+    ));
+    let mut unannounced = Client::connect_raw(&server).await;
+    unannounced
+        .send(&ClientMessage::Search {
+            id: 1,
+            query: "porto".to_owned(),
+        })
+        .await;
+    assert!(is_error(
+        &unannounced.next_control().await,
+        ErrorCode::HelloRequired
+    ));
+    unannounced.expect_closed().await;
+}
+
+#[tokio::test]
+async fn search_index_deleted_while_stopped_is_rebuilt_when_the_server_starts() {
+    // A store with a wave in it, as a stopped server leaves it, and its
+    // index deleted.
+    let path = std::env::temp_dir().join(format!(
+        "toskr-server-reindex-{}-{}.sqlite",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    let index = Store::search_index_path(&path);
+    let wave = {
+        let store = Store::open(&path, DOMAIN).unwrap();
+        store.create_account(ADA, "Ada", PASSWORD).unwrap();
+        let wave = Wave::create(&store, "Trip plan", ADA).unwrap();
+        wave.root().unwrap().add_blip(ADA, "Lisbon in May").unwrap();
+        wave.id().to_owned()
+    };
+    std::fs::remove_file(&index).unwrap();
+
+    let store = Store::open(&path, DOMAIN).unwrap();
+    assert!(store.search(ADA, "lisbon", 10).unwrap().is_empty());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        crate::serve(listener, store).await.unwrap();
+    });
+    let server = TestServer {
+        address,
+        path: path.clone(),
+        wave: wave.clone(),
+        blip: "0@0".parse().unwrap(),
+        private: String::new(),
+        task,
+    };
+    let mut ada = Client::signed_in(&server, ADA).await;
+    assert_eq!(ada.finds("lisbon").await, [wave.as_str()]);
+    assert_eq!(ada.finds("trip").await, [wave.as_str()]);
+    assert_eq!(server.store().search_index_behind().unwrap(), []);
+    drop(server);
+    let _ = std::fs::remove_file(index);
+}
+
+#[tokio::test]
+async fn contacts_over_the_wire_are_kept_for_and_shown_to_their_owner_alone() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let pair = |address: &str, name: &str| (address.to_owned(), name.to_owned());
+
+    assert_eq!(ada.contacts().await, []);
+    // Each change is answered with the list as it then stands.
+    assert_eq!(
+        ada.add_contact(BOB, "Bob").await.unwrap(),
+        [pair(BOB, "Bob")]
+    );
+    assert_eq!(
+        ada.add_contact("Zed@Elsewhere.Example", "").await.unwrap(),
+        [pair(BOB, "Bob"), pair("zed@elsewhere.example", "")]
+    );
+    // Added again, a contact is renamed, not repeated.
+    assert_eq!(
+        ada.add_contact(BOB, "Robert").await.unwrap(),
+        [pair(BOB, "Robert"), pair("zed@elsewhere.example", "")]
+    );
+    assert_eq!(ada.contacts().await.len(), 2);
+
+    // The list is its owner's: Bob sees and changes only his own, and
+    // nothing he sends reaches Ada's. There is no way to name another
+    // account's list: the account is the one signed in.
+    assert_eq!(bob.contacts().await, []);
+    assert_eq!(
+        bob.add_contact(ADA, "Ada").await.unwrap(),
+        [pair(ADA, "Ada")]
+    );
+    assert_eq!(bob.remove_contact(BOB).await.unwrap(), [pair(ADA, "Ada")]);
+    assert_eq!(
+        bob.remove_contact("zed@elsewhere.example").await.unwrap(),
+        [pair(ADA, "Ada")]
+    );
+    assert_eq!(ada.contacts().await.len(), 2);
+    // A second connection of Ada's sees the same list.
+    let mut ada_again = Client::signed_in(&server, ADA).await;
+    assert_eq!(ada_again.contacts().await, ada.contacts().await);
+
+    // Removed, a contact is gone; removing one who is not there changes
+    // nothing.
+    assert_eq!(
+        ada.remove_contact(BOB).await.unwrap(),
+        [pair("zed@elsewhere.example", "")]
+    );
+    assert_eq!(
+        ada.remove_contact(BOB).await.unwrap(),
+        [pair("zed@elsewhere.example", "")]
+    );
+
+    // What cannot be a contact is refused and changes nothing.
+    for (address, name) in [("not an address", "x"), (BOB, "two\nlines")] {
+        let refused = ada.add_contact(address, name).await.unwrap_err();
+        assert!(is_error(&refused, ErrorCode::BadRequest), "{refused:?}");
+    }
+    let long = "n".repeat(121);
+    assert!(is_error(
+        &ada.add_contact(BOB, &long).await.unwrap_err(),
+        ErrorCode::BadRequest
+    ));
+    assert!(is_error(
+        &ada.remove_contact("not an address").await.unwrap_err(),
+        ErrorCode::BadRequest
+    ));
+    assert_eq!(ada.contacts().await, [pair("zed@elsewhere.example", "")]);
+    // Being a contact gives no access: Zed is not a participant of
+    // anything, and Bob being Ada's contact earlier changed no wave.
+    assert_eq!(
+        server
+            .store()
+            .participants(&server.wave, ROOT_WAVELET)
+            .unwrap(),
+        [ADA, BOB]
+    );
+
+    // Without signing in, nothing; and before hello, nothing.
+    let mut stranger = Client::connect(&server).await;
+    for refused in [
+        stranger
+            .contacts_after(|id| ClientMessage::Contacts { id })
+            .await,
+        stranger.add_contact(BOB, "Bob").await,
+        stranger.remove_contact(BOB).await,
+    ] {
+        assert!(is_error(&refused.unwrap_err(), ErrorCode::Unauthenticated));
+    }
+    for first in [
+        ClientMessage::Contacts { id: 1 },
+        ClientMessage::AddContact {
+            id: 1,
+            address: BOB.to_owned(),
+            name: String::new(),
+        },
+        ClientMessage::RemoveContact {
+            id: 1,
+            address: BOB.to_owned(),
+        },
+    ] {
+        let mut unannounced = Client::connect_raw(&server).await;
+        unannounced.send(&first).await;
+        assert!(is_error(
+            &unannounced.next_control().await,
+            ErrorCode::HelloRequired
+        ));
+        unannounced.expect_closed().await;
+    }
 }

@@ -160,6 +160,32 @@
 //! with its title and its count of unread blips. `create-wave` makes a new
 //! wave. The client then opens a wave's wavelets as above.
 //!
+//! # Search
+//!
+//! `search` is answered with `search-results`: the waves the participant
+//! takes part in whose title, or one message of a conversation they take
+//! part in, holds every word of the query, the best match first. Case and
+//! accents do not matter, and the last word may be the start of a longer
+//! one, so a client can ask again at each keystroke. The answer repeats the
+//! query, so that a client can tell an answer to something it has since
+//! typed past. A query with no letters or digits in it, or one longer than
+//! 200 bytes, finds nothing.
+//!
+//! Search reads an index beside the store that is built from the store and
+//! can be deleted. Who may see a hit is asked of the store when the search
+//! runs, not of the index, so someone removed from a conversation stops
+//! finding it at once.
+//!
+//! # Contacts
+//!
+//! Each account keeps a list of contacts: addresses, each with a name that
+//! may be empty. `contacts` is answered with the list. `add-contact` adds
+//! an address, or gives one already there a new name, and
+//! `remove-contact` takes one away; both are answered with the list as it
+//! then stands. The list is its owner's alone. A contact need not have an
+//! account on this server. A list holds at most 2000; one more is refused
+//! with `limit-reached`.
+//!
 //! # Limits
 //!
 //! A message from a client longer than [`MAX_MESSAGE_BYTES`] is refused
@@ -247,6 +273,19 @@ pub enum ClientMessage {
         #[serde(default)]
         after: u64,
     },
+    /// Ask for the waves in which `query` is found.
+    Search { id: u32, query: String },
+    /// Ask for the signed-in account's contacts.
+    Contacts { id: u32 },
+    /// Add a contact, or give one already there this name.
+    AddContact {
+        id: u32,
+        address: String,
+        #[serde(default)]
+        name: String,
+    },
+    /// Remove a contact.
+    RemoveContact { id: u32, address: String },
     /// Ask for a wavelet as it stood at position `seq` of its history. With
     /// `hash`, in hexadecimal, only if the log's entry there has that hash.
     HistoryAt {
@@ -258,6 +297,37 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hash: Option<String>,
     },
+}
+
+/// A wave found by `search`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SearchResult {
+    pub wave: String,
+    /// The wave's title as it is now.
+    pub title: String,
+    /// The conversation and the blip whose text matched. Both are absent
+    /// when it was the title that matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wavelet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blip: Option<String>,
+    /// The matching text with a little of what is around it, in pieces.
+    pub snippet: Vec<SnippetPiece>,
+}
+
+/// A piece of a search result's text.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SnippetPiece {
+    pub text: String,
+    /// Whether this piece is one of the words searched for.
+    pub hit: bool,
+}
+
+/// One of an account's contacts.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ContactEntry {
+    pub address: String,
+    pub name: String,
 }
 
 /// The most entries one `history` answer carries.
@@ -439,6 +509,17 @@ pub enum ServerMessage {
         participants: Vec<Participant>,
         writers: BTreeMap<String, String>,
     },
+    /// The waves found for `query`, the best match first.
+    SearchResults {
+        id: u32,
+        query: String,
+        hits: Vec<SearchResult>,
+    },
+    /// The signed-in account's contacts, in order of name.
+    Contacts {
+        id: u32,
+        contacts: Vec<ContactEntry>,
+    },
     /// The request with this id was refused. `wave` and `wavelet` are given
     /// when the request was about a wavelet. `supported` lists the protocol
     /// versions the server speaks, when the refusal is about the version.
@@ -513,6 +594,8 @@ pub enum ErrorCode {
     /// The wavelet's history has no such position, or the entry there
     /// does not have the hash the request gave.
     NoSuchPosition,
+    /// Something the account keeps a limited number of is full.
+    LimitReached,
     /// The server failed.
     Internal,
 }

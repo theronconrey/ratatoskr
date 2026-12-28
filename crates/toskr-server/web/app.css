@@ -63,7 +63,7 @@ button[type="submit"] {
 
 button:disabled { opacity: 0.5; cursor: default; }
 
-input[type="text"], input[type="email"], input[type="password"], textarea {
+input[type="text"], input[type="email"], input[type="password"], input[type="search"], textarea {
   border: 1px solid var(--line);
   background: var(--card);
   border-radius: 6px;
@@ -276,3 +276,31 @@ input[type="text"], input[type="email"], input[type="password"], textarea {
 .playback-where { flex: 1 1 100%; margin: 0; color: var(--soft); font-size: 0.9rem; }
 .past { border-left: 3px solid var(--unread-line); padding-left: 0.6rem; }
 .past .blip-text { white-space: pre-wrap; }
+
+/* Search and contacts, in the list of waves. */
+.search { width: 100%; margin: 0.5rem 0; font: inherit; color: inherit; }
+.search-results a { flex-direction: column; align-items: stretch; gap: 0.1rem; }
+.search-results .title { flex: none; }
+.search-results .snippet {
+  display: block;
+  color: var(--soft);
+  font-size: 0.85rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.search-results mark { background: var(--unread); color: inherit; border-radius: 2px; }
+.contacts { margin-top: 1.2rem; border-top: 1px solid var(--line); padding-top: 0.6rem; }
+.contacts h2 { font-size: 0.95rem; margin: 0 0 0.4rem; }
+.contact-list { list-style: none; margin: 0; padding: 0; }
+.contact-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.25rem 0;
+}
+.contact-list .who-is { flex: 1 1 8rem; min-width: 0; overflow-wrap: anywhere; }
+.contact-list .address { display: block; color: var(--soft); font-size: 0.85rem; }
+.contact-list button { font-size: 0.8rem; padding: 0.1rem 0.4rem; }
+.add-contact { display: flex; flex-direction: column; gap: 0.3rem; margin-top: 0.5rem; }

@@ -39,9 +39,29 @@
                  aria-label="Title of a new wave" required>
           <button type="submit">New wave</button>
         </form>
+        <input id="search" class="search" type="search" maxlength="200" autocomplete="off"
+               placeholder="Search your waves" aria-label="Search your waves"
+               aria-controls="search-results">
+        <ul id="search-results" class="wave-list search-results" aria-label="Waves found"
+            hidden></ul>
+        <p class="empty" id="no-results" hidden>None of your waves has that.</p>
         <ul id="wave-list" class="wave-list"></ul>
         <p class="empty" id="no-waves" hidden>No waves yet. Start one above.</p>
+        <section class="contacts" aria-labelledby="contacts-heading">
+          <h2 id="contacts-heading">Contacts</h2>
+          <ul id="contact-list" class="contact-list"></ul>
+          <p class="empty" id="no-contacts">No contacts yet.</p>
+          <form id="add-contact" class="add-contact">
+            <input id="contact-address" type="email" placeholder="name@example.org"
+                   aria-label="Address of a new contact" required>
+            <input id="contact-name" type="text" maxlength="60" placeholder="Name (optional)"
+                   aria-label="Name of the new contact">
+            <button type="submit">Add contact</button>
+          </form>
+          <p class="problem" id="contact-problem" role="alert"></p>
+        </section>
       </nav>
+      <datalist id="contact-options"></datalist>
 
       <section id="wave" class="wave" aria-live="off">
         <p class="empty" id="no-wave">Choose a wave on the left, or start a new one.</p>
@@ -51,7 +71,8 @@
             <p class="notice" id="read-only" hidden>You can read this wave but not change it.</p>
             <ul id="participants" class="participants" aria-label="Participants"></ul>
             <form id="add-participant" class="add-participant">
-              <input id="participant-address" type="email" placeholder="Add someone: name@example.org"
+              <input id="participant-address" type="email" list="contact-options"
+                     placeholder="Add someone: name@example.org"
                      aria-label="Address of someone to add" required>
               <label class="check"><input id="participant-read-only" type="checkbox"> read-only</label>
               <button type="submit">Add</button>

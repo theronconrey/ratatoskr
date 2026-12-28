@@ -40,9 +40,16 @@ unless told otherwise.
 The History button on an open wave steps back and forward through
 everything that has happened to it, and returns to the wave as it is now.
 
+The box above the list of waves searches your waves as you type, and the
+list under it keeps your contacts. The search index is the file beside the
+store with `.search` added to its name. It holds nothing the store does not:
+delete it while the server is stopped and the server builds it again when it
+starts, or run `toskr search rebuild --store toskr.sqlite --domain example.org`.
+
 `crates/toskr-server/web-test/two-browsers.mjs` drives the same check with
-two headless Chrome instances, if you have Node 22 or later and Chrome, and
-`playback.mjs` beside it drives the history.
+two headless Chrome instances, if you have Node 22 or later and Chrome.
+`playback.mjs` beside it drives the history, and `search.mjs` search and
+contacts.
 
 ## How work is done
 

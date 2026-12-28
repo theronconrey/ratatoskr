@@ -1675,6 +1675,7 @@ dependencies = [
  "tokio",
  "toskr-server",
  "toskr-store",
+ "toskr-wave",
 ]
 
 [[package]]

@@ -16,6 +16,10 @@ const state = {
   waves: [],
   open: null,
   reconnecting: false,
+  contacts: [],
+  // What the search box last asked for and was answered: null when it is
+  // empty and the list of waves is shown.
+  found: null,
 };
 
 // ---------------------------------------------------------------- helpers
@@ -131,6 +135,7 @@ async function signIn(address, password) {
   status("");
   await refreshWaves();
   await route();
+  loadContacts();
 }
 
 function signOut() {
@@ -141,6 +146,11 @@ function signOut() {
   state.user = null;
   state.open = null;
   state.waves = [];
+  state.contacts = [];
+  $("search").value = "";
+  clearTimeout(searchTimer);
+  showSearch(null);
+  drawContacts();
   if (connection) {
     connection.onClose = () => {};
     connection.close();
@@ -196,6 +206,146 @@ async function refreshWaves() {
   if (!state.connection) return;
   state.waves = await state.connection.waves();
   drawWaves();
+  // What a search found may have changed with the waves.
+  if (state.found) runSearch();
+}
+
+// ----------------------------------------------------------------- search
+
+let searchTimer = null;
+
+// Asks again a moment after each keystroke, so the answer follows what is
+// typed. An empty box brings the list of waves back at once.
+function searchSoon() {
+  clearTimeout(searchTimer);
+  if ($("search").value.trim() === "") {
+    showSearch(null);
+    return;
+  }
+  searchTimer = setTimeout(runSearch, 120);
+}
+
+async function runSearch() {
+  const query = $("search").value;
+  if (!state.connection || query.trim() === "") return;
+  let answer;
+  try {
+    answer = await state.connection.search(query);
+  } catch {
+    return;
+  }
+  // An answer to something that has since been typed past is dropped: the
+  // one for what is in the box now is on its way.
+  if (answer.query !== $("search").value) return;
+  showSearch(answer);
+}
+
+// Shows what a search found in place of the list of waves, or with null
+// the list of waves again.
+function showSearch(answer) {
+  state.found = answer;
+  const results = $("search-results");
+  $("wave-list").hidden = answer !== null;
+  results.hidden = answer === null;
+  $("no-results").hidden = answer === null || answer.hits.length > 0;
+  if (answer === null) {
+    results.replaceChildren();
+    delete results.dataset.query;
+    $("no-waves").hidden = state.waves.length > 0;
+    return;
+  }
+  $("no-waves").hidden = true;
+  const current = state.open?.wave ?? null;
+  results.replaceChildren(
+    ...answer.hits.map((hit) => {
+      const item = el("li");
+      const link = el("a");
+      link.href = waveRoute(hit.wave);
+      if (hit.wave === current) link.setAttribute("aria-current", "page");
+      link.append(el("span", "title", hit.title));
+      // The matching text, unless it is the title that matched.
+      if (hit.blip) {
+        const snippet = el("span", "snippet");
+        for (const piece of hit.snippet) {
+          snippet.append(piece.hit ? el("mark", null, piece.text) : piece.text);
+        }
+        link.append(snippet);
+      }
+      item.append(link);
+      return item;
+    }),
+  );
+  // Says, to anything driving the page, which query is on screen.
+  results.dataset.query = answer.query;
+}
+
+// --------------------------------------------------------------- contacts
+
+async function loadContacts() {
+  if (!state.connection) return;
+  try {
+    state.contacts = await state.connection.contacts();
+  } catch {
+    state.contacts = [];
+  }
+  drawContacts();
+}
+
+function drawContacts() {
+  const open = state.open;
+  const taking = new Set(open ? open.root.participants.map((entry) => entry.address) : []);
+  const adding = open && canWrite() && !(open.playback && open.playback.at < open.playback.end);
+  $("contact-list").replaceChildren(
+    ...state.contacts.map((contact) => {
+      const item = el("li");
+      item.dataset.address = contact.address;
+      const who = el("span", "who-is", contact.name || shortName(contact.address));
+      who.append(el("span", "address", contact.address));
+      item.append(who);
+      if (adding && !taking.has(contact.address)) {
+        item.append(
+          button(
+            "Add to wave",
+            () =>
+              changeParticipants((connection) =>
+                connection.addParticipant(open.wave, ROOT, contact.address, "full"),
+              ),
+            `Add ${contact.address} to the open wave`,
+          ),
+        );
+      }
+      item.append(
+        button(
+          "Remove",
+          () => changeContacts((connection) => connection.removeContact(contact.address)),
+          `Remove ${contact.address} from your contacts`,
+        ),
+      );
+      return item;
+    }),
+  );
+  $("no-contacts").hidden = state.contacts.length > 0;
+  // Offered when typing the address of someone to add to a wave.
+  $("contact-options").replaceChildren(
+    ...state.contacts.map((contact) => {
+      const option = el("option");
+      option.value = contact.address;
+      if (contact.name) option.label = contact.name;
+      return option;
+    }),
+  );
+}
+
+async function changeContacts(change) {
+  $("contact-problem").textContent = "";
+  try {
+    state.contacts = await change(state.connection);
+    drawContacts();
+    return true;
+  } catch (error) {
+    $("contact-problem").textContent = error.message;
+    return false;
+  }
 }
 
 function drawWaves() {
@@ -215,7 +365,7 @@ function drawWaves() {
     return item;
   });
   $("wave-list").replaceChildren(...items);
-  $("no-waves").hidden = state.waves.length > 0;
+  $("no-waves").hidden = state.waves.length > 0 || state.found !== null;
   if (state.open) {
     const known = state.waves.find((wave) => wave.wave === state.open.wave);
     if (known) $("wave-title").textContent = known.title;
@@ -245,6 +395,7 @@ function leaveWave() {
   $("no-wave").hidden = false;
   $("conversation").replaceChildren();
   drawWaves();
+  drawContacts();
 }
 
 // Opens a wave: its main conversation, and this participant's own wavelet
@@ -322,6 +473,7 @@ function drawParticipants() {
   $("add-blip").hidden = !writable;
   // Until the earlier state has arrived, nobody is listed for it.
   const listed = past ? past.participants : lookingBack ? [] : open.root.participants;
+  drawContacts();
   const items = listed.map((participant) => {
     const item = el("li");
     item.style.setProperty("--who", colourOf(participant.address));
@@ -381,6 +533,8 @@ function pushRoot() {
     () => {
       // The history bar, if open, takes in what was just logged.
       if (state.open === open) extendPlayback();
+      // And a search on screen is asked again, now that this is in it.
+      if (state.found) runSearch();
     },
     (error) => {
       if (state.open !== open) return;
@@ -1151,6 +1305,25 @@ $("add-blip").addEventListener("submit", (event) => {
   $("add-blip-text").value = "";
   drawConversation();
   pushRoot();
+});
+
+$("search").addEventListener("input", searchSoon);
+$("search").addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && $("search").value !== "") {
+    $("search").value = "";
+    searchSoon();
+  }
+});
+
+$("add-contact").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const address = $("contact-address").value.trim();
+  if (!address) return;
+  const name = $("contact-name").value.trim();
+  if (await changeContacts((connection) => connection.addContact(address, name))) {
+    $("contact-address").value = "";
+    $("contact-name").value = "";
+  }
 });
 
 $("history-toggle").addEventListener("click", () => {

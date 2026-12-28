@@ -103,6 +103,18 @@ fn web_assets_are_embedded_in_the_binary_and_served_from_an_empty_directory() {
         .unwrap();
     assert!(!empty.status.success());
 
+    // The search index is a file beside the store. It can be rebuilt by
+    // command, and deleted: the server makes it again when it starts.
+    let index = directory.join("store.sqlite.search");
+    assert!(index.is_file());
+    let rebuilt = toskr(&["search", "rebuild"]).output().unwrap();
+    assert!(rebuilt.status.success(), "{rebuilt:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&rebuilt.stdout).trim(),
+        "toskr: rebuilt the search index: 0 conversations"
+    );
+    std::fs::remove_file(&index).unwrap();
+
     // The server, on a port of the system's choosing.
     let mut server = toskr(&["serve", "--listen", "127.0.0.1:0"])
         .stdout(Stdio::piped())
@@ -153,4 +165,5 @@ fn web_assets_are_embedded_in_the_binary_and_served_from_an_empty_directory() {
         "{files:?}"
     );
     assert!(files.contains(&"store.sqlite".to_owned()));
+    assert!(files.contains(&"store.sqlite.search".to_owned()));
 }

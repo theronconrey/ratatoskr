@@ -420,6 +420,18 @@ fn index_rebuilds_from_store_with_the_same_results_after_being_deleted() {
         before
     };
 
+    // Closing and opening the store again leaves the index as it was: it
+    // is kept, not rebuilt each time.
+    {
+        let store = Store::open(&file.0, DOMAIN).unwrap();
+        assert!(store.search_index_behind().unwrap().is_empty());
+        assert_eq!(search_all(&store), before);
+        // A second connection to the same store reads the same index.
+        let second = Store::open(&file.0, DOMAIN).unwrap();
+        assert_eq!(search_all(&second), before);
+        assert_eq!(search_all(&store), before);
+    }
+
     // The index is a file of its own beside the store. With the server
     // stopped, it is deleted.
     assert!(file.index().is_file());

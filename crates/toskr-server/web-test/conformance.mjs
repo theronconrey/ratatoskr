@@ -344,9 +344,46 @@ check(
 const longTail = await bob.connection.history(LONG, ROOT, long.seq - 7);
 check(same(longTail.entries, long.entries.slice(-7)), "the end of the long history");
 
+// Search, through the client's own connection code: a word typed just now
+// is found, by a query still being typed, with the place it was typed.
+// (The connection that reopened above holds no replica to apply it to.)
+again.connection.onUpdate = () => {};
+const sighting = ada.doc.addBlip("A quetzal sighting, at last");
+await ada.root.push();
+const foundIt = await bob.connection.search("sighting quetz");
+check(foundIt.type === "search-results" && foundIt.query === "sighting quetz", "the answer names its query");
+check(foundIt.hits.length === 1 && foundIt.hits[0].wave === wave, "the wave is found");
+check(foundIt.hits[0].wavelet === ROOT && foundIt.hits[0].blip === sighting, "at the message typed");
+check(
+  same(
+    foundIt.hits[0].snippet.filter((piece) => piece.hit).map((piece) => piece.text),
+    ["quetzal", "sighting"],
+  ),
+  "with the words marked",
+);
+check((await bob.connection.search("quetzalcoatl")).hits.length === 0, "and not what is not there");
+
+// Contacts, likewise.
+check(same(await bob.connection.contacts(), []), "no contacts to begin with");
+await bob.connection.addContact(ADA, "Ada L.");
+const kept = await bob.connection.addContact("Zed@Elsewhere.Example");
+check(
+  same(kept, [
+    { address: ADA, name: "Ada L." },
+    { address: "zed@elsewhere.example", name: "" },
+  ]),
+  "contacts are listed as kept",
+);
+check(same(await ada.connection.contacts(), []), "and are their owner's alone");
+check(
+  same(await bob.connection.removeContact(ADA), [{ address: "zed@elsewhere.example", name: "" }]),
+  "a contact is removed",
+);
+
 process.stdout.write(
   `${JSON.stringify({
     wave,
+    found: { query: "sighting quetz", blip: sighting },
     history: { seq: history.seq, entries: history.entries, past, long: long.seq },
     writers: { [ADA]: ada.doc.writer, [BOB]: bob.doc.writer },
     middle,

@@ -2,7 +2,8 @@
 //!
 //! `toskr serve` runs the server: the web client at `/` and the live
 //! protocol at `/ws`, from one store file. `toskr account add` creates an
-//! account in a store. The one-command setup for Fedora comes with G1.10.
+//! account in a store. `toskr search rebuild` builds the search index
+//! again from a store. The one-command setup for Fedora comes with G1.10.
 
 use std::io::BufRead;
 use std::net::SocketAddr;
@@ -43,6 +44,9 @@ enum Command {
         address: String,
         name: String,
     },
+    RebuildSearch {
+        store: StoreAt,
+    },
     /// The arguments could not be understood, and why.
     Invalid(String),
 }
@@ -80,6 +84,20 @@ where
             }),
             other => Command::Invalid(format!(
                 "unknown account command '{}'",
+                other.unwrap_or_default()
+            )),
+        },
+        Some("search") => match words.next() {
+            Some("rebuild") => parse_options(words).map_or_else(Command::Invalid, |options| {
+                if !options.rest.is_empty() {
+                    return Command::Invalid(format!("unexpected argument '{}'", options.rest[0]));
+                }
+                Command::RebuildSearch {
+                    store: options.store,
+                }
+            }),
+            other => Command::Invalid(format!(
+                "unknown search command '{}'",
                 other.unwrap_or_default()
             )),
         },
@@ -144,12 +162,18 @@ fn usage() -> String {
          Usage:\n  \
          {NAME} serve --store FILE --domain DOMAIN [--listen ADDRESS:PORT]\n  \
          {NAME} account add --store FILE --domain DOMAIN ADDRESS NAME\n  \
+         {NAME} search rebuild --store FILE --domain DOMAIN\n  \
          {NAME} --version | --help\n\n\
          serve runs the server: the web client at / and the live protocol at /ws.\n\
          It listens on {DEFAULT_LISTEN} unless told otherwise, and speaks plain HTTP:\n\
          put it behind something that speaks TLS before opening it to a network.\n\n\
          account add creates an account. The password is read from the {PASSWORD_VARIABLE}\n\
-         environment variable, or else from one line of standard input.",
+         environment variable, or else from one line of standard input.\n\n\
+         search rebuild empties the search index and builds it again from the store.\n\
+         The index is the file beside the store with .search added to its name. It\n\
+         holds nothing the store does not, so it can also be deleted while the server\n\
+         is stopped: the server builds it again when it starts. Run search rebuild\n\
+         only while the server is stopped.",
         version_line()
     )
 }
@@ -205,6 +229,13 @@ fn add_account(store: &StoreAt, address: &str, name: &str) -> Result<(), String>
     Ok(())
 }
 
+fn rebuild_search(store: &StoreAt) -> Result<(), String> {
+    let indexed = toskr_wave::rebuild_search_index(&open(store)?)
+        .map_err(|err| format!("could not rebuild the search index: {err}"))?;
+    println!("{NAME}: rebuilt the search index: {indexed} conversations");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let done = match parse(std::env::args().skip(1)) {
         Command::Version => {
@@ -221,6 +252,7 @@ fn main() -> ExitCode {
             address,
             name,
         } => add_account(&store, &address, &name),
+        Command::RebuildSearch { store } => rebuild_search(&store),
         Command::Invalid(reason) => {
             eprintln!("{NAME}: {reason}\n\n{}", usage());
             return ExitCode::from(2);
@@ -284,6 +316,12 @@ mod tests {
             vec!["serve", "--store", "x", "--domain", "d", "--loud"],
             vec!["serve", "--store", "x", "--domain", "d", "extra"],
             vec!["account"],
+            vec!["search"],
+            vec!["search", "tidy", "--store", "x", "--domain", "d"],
+            vec!["search", "rebuild"],
+            vec![
+                "search", "rebuild", "--store", "x", "--domain", "d", "extra",
+            ],
             vec!["account", "remove"],
             vec![
                 "account",
@@ -300,6 +338,17 @@ mod tests {
                 "{bad:?} was accepted"
             );
         }
+    }
+
+    #[test]
+    fn search_rebuild_names_its_store() {
+        let mut given = vec!["search", "rebuild"];
+        given.extend(STORE);
+        assert_eq!(
+            parse(args(&given)),
+            Command::RebuildSearch { store: store() }
+        );
+        assert!(usage().contains("search rebuild --store"));
     }
 
     #[test]

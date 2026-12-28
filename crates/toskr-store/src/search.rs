@@ -83,11 +83,8 @@ pub(crate) fn attach(conn: &Connection, path: Option<&Path>) -> Result<()> {
     );
     let ready = || -> rusqlite::Result<()> {
         conn.execute("ATTACH DATABASE ?1 AS search", params![target])?;
-        let version: u32 = conn.query_row(
-            "SELECT user_version FROM search.pragma_user_version",
-            [],
-            |row| row.get(0),
-        )?;
+        let version: u32 =
+            conn.pragma_query_value(Some("search"), "user_version", |row| row.get(0))?;
         if version != SEARCH_INDEX_VERSION {
             conn.execute_batch(&format!(
                 "BEGIN;

@@ -18,7 +18,9 @@ use std::thread;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
-use toskr_store::{Head, Role, Store, StoreError, USER_DATA_PREFIX};
+use toskr_store::{
+    Contact, Head, MAX_SEARCH_HITS, Role, SearchHit, Store, StoreError, USER_DATA_PREFIX,
+};
 use toskr_wave::{HistoryEntry, Wave, WaveError, Wavelet};
 
 use crate::protocol::{Frame, FrameKind, Position};
@@ -51,6 +53,8 @@ pub(crate) enum Refusal {
     Missing(Vec<u8>),
     /// The wavelet's history has no such position.
     NoSuchPosition,
+    BadName,
+    LimitReached,
     /// The store or the hub failed.
     Internal(String),
 }
@@ -65,6 +69,8 @@ impl From<WaveError> for Refusal {
             WaveError::UnownedWriter { .. } => Self::UnownedWriter,
             WaveError::MissingDependencies { have } => Self::Missing(have),
             WaveError::NoSuchPosition { .. } => Self::NoSuchPosition,
+            WaveError::Store(StoreError::InvalidContactName(_)) => Self::BadName,
+            WaveError::Store(StoreError::TooManyContacts(_)) => Self::LimitReached,
             other => Self::Internal(other.to_string()),
         }
     }
@@ -125,6 +131,12 @@ pub(crate) enum MembershipChange {
 pub(crate) struct Members {
     pub head: Head,
     pub participants: Vec<(String, Role)>,
+}
+
+/// A change to an account's contacts.
+pub(crate) enum ContactChange {
+    Add { address: String, name: String },
+    Remove { address: String },
 }
 
 /// Entries of a wavelet's history and where its log ends.
@@ -208,6 +220,16 @@ enum Command {
         seq: u64,
         hash: Option<Vec<u8>>,
         reply: oneshot::Sender<Result<Past, Refusal>>,
+    },
+    Search {
+        address: String,
+        query: String,
+        reply: oneshot::Sender<Result<Vec<SearchHit>, Refusal>>,
+    },
+    Contacts {
+        address: String,
+        change: Option<ContactChange>,
+        reply: oneshot::Sender<Result<Vec<Contact>, Refusal>>,
     },
     Close {
         conn: ConnId,
@@ -409,6 +431,37 @@ impl Hub {
         answer.await.unwrap_or_else(|_| Err(stopped()))
     }
 
+    /// The waves `address` may read in which `query` is found.
+    pub(crate) async fn search(
+        &self,
+        address: String,
+        query: String,
+    ) -> Result<Vec<SearchHit>, Refusal> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Search {
+            address,
+            query,
+            reply,
+        });
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
+    /// The contacts of `address`, after making `change` to them if one is
+    /// given.
+    pub(crate) async fn contacts(
+        &self,
+        address: String,
+        change: Option<ContactChange>,
+    ) -> Result<Vec<Contact>, Refusal> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Contacts {
+            address,
+            change,
+            reply,
+        });
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
     /// Ends a connection's subscriptions.
     pub(crate) fn close(&self, conn: ConnId) {
         self.send(Command::Close { conn });
@@ -448,6 +501,16 @@ struct Subscriber {
 type OpenWavelets<'s> = HashMap<WaveletName, OpenWavelet<'s>>;
 
 fn run(store: &Store, inbox: &Receiver<Command>) {
+    // The search index holds nothing the store does not. Whatever it lacks,
+    // because its file was deleted or a change was never indexed, is put
+    // back before anything is served.
+    match toskr_wave::catch_up_search_index(store) {
+        Ok(0) => {}
+        Ok(indexed) => eprintln!("toskr-server: indexed {indexed} conversations for search"),
+        Err(err) => {
+            eprintln!("toskr-server: the search index could not be brought up to date: {err}")
+        }
+    }
     let mut open_wavelets: OpenWavelets<'_> = HashMap::new();
     while let Ok(command) = inbox.recv() {
         match command {
@@ -548,6 +611,24 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
                 reply,
             } => {
                 let _ = reply.send(history_at(store, &address, &name, seq, hash.as_deref()));
+            }
+            Command::Search {
+                address,
+                query,
+                reply,
+            } => {
+                let _ = reply.send(
+                    store
+                        .search(&address, &query, MAX_SEARCH_HITS)
+                        .map_err(|err| Refusal::from(WaveError::from(err))),
+                );
+            }
+            Command::Contacts {
+                address,
+                change,
+                reply,
+            } => {
+                let _ = reply.send(contacts(store, &address, change));
             }
             Command::Close { conn } => {
                 open_wavelets.retain(|name, open| {
@@ -759,6 +840,28 @@ fn may_open(store: &Store, address: &str, name: &WaveletName) -> Result<bool, Re
     store
         .is_participant(&name.wave, &name.wavelet, address)
         .map_err(internal)
+}
+
+/// An account's contacts, after a change to them if one is asked for. The
+/// account is the one the connection signed in as: there is no way to name
+/// another's.
+fn contacts(
+    store: &Store,
+    address: &str,
+    change: Option<ContactChange>,
+) -> Result<Vec<Contact>, Refusal> {
+    let changed = match change {
+        None => Ok(false),
+        Some(ContactChange::Add {
+            address: contact,
+            name,
+        }) => store.add_contact(address, &contact, &name),
+        Some(ContactChange::Remove { address: contact }) => store.remove_contact(address, &contact),
+    };
+    changed.map_err(|err| Refusal::from(WaveError::from(err)))?;
+    store
+        .contacts(address)
+        .map_err(|err| Refusal::from(WaveError::from(err)))
 }
 
 /// Whether the wavelet has been made. A participant's own wavelet is made

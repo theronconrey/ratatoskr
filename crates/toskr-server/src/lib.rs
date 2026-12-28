@@ -25,11 +25,13 @@ use toskr_store::{Head, Role, Store};
 use toskr_wave::HistoryEvent;
 
 pub use crate::hub::Hub;
-use crate::hub::{CaughtUp, ConnId, MembershipChange, Refusal, Updates, WaveletName};
+use crate::hub::{
+    CaughtUp, ConnId, ContactChange, MembershipChange, Refusal, Updates, WaveletName,
+};
 use crate::protocol::{
-    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, HistoryItem, MAX_HISTORY_ENTRIES,
-    MAX_MESSAGE_BYTES, MAX_PRESENCE_BYTES, PROTOCOL_VERSION, Participant, Position, RoleName,
-    ServerMessage, WaveEntry, from_hex, to_hex,
+    CatchUp, ClientMessage, ContactEntry, ErrorCode, Frame, FrameKind, HistoryItem,
+    MAX_HISTORY_ENTRIES, MAX_MESSAGE_BYTES, MAX_PRESENCE_BYTES, PROTOCOL_VERSION, Participant,
+    Position, RoleName, SearchResult, ServerMessage, SnippetPiece, WaveEntry, from_hex, to_hex,
 };
 
 /// Serves `store` to clients connecting to `listener` until the task is
@@ -207,6 +209,14 @@ impl<'a> About<'a> {
                 ErrorCode::NoSuchPosition,
                 "this wavelet's history has no such position",
             ),
+            Refusal::BadName => self.refuse(
+                ErrorCode::BadRequest,
+                "a contact's name is at most 120 bytes, on one line",
+            ),
+            Refusal::LimitReached => self.refuse(
+                ErrorCode::LimitReached,
+                "that list is full: remove something from it first",
+            ),
             Refusal::UnownedWriter => self.refuse(
                 ErrorCode::UnownedWriter,
                 "the update holds changes under a writer id that was not issued to you",
@@ -270,6 +280,10 @@ impl Session {
             | ClientMessage::SetRole { id, .. }
             | ClientMessage::History { id, .. }
             | ClientMessage::HistoryAt { id, .. }
+            | ClientMessage::Search { id, .. }
+            | ClientMessage::Contacts { id }
+            | ClientMessage::AddContact { id, .. }
+            | ClientMessage::RemoveContact { id, .. }
                 if !self.greeted =>
             {
                 Answer::last(About::request(id).refuse(ErrorCode::HelloRequired, HELLO_FIRST))
@@ -351,6 +365,45 @@ impl Session {
                 replies: self.history_at(id, wave, wavelet, seq, hash).await,
                 close: false,
             },
+            ClientMessage::Search { id, query } => {
+                let about = About::request(id);
+                let Some(user) = self.user.clone() else {
+                    return Answer::one(about.refuse(ErrorCode::Unauthenticated, "sign in first"));
+                };
+                Answer::one(match self.hub.search(user, query.clone()).await {
+                    Ok(hits) => control(&ServerMessage::SearchResults {
+                        id,
+                        query,
+                        hits: hits
+                            .into_iter()
+                            .map(|hit| {
+                                let (wavelet, blip) = hit.place.unzip();
+                                SearchResult {
+                                    wave: hit.wave,
+                                    title: hit.title,
+                                    wavelet,
+                                    blip,
+                                    snippet: hit
+                                        .snippet
+                                        .into_iter()
+                                        .map(|(text, hit)| SnippetPiece { text, hit })
+                                        .collect(),
+                                }
+                            })
+                            .collect(),
+                    }),
+                    Err(refusal) => about.refused(refusal),
+                })
+            }
+            ClientMessage::Contacts { id } => Answer::one(self.contacts(id, None).await),
+            ClientMessage::AddContact { id, address, name } => Answer::one(
+                self.contacts(id, Some(ContactChange::Add { address, name }))
+                    .await,
+            ),
+            ClientMessage::RemoveContact { id, address } => Answer::one(
+                self.contacts(id, Some(ContactChange::Remove { address }))
+                    .await,
+            ),
             ClientMessage::Unread { id, wave } => {
                 let about = About::wave(id, &wave);
                 let Some(user) = self.user.clone() else {
@@ -508,6 +561,28 @@ impl Session {
         })];
         replies.extend(frame);
         replies
+    }
+
+    /// Answers with the signed-in account's contacts, after a change to
+    /// them if one is asked for.
+    async fn contacts(&self, id: u32, change: Option<ContactChange>) -> Message {
+        let about = About::request(id);
+        let Some(user) = self.user.clone() else {
+            return about.refuse(ErrorCode::Unauthenticated, "sign in first");
+        };
+        match self.hub.contacts(user, change).await {
+            Ok(contacts) => control(&ServerMessage::Contacts {
+                id,
+                contacts: contacts
+                    .into_iter()
+                    .map(|contact| ContactEntry {
+                        address: contact.address,
+                        name: contact.name,
+                    })
+                    .collect(),
+            }),
+            Err(refusal) => about.refused(refusal),
+        }
     }
 
     async fn history(&self, id: u32, wave: String, wavelet: String, after: u64) -> Message {

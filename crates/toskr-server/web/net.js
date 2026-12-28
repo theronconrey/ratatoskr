@@ -259,6 +259,25 @@ export class Connection {
     return this.request({ type: "set-role", wave, wavelet, address, role });
   }
 
+  // The waves a query is found in. Resolves with the answer, which repeats
+  // the query it is for.
+  search(query) {
+    return this.request({ type: "search", query });
+  }
+
+  contacts() {
+    return this.request({ type: "contacts" }).then((answer) => answer.contacts);
+  }
+
+  // Adds a contact, or renames one. Resolves with the list as it then is.
+  addContact(address, name = "") {
+    return this.request({ type: "add-contact", address, name }).then((answer) => answer.contacts);
+  }
+
+  removeContact(address) {
+    return this.request({ type: "remove-contact", address }).then((answer) => answer.contacts);
+  }
+
   // Every entry of a wavelet's history, oldest first, and where its log
   // ends. `after` skips the entries up to a position already held. The
   // server answers in parts, which are asked for until the end is reached.
