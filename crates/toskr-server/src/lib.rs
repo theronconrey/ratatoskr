@@ -20,13 +20,13 @@ use axum::response::Response;
 use axum::routing::get;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use toskr_store::{Head, Store};
+use toskr_store::{Head, Role, Store};
 
 pub use crate::hub::Hub;
-use crate::hub::{CaughtUp, ConnId, Refusal, Updates, WaveletName};
+use crate::hub::{CaughtUp, ConnId, MembershipChange, Refusal, Updates, WaveletName};
 use crate::protocol::{
     CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
-    Position, ServerMessage, from_hex, to_hex,
+    Participant, Position, RoleName, ServerMessage, from_hex, to_hex,
 };
 
 /// Serves `store` to clients connecting to `listener` until the task is
@@ -188,6 +188,11 @@ impl<'a> About<'a> {
                 ErrorCode::BadRequest,
                 "the version is not a document version",
             ),
+            Refusal::BadAddress => self.refuse(ErrorCode::BadRequest, "that is not an address"),
+            Refusal::ReadOnly => self.refuse(
+                ErrorCode::ReadOnly,
+                "you may read this wavelet but not change it",
+            ),
             Refusal::UnownedWriter => self.refuse(
                 ErrorCode::UnownedWriter,
                 "the update holds changes under a writer id that was not issued to you",
@@ -244,6 +249,9 @@ impl Session {
             ClientMessage::Authenticate { id, .. }
             | ClientMessage::Open { id, .. }
             | ClientMessage::Unread { id, .. }
+            | ClientMessage::AddParticipant { id, .. }
+            | ClientMessage::RemoveParticipant { id, .. }
+            | ClientMessage::SetRole { id, .. }
                 if !self.greeted =>
             {
                 Answer::last(About::request(id).refuse(ErrorCode::HelloRequired, HELLO_FIRST))
@@ -274,6 +282,41 @@ impl Session {
                 replies: self.open(id, wave, wavelet, version, updates).await,
                 close: false,
             },
+            ClientMessage::AddParticipant {
+                id,
+                wave,
+                wavelet,
+                address,
+                role,
+            } => {
+                let change = MembershipChange::Add {
+                    address,
+                    role: role.into(),
+                };
+                Answer::one(self.membership(id, wave, wavelet, change).await)
+            }
+            ClientMessage::RemoveParticipant {
+                id,
+                wave,
+                wavelet,
+                address,
+            } => {
+                let change = MembershipChange::Remove { address };
+                Answer::one(self.membership(id, wave, wavelet, change).await)
+            }
+            ClientMessage::SetRole {
+                id,
+                wave,
+                wavelet,
+                address,
+                role,
+            } => {
+                let change = MembershipChange::SetRole {
+                    address,
+                    role: role.into(),
+                };
+                Answer::one(self.membership(id, wave, wavelet, change).await)
+            }
             ClientMessage::Unread { id, wave } => {
                 let about = About::wave(id, &wave);
                 let Some(user) = self.user.clone() else {
@@ -284,6 +327,41 @@ impl Session {
                     Err(refusal) => about.refused(refusal),
                 })
             }
+        }
+    }
+
+    async fn membership(
+        &self,
+        id: u32,
+        wave: String,
+        wavelet: String,
+        change: MembershipChange,
+    ) -> Message {
+        let about = About::wavelet(id, &wave, &wavelet);
+        let Some(user) = self.user.clone() else {
+            return about.refuse(ErrorCode::Unauthenticated, "sign in first");
+        };
+        let name = WaveletName {
+            wave: wave.clone(),
+            wavelet: wavelet.clone(),
+        };
+        match self.hub.membership(user, name, change).await {
+            Ok(members) => control(&ServerMessage::Participants {
+                id,
+                wave,
+                wavelet,
+                seq: members.head.seq,
+                hash: to_hex(&members.head.hash),
+                participants: members
+                    .participants
+                    .into_iter()
+                    .map(|(address, role)| Participant {
+                        address,
+                        role: role.into(),
+                    })
+                    .collect(),
+            }),
+            Err(refusal) => about.refused(refusal),
         }
     }
 
@@ -344,6 +422,7 @@ impl Session {
             id,
             wave,
             wavelet,
+            role: opened.role.into(),
             seq: opened.head.seq,
             hash: to_hex(&opened.head.hash),
             catch_up,
@@ -408,6 +487,24 @@ impl Session {
             }),
             Err(refusal) => about.refused(refusal),
         })
+    }
+}
+
+impl From<RoleName> for Role {
+    fn from(role: RoleName) -> Self {
+        match role {
+            RoleName::Full => Self::Full,
+            RoleName::ReadOnly => Self::ReadOnly,
+        }
+    }
+}
+
+impl From<Role> for RoleName {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::Full => Self::Full,
+            Role::ReadOnly => Self::ReadOnly,
+        }
     }
 }
 

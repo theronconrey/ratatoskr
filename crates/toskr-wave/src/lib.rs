@@ -22,8 +22,8 @@ use loro::{
     LoroText, LoroTree, LoroValue, TreeID, TreeParentId, VersionVector,
 };
 use toskr_store::{
-    CONVERSATION_PREFIX, Head, ItemChange, KIND_UPDATE, NewChange, ROOT_WAVELET, Store, StoreError,
-    USER_DATA_PREFIX,
+    CONVERSATION_PREFIX, Head, ItemChange, KIND_UPDATE, NewChange, ROOT_WAVELET, Role, Store,
+    StoreError, USER_DATA_PREFIX,
 };
 
 /// The document's root container holding the tree of blips.
@@ -61,6 +61,9 @@ pub enum WaveError {
     UnknownBlip(String),
     /// No such thread in this wave.
     UnknownThread(String),
+    /// The address is a participant who may read the wavelet but not change
+    /// it.
+    ReadOnly(String),
     /// The blip has been deleted. It is still there because replies hang
     /// from it, but it can no longer be edited or replied to.
     DeletedBlip(String),
@@ -91,6 +94,9 @@ impl fmt::Display for WaveError {
             }
             Self::UnknownBlip(id) => write!(f, "there is no blip with id {id}"),
             Self::UnknownThread(id) => write!(f, "there is no thread with id {id}"),
+            Self::ReadOnly(address) => {
+                write!(f, "{address} may read this wavelet but not change it")
+            }
             Self::DeletedBlip(id) => write!(f, "blip {id} has been deleted"),
             Self::OutOfRange { position, length } => write!(
                 f,
@@ -1360,16 +1366,53 @@ impl<'s> Wavelet<'s> {
         Ok(self.store.participants_at(&self.wave, &self.id, seq)?)
     }
 
-    /// Adds a participant, on behalf of `by`, who must be one already.
-    /// Returns whether the address was new. The addition is an entry in the
-    /// wavelet's change log.
+    /// Adds a participant with full access, on behalf of `by`, who must be
+    /// a participant with full access already. Returns whether the address
+    /// was new. The addition is an entry in the wavelet's change log.
     pub fn add_participant(&mut self, by: &str, address: &str) -> Result<bool> {
-        let by = self.require_participant(by)?;
+        let by = self.require_full(by)?;
         let added = self
             .store
             .add_participant(&self.wave, &self.id, address, Some(&by))?;
         self.refresh()?;
         Ok(added)
+    }
+
+    /// Removes a participant, on behalf of `by`, who must be a participant
+    /// with full access; they may remove themselves. Returns whether the
+    /// address was a participant. From then on the address cannot open,
+    /// read or change the wavelet. The removal is an entry in the wavelet's
+    /// change log.
+    pub fn remove_participant(&mut self, by: &str, address: &str) -> Result<bool> {
+        let by = self.require_full(by)?;
+        let removed = self
+            .store
+            .remove_participant(&self.wave, &self.id, address, Some(&by))?;
+        self.refresh()?;
+        Ok(removed)
+    }
+
+    /// Sets what a participant may do, on behalf of `by`, who must be a
+    /// participant with full access. Returns whether anything changed. A
+    /// read-only participant can open and read the wavelet and nothing
+    /// else. The change is an entry in the wavelet's change log.
+    pub fn set_role(&mut self, by: &str, address: &str, role: Role) -> Result<bool> {
+        let by = self.require_full(by)?;
+        let changed =
+            self.store
+                .set_participant_role(&self.wave, &self.id, address, role, Some(&by))?;
+        self.refresh()?;
+        Ok(changed)
+    }
+
+    /// The participants with their roles, in the order they were added.
+    pub fn roles(&self) -> Result<Vec<(String, Role)>> {
+        Ok(self.store.participant_roles(&self.wave, &self.id)?)
+    }
+
+    /// What `address` may do here, or `None` if it is not a participant.
+    pub fn role(&self, address: &str) -> Result<Option<Role>> {
+        Ok(self.store.participant_role(&self.wave, &self.id, address)?)
     }
 
     /// Issues a writer id to a participant, for a replica of this wavelet
@@ -1394,7 +1437,7 @@ impl<'s> Wavelet<'s> {
     /// Checks that `address` may write here and switches the document to
     /// the writer id this handle uses for them, issuing one on first use.
     fn write_as(&mut self, address: &str) -> Result<String> {
-        let address = self.require_participant(address)?;
+        let address = self.require_full(address)?;
         let writer = match self.writers.get(&address) {
             Some(writer) => *writer,
             None => {
@@ -1487,7 +1530,7 @@ impl<'s> Wavelet<'s> {
     /// blip's id: see [`Document::import_from`]. A refused update leaves
     /// nothing behind, in the document or in the log.
     pub fn apply_update(&mut self, author: &str, bytes: &[u8]) -> Result<Option<(u64, Vec<u8>)>> {
-        let author = self.require_participant(author)?;
+        let author = self.require_full(author)?;
         let (store, wave, id) = (self.store, self.wave.as_str(), self.id.as_str());
         let mut owns = |writer: u64| -> Result<bool> {
             Ok(store.writer_owner(wave, id, writer)?.as_deref() == Some(author.as_str()))
@@ -1684,6 +1727,17 @@ impl<'s> Wavelet<'s> {
             Ok(address.trim().to_lowercase())
         } else {
             Err(WaveError::NotParticipant(address.to_owned()))
+        }
+    }
+
+    /// Checks that `address` is a participant who may change the wavelet
+    /// and who takes part in it. The store is asked every time, so a
+    /// removal or a change of role counts from the next thing they try.
+    fn require_full(&self, address: &str) -> Result<String> {
+        match self.store.participant_role(&self.wave, &self.id, address)? {
+            Some(Role::Full) => Ok(address.trim().to_lowercase()),
+            Some(Role::ReadOnly) => Err(WaveError::ReadOnly(address.to_owned())),
+            None => Err(WaveError::NotParticipant(address.to_owned())),
         }
     }
 
@@ -3698,5 +3752,102 @@ mod tests {
             }
         }
         document.export_snapshot().unwrap()
+    }
+
+    #[test]
+    fn access_follows_participation_and_role() {
+        const EVE: &str = "eve@example.org";
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Plan").unwrap();
+        let head = |store: &Store, wavelet: &Wavelet<'_>| {
+            store.head(wavelet.wave_id(), ROOT_WAVELET).unwrap().seq
+        };
+
+        // Someone who is not a participant can do nothing, and cannot add
+        // themselves.
+        let before = head(&store, &wave);
+        assert!(matches!(
+            wave.add_participant(EVE, EVE),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert!(matches!(
+            wave.issue_writer(EVE),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert_eq!(wave.role(EVE).unwrap(), None);
+
+        // A read-only participant can be given a replica to read with, and
+        // nothing they do changes the wavelet or who is in it.
+        wave.add_participant(ADA, EVE).unwrap();
+        assert!(wave.set_role(BOB, EVE, Role::ReadOnly).unwrap());
+        assert_eq!(wave.role(EVE).unwrap(), Some(Role::ReadOnly));
+        let after_adding = head(&store, &wave);
+        assert_eq!(after_adding, before + 2);
+        let mut eve = replica(&wave, EVE);
+        assert_eq!(eve.blip(blip).unwrap().text, "Plan");
+        eve.edit_blip(blip, 0, 0, "Eve's ").unwrap();
+        let update = eve.take_update().unwrap().unwrap();
+        for refused in [
+            wave.apply_update(EVE, &update).map(|_| ()),
+            wave.add_blip(EVE, "x").map(|_| ()),
+            wave.edit_blip(blip, EVE, 0, 0, "x"),
+            wave.delete_blip(blip, EVE),
+            wave.add_participant(EVE, "zed@elsewhere.example")
+                .map(|_| ()),
+            wave.remove_participant(EVE, BOB).map(|_| ()),
+            wave.set_role(EVE, EVE, Role::Full).map(|_| ()),
+        ] {
+            assert!(
+                matches!(refused, Err(WaveError::ReadOnly(_))),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(head(&store, &wave), after_adding);
+        assert_eq!(wave.blip(blip).unwrap().text, "Plan");
+
+        // Given full access, the same update is accepted.
+        assert!(wave.set_role(ADA, EVE, Role::Full).unwrap());
+        assert!(!wave.set_role(ADA, EVE, Role::Full).unwrap());
+        wave.apply_update(EVE, &update).unwrap().unwrap();
+        assert_eq!(wave.blip(blip).unwrap().text, "Eve's Plan");
+
+        // A removed participant loses everything at once, on a handle that
+        // was open before the removal too.
+        let mut bob = replica(&wave, BOB);
+        bob.edit_blip(blip, 0, 0, "Bob's ").unwrap();
+        let from_bob = bob.take_update().unwrap().unwrap();
+        let mut other_handle = Wavelet::open(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert!(wave.remove_participant(EVE, BOB).unwrap());
+        assert!(!wave.remove_participant(EVE, BOB).unwrap());
+        let removed_at = head(&store, &wave);
+        for refused in [
+            wave.apply_update(BOB, &from_bob).map(|_| ()),
+            other_handle.apply_update(BOB, &from_bob).map(|_| ()),
+            other_handle.add_blip(BOB, "x").map(|_| ()),
+            wave.issue_writer(BOB).map(|_| ()),
+            wave.add_participant(BOB, BOB).map(|_| ()),
+        ] {
+            assert!(
+                matches!(refused, Err(WaveError::NotParticipant(_))),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(head(&store, &wave), removed_at);
+        assert_eq!(wave.blip(blip).unwrap().text, "Eve's Plan");
+        assert_eq!(wave.participants().unwrap(), [ADA, EVE]);
+        let roles = wave.roles().unwrap();
+        assert_eq!(
+            roles,
+            [(ADA.to_owned(), Role::Full), (EVE.to_owned(), Role::Full)]
+        );
+        // A participant may leave, and the log shows who was there when.
+        assert!(wave.remove_participant(EVE, EVE).unwrap());
+        assert_eq!(wave.participants().unwrap(), [ADA]);
+        assert_eq!(wave.participants_at(after_adding).unwrap(), [ADA, BOB, EVE]);
+        assert_eq!(wave.participants_at(removed_at).unwrap(), [ADA, EVE]);
+        assert_eq!(wave.seq(), head(&store, &wave));
+        let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert_eq!(replayed.content(), wave.content());
     }
 }

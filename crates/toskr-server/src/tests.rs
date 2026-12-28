@@ -15,7 +15,7 @@ use toskr_wave::{BlipId, Document, Wave, Wavelet};
 
 use crate::protocol::{
     CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
-    ServerMessage, from_hex, to_hex,
+    Participant, RoleName, ServerMessage, from_hex, to_hex,
 };
 
 const ADA: &str = "ada@example.org";
@@ -201,7 +201,12 @@ impl Client {
             wave: wave.to_owned(),
         })
         .await;
-        // Updates from others may arrive first; they are not the answer.
+        self.next_answer().await
+    }
+
+    /// The next control message, passing over updates from others that
+    /// arrive first: they are not the answer to anything.
+    async fn next_answer(&mut self) -> ServerMessage {
         loop {
             match self.next().await {
                 Incoming::Control(message) => return message,
@@ -209,6 +214,52 @@ impl Client {
                 Incoming::Frame(frame) => panic!("expected an answer, got {frame:?}"),
             }
         }
+    }
+
+    /// Asks to add a participant to the wave's main conversation.
+    async fn add_participant(
+        &mut self,
+        wave: &str,
+        address: &str,
+        role: RoleName,
+    ) -> ServerMessage {
+        let id = self.next_id();
+        self.send(&ClientMessage::AddParticipant {
+            id,
+            wave: wave.to_owned(),
+            wavelet: ROOT_WAVELET.to_owned(),
+            address: address.to_owned(),
+            role,
+        })
+        .await;
+        self.next_answer().await
+    }
+
+    /// Asks to remove a participant from the wave's main conversation.
+    async fn remove_participant(&mut self, wave: &str, address: &str) -> ServerMessage {
+        let id = self.next_id();
+        self.send(&ClientMessage::RemoveParticipant {
+            id,
+            wave: wave.to_owned(),
+            wavelet: ROOT_WAVELET.to_owned(),
+            address: address.to_owned(),
+        })
+        .await;
+        self.next_answer().await
+    }
+
+    /// Asks to set a participant's role in the wave's main conversation.
+    async fn set_role(&mut self, wave: &str, address: &str, role: RoleName) -> ServerMessage {
+        let id = self.next_id();
+        self.send(&ClientMessage::SetRole {
+            id,
+            wave: wave.to_owned(),
+            wavelet: ROOT_WAVELET.to_owned(),
+            address: address.to_owned(),
+            role,
+        })
+        .await;
+        self.next_answer().await
     }
 
     /// The number of unread blips the server reports for a wave.
@@ -1579,4 +1630,386 @@ async fn unread_count_is_reported_and_read_state_is_private() {
         &anonymous.request_unread(&server.wave).await,
         ErrorCode::Unauthenticated
     ));
+}
+
+/// The participants an answer lists, as addresses and roles.
+fn listed(answer: &ServerMessage) -> Vec<(&str, RoleName)> {
+    match answer {
+        ServerMessage::Participants { participants, .. } => participants
+            .iter()
+            .map(|Participant { address, role }| (address.as_str(), *role))
+            .collect(),
+        other => panic!("expected the participants, got {other:?}"),
+    }
+}
+
+/// How many entries the main conversation's log holds.
+fn log_length(server: &TestServer) -> usize {
+    server
+        .store()
+        .changes_after(&server.wave, ROOT_WAVELET, 0)
+        .unwrap()
+        .len()
+}
+
+#[tokio::test]
+async fn non_participant_cannot_open_a_wave() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut ada_doc = ada.open(&server.wave).await;
+    let mut eve = Client::signed_in(&server, EVE).await;
+    let before = log_length(&server);
+
+    // Eve is not in the wave. She cannot open its main conversation, nor
+    // its private one, and is told no more than for a wave that does not
+    // exist.
+    let refused = eve.request_open(&server.wave).await;
+    assert_eq!(
+        refused,
+        ServerMessage::Error {
+            id: eve.last_id,
+            code: ErrorCode::Forbidden,
+            message: "there is no such wavelet, or you may not do this with it".to_owned(),
+            wave: Some(server.wave.clone()),
+            wavelet: Some(ROOT_WAVELET.to_owned()),
+            supported: None,
+        }
+    );
+    eve.expect_silence().await;
+    for (wave, wavelet) in [
+        (server.wave.as_str(), server.private.as_str()),
+        ("example.org/w+none", ROOT_WAVELET),
+        (server.wave.as_str(), "conv+none"),
+    ] {
+        assert_eq!(
+            refusal(&eve.request_open_wavelet(wave, wavelet).await),
+            refusal(&refused)
+        );
+    }
+    // Saying what version she holds does not help.
+    let version = ada_doc.version();
+    assert!(is_error(
+        &eve.request_open_from(&server.wave, ROOT_WAVELET, Some(&version))
+            .await,
+        ErrorCode::Forbidden
+    ));
+    // Nor can she change it, add herself to it, or hear what happens in it.
+    let mut forged = Document::from_snapshot(&ada_doc.export_snapshot().unwrap()).unwrap();
+    forged
+        .edit_blip(server.blip, 0, 0, "Eve was here. ")
+        .unwrap();
+    eve.send_update(&server.wave, forged.take_update().unwrap().unwrap())
+        .await;
+    assert!(is_error(&eve.next_control().await, ErrorCode::Forbidden));
+    assert!(is_error(
+        &eve.add_participant(&server.wave, EVE, RoleName::Full).await,
+        ErrorCode::Forbidden
+    ));
+    assert!(is_error(
+        &eve.remove_participant(&server.wave, BOB).await,
+        ErrorCode::Forbidden
+    ));
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+    eve.expect_silence().await;
+    assert_eq!(log_length(&server), before + 1);
+    server.assert_log_matches(&ada_doc);
+    // Without signing in, nothing opens either.
+    let mut anonymous = Client::connect(&server).await;
+    assert!(is_error(
+        &anonymous.request_open(&server.wave).await,
+        ErrorCode::Unauthenticated
+    ));
+
+    // Once a participant adds her, she can open it, as a participant.
+    let answer = ada.add_participant(&server.wave, EVE, RoleName::Full).await;
+    assert_eq!(
+        listed(&answer),
+        [
+            (ADA, RoleName::Full),
+            (BOB, RoleName::Full),
+            (EVE, RoleName::Full)
+        ]
+    );
+    let eve_doc = eve.open(&server.wave).await;
+    assert_eq!(eve_doc.blip(server.blip).unwrap().text, "Plan A");
+    // Being in the main conversation does not open the private one.
+    assert!(is_error(
+        &eve.request_open_wavelet(&server.wave, &server.private)
+            .await,
+        ErrorCode::Forbidden
+    ));
+}
+
+#[tokio::test]
+async fn read_only_participant_cannot_edit() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut eve = Client::signed_in(&server, EVE).await;
+    let mut ada_doc = ada.open(&server.wave).await;
+    let mut bob_doc = bob.open(&server.wave).await;
+
+    // Ada adds Eve as a read-only participant. Both steps are in the log.
+    let answer = ada
+        .add_participant(&server.wave, EVE, RoleName::ReadOnly)
+        .await;
+    assert_eq!(
+        listed(&answer),
+        [
+            (ADA, RoleName::Full),
+            (BOB, RoleName::Full),
+            (EVE, RoleName::ReadOnly)
+        ]
+    );
+    let head = server.store().head(&server.wave, ROOT_WAVELET).unwrap();
+    assert!(matches!(
+        &answer,
+        ServerMessage::Participants { seq: 5, hash, .. } if *hash == to_hex(&head.hash)
+    ));
+
+    // Eve can open the wave, is told her role, and is sent its changes.
+    let opened = eve.request_open(&server.wave).await;
+    let writer = match &opened {
+        ServerMessage::Opened {
+            role: RoleName::ReadOnly,
+            writer,
+            ..
+        } => writer.parse::<u64>().unwrap(),
+        other => panic!("unexpected answer to open: {other:?}"),
+    };
+    let mut eve_doc = match eve.next().await {
+        Incoming::Frame(frame) => Document::from_snapshot(&frame.payload).unwrap(),
+        other => panic!("expected the snapshot, got {other:?}"),
+    };
+    eve_doc.set_writer(writer).unwrap();
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    assert_eq!(ada.submit(&server.wave, &mut ada_doc).await, Some(6));
+    eve.follow_until(&mut eve_doc, server.blip, "Plan A").await;
+    bob.follow_until(&mut bob_doc, server.blip, "Plan A").await;
+
+    // Her own change is refused, under its id and naming the wavelet. It
+    // is not stored and reaches nobody.
+    let before = log_length(&server);
+    eve_doc.edit_blip(server.blip, 0, 0, "Eve's ").unwrap();
+    let update = eve_doc.take_update().unwrap().unwrap();
+    eve.send_update(&server.wave, update.clone()).await;
+    assert_eq!(
+        eve.next_control().await,
+        ServerMessage::Error {
+            id: eve.last_id,
+            code: ErrorCode::ReadOnly,
+            message: "you may read this wavelet but not change it".to_owned(),
+            wave: Some(server.wave.clone()),
+            wavelet: Some(ROOT_WAVELET.to_owned()),
+            supported: None,
+        }
+    );
+    assert_eq!(log_length(&server), before);
+    ada.expect_silence().await;
+    bob.expect_silence().await;
+    server.assert_log_matches(&ada_doc);
+    // She cannot change who takes part or what they may do, herself
+    // included.
+    for answer in [
+        eve.set_role(&server.wave, EVE, RoleName::Full).await,
+        eve.remove_participant(&server.wave, BOB).await,
+        eve.add_participant(&server.wave, "zed@elsewhere.example", RoleName::Full)
+            .await,
+    ] {
+        assert!(is_error(&answer, ErrorCode::ReadOnly), "{answer:?}");
+    }
+    assert_eq!(log_length(&server), before);
+    // Her own wavelet is still hers to change: she can record what she
+    // has read.
+    let eves = format!("user+{EVE}");
+    assert_eq!(eve.unread(&server.wave).await, 1);
+    let mut eve_own = eve.open_wavelet(&server.wave, &eves).await;
+    eve_own.mark_all_read(ROOT_WAVELET, 6).unwrap();
+    eve.submit_to(&server.wave, &eves, &mut eve_own)
+        .await
+        .unwrap();
+    assert_eq!(eve.unread(&server.wave).await, 0);
+
+    // Given full access, the same change is accepted.
+    let answer = ada.set_role(&server.wave, EVE, RoleName::Full).await;
+    assert_eq!(listed(&answer)[2], (EVE, RoleName::Full));
+    eve.send_update(&server.wave, update).await;
+    assert!(matches!(
+        eve.next_control().await,
+        ServerMessage::Submitted { logged: true, .. }
+    ));
+    ada.follow_until(&mut ada_doc, server.blip, "Eve's Plan A")
+        .await;
+    bob.follow_until(&mut bob_doc, server.blip, "Eve's Plan A")
+        .await;
+
+    // A participant made read-only while connected is refused from their
+    // next change on.
+    let answer = ada.set_role(&server.wave, BOB, RoleName::ReadOnly).await;
+    assert_eq!(listed(&answer)[1], (BOB, RoleName::ReadOnly));
+    let before = log_length(&server);
+    bob_doc.edit_blip(server.blip, 0, 0, "Bob's ").unwrap();
+    bob.send_update(&server.wave, bob_doc.take_update().unwrap().unwrap())
+        .await;
+    assert!(is_error(&bob.next_control().await, ErrorCode::ReadOnly));
+    assert_eq!(log_length(&server), before);
+    // He still reads.
+    ada_doc.edit_blip(server.blip, 0, 0, "So: ").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+    eve.follow_until(&mut eve_doc, server.blip, "So: Eve's Plan A")
+        .await;
+    match bob.next().await {
+        Incoming::Frame(frame) => assert_eq!(frame.kind, FrameKind::Update),
+        other => panic!("expected an update, got {other:?}"),
+    }
+    server.assert_log_matches(&ada_doc);
+}
+
+#[tokio::test]
+async fn removed_participant_loses_access_at_once() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let bobs = format!("user+{BOB}");
+    let mut ada_doc = ada.open(&server.wave).await;
+    let mut bob_doc = bob.open(&server.wave).await;
+    let mut bob_own = bob.open_wavelet(&server.wave, &bobs).await;
+    // A second connection of Bob's has the wave open too.
+    let mut bob_again = Client::signed_in(&server, BOB).await;
+    bob_again.open(&server.wave).await;
+
+    // While he is a participant, Bob is sent Ada's changes.
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+    bob.follow_until(&mut bob_doc, server.blip, "Plan A").await;
+    assert!(matches!(bob_again.next().await, Incoming::Frame(_)));
+
+    // Ada removes him.
+    let answer = ada.remove_participant(&server.wave, BOB).await;
+    assert_eq!(listed(&answer), [(ADA, RoleName::Full)]);
+
+    // From that moment his open connections are sent nothing more.
+    ada_doc.edit_blip(server.blip, 6, 0, "!").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+    let after_removal = ada_doc.add_blip("Not for Bob").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+    bob.expect_silence().await;
+    bob_again.expect_silence().await;
+    assert_eq!(bob_doc.blip(server.blip).unwrap().text, "Plan A");
+    assert!(bob_doc.blip(after_removal).is_err());
+
+    // What he sends is refused and not stored, on the connection that had
+    // the wave open and on a new one.
+    let before = log_length(&server);
+    bob_doc.edit_blip(server.blip, 0, 0, "Bob's ").unwrap();
+    let update = bob_doc.take_update().unwrap().unwrap();
+    bob.send_update(&server.wave, update.clone()).await;
+    assert_eq!(
+        bob.next_control().await,
+        ServerMessage::Error {
+            id: bob.last_id,
+            code: ErrorCode::Forbidden,
+            message: "there is no such wavelet, or you may not do this with it".to_owned(),
+            wave: Some(server.wave.clone()),
+            wavelet: Some(ROOT_WAVELET.to_owned()),
+            supported: None,
+        }
+    );
+    // He cannot open it again, catch up on what he missed, or put himself
+    // back.
+    assert!(is_error(
+        &bob.request_open(&server.wave).await,
+        ErrorCode::Forbidden
+    ));
+    let version = bob_doc.version();
+    assert!(is_error(
+        &bob.request_open_from(&server.wave, ROOT_WAVELET, Some(&version))
+            .await,
+        ErrorCode::Forbidden
+    ));
+    assert!(is_error(
+        &bob.add_participant(&server.wave, BOB, RoleName::Full).await,
+        ErrorCode::Forbidden
+    ));
+    let mut fresh = Client::signed_in(&server, BOB).await;
+    assert!(is_error(
+        &fresh.request_open(&server.wave).await,
+        ErrorCode::Forbidden
+    ));
+    fresh.send_update(&server.wave, update).await;
+    assert!(is_error(&fresh.next_control().await, ErrorCode::Forbidden));
+    // No longer in any conversation of the wave, he has lost his own
+    // wavelet in it and his unread count too.
+    bob_own.mark_all_read(ROOT_WAVELET, 9).unwrap();
+    bob.send_update_to(&server.wave, &bobs, bob_own.take_update().unwrap().unwrap())
+        .await;
+    assert!(is_error(&bob.next_control().await, ErrorCode::Forbidden));
+    assert!(is_error(
+        &bob.request_unread(&server.wave).await,
+        ErrorCode::Forbidden
+    ));
+    assert_eq!(log_length(&server), before);
+    bob.expect_silence().await;
+    server.assert_log_matches(&ada_doc);
+
+    // The removal is in the log, by Ada, and the log still says who was
+    // there before it.
+    {
+        let store = server.store();
+        let log = store.changes_after(&server.wave, ROOT_WAVELET, 0).unwrap();
+        let removal = log
+            .iter()
+            .find(|change| change.kind == toskr_store::KIND_REMOVE_PARTICIPANT)
+            .unwrap();
+        assert_eq!(removal.author.as_deref(), Some(ADA));
+        assert_eq!(removal.bytes.as_deref(), Some(BOB.as_bytes()));
+        assert_eq!(
+            store
+                .participants_at(&server.wave, ROOT_WAVELET, removal.seq - 1)
+                .unwrap(),
+            [ADA, BOB]
+        );
+        assert_eq!(
+            store.participants(&server.wave, ROOT_WAVELET).unwrap(),
+            [ADA]
+        );
+        store.verify_log(&server.wave, ROOT_WAVELET).unwrap();
+    }
+
+    // Added back, he opens the wave again and is sent its changes again.
+    ada.add_participant(&server.wave, BOB, RoleName::Full).await;
+    let mut bob_doc = bob.open(&server.wave).await;
+    assert_eq!(bob_doc.blip(after_removal).unwrap().text, "Not for Bob");
+    ada_doc.edit_blip(server.blip, 0, 0, "The ").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+    bob.follow_until(&mut bob_doc, server.blip, "The Plan A!")
+        .await;
+
+    // A removal made straight in the store, not through this server's
+    // connections, counts as well: the next change does not reach him.
+    assert!(
+        server
+            .store()
+            .remove_participant(&server.wave, ROOT_WAVELET, BOB, None)
+            .unwrap()
+    );
+    ada_doc.edit_blip(server.blip, 0, 0, "Now: ").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+    bob.expect_silence().await;
+    bob_doc.edit_blip(server.blip, 0, 0, "x").unwrap();
+    bob.send_update(&server.wave, bob_doc.take_update().unwrap().unwrap())
+        .await;
+    assert!(is_error(&bob.next_control().await, ErrorCode::Forbidden));
+    server.assert_log_matches(&ada_doc);
+
+    // A participant can also leave.
+    ada.add_participant(&server.wave, EVE, RoleName::Full).await;
+    let mut eve = Client::signed_in(&server, EVE).await;
+    eve.open(&server.wave).await;
+    let answer = eve.remove_participant(&server.wave, EVE).await;
+    assert_eq!(listed(&answer), [(ADA, RoleName::Full)]);
+    ada_doc.edit_blip(server.blip, 0, 0, "Alone: ").unwrap();
+    ada.submit(&server.wave, &mut ada_doc).await.unwrap();
+    eve.expect_silence().await;
 }

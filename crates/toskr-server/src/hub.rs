@@ -18,7 +18,7 @@ use std::thread;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
-use toskr_store::{Head, Store, USER_DATA_PREFIX};
+use toskr_store::{Head, Role, Store, StoreError, USER_DATA_PREFIX};
 use toskr_wave::{Wave, WaveError, Wavelet};
 
 use crate::protocol::{Frame, FrameKind, Position};
@@ -38,6 +38,10 @@ pub(crate) enum Refusal {
     Rejected,
     /// The version sent with `open` is not a document version.
     BadVersion,
+    /// The address given is not an address.
+    BadAddress,
+    /// The participant may read the wavelet but not change it.
+    ReadOnly,
     /// The update holds changes under a writer id that is not the sender's.
     UnownedWriter,
     /// The update builds on changes the wavelet does not have. Carries the
@@ -51,6 +55,8 @@ impl From<WaveError> for Refusal {
     fn from(err: WaveError) -> Self {
         match err {
             WaveError::NotParticipant(_) => Self::Forbidden,
+            WaveError::ReadOnly(_) => Self::ReadOnly,
+            WaveError::Store(StoreError::InvalidAddress(_)) => Self::BadAddress,
             WaveError::Document(_) | WaveError::Forged(_) => Self::Rejected,
             WaveError::UnownedWriter { .. } => Self::UnownedWriter,
             WaveError::MissingDependencies { have } => Self::Missing(have),
@@ -70,6 +76,8 @@ pub(crate) struct WaveletName {
 /// the client level with it, the writer id issued to the connection, and
 /// who owns each writer id that has changed the document.
 pub(crate) struct Opened {
+    /// What the participant may do in the wavelet.
+    pub role: Role,
     pub head: Head,
     pub catch_up: CaughtUp,
     pub writer: u64,
@@ -84,6 +92,19 @@ pub(crate) enum CaughtUp {
     Update(Vec<u8>),
     /// The client's copy lacks nothing.
     Nothing,
+}
+
+/// A change to who takes part in a wavelet.
+pub(crate) enum MembershipChange {
+    Add { address: String, role: Role },
+    Remove { address: String },
+    SetRole { address: String, role: Role },
+}
+
+/// A wavelet's participants after a change, and where its log stands.
+pub(crate) struct Members {
+    pub head: Head,
+    pub participants: Vec<(String, Role)>,
 }
 
 /// The result of an accepted update: whether it was logged, and the log
@@ -118,6 +139,12 @@ enum Command {
         address: String,
         wave: String,
         reply: oneshot::Sender<Result<u64, Refusal>>,
+    },
+    Membership {
+        address: String,
+        name: WaveletName,
+        change: MembershipChange,
+        reply: oneshot::Sender<Result<Members, Refusal>>,
     },
     Close {
         conn: ConnId,
@@ -214,6 +241,23 @@ impl Hub {
         answer.await.unwrap_or_else(|_| Err(stopped()))
     }
 
+    /// Changes who takes part in a wavelet, on behalf of `address`.
+    pub(crate) async fn membership(
+        &self,
+        address: String,
+        name: WaveletName,
+        change: MembershipChange,
+    ) -> Result<Members, Refusal> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Membership {
+            address,
+            name,
+            change,
+            reply,
+        });
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
     /// Ends a connection's subscriptions.
     pub(crate) fn close(&self, conn: ConnId) {
         self.send(Command::Close { conn });
@@ -243,6 +287,8 @@ struct OpenWavelet<'s> {
 /// A connection that has a wavelet open.
 struct Subscriber {
     conn: ConnId,
+    /// The participant the connection is signed in as.
+    address: String,
     updates: Updates,
     /// The writer id issued to the connection for this wavelet.
     writer: u64,
@@ -286,7 +332,14 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
                 bytes,
                 reply,
             } => {
-                let _ = reply.send(submit(&mut open_wavelets, conn, &address, &name, &bytes));
+                let _ = reply.send(submit(
+                    store,
+                    &mut open_wavelets,
+                    conn,
+                    &address,
+                    &name,
+                    &bytes,
+                ));
             }
             Command::Unread {
                 address,
@@ -294,6 +347,20 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
                 reply,
             } => {
                 let _ = reply.send(unread(store, &address, &wave));
+            }
+            Command::Membership {
+                address,
+                name,
+                change,
+                reply,
+            } => {
+                let _ = reply.send(membership(
+                    store,
+                    &mut open_wavelets,
+                    &address,
+                    &name,
+                    change,
+                ));
             }
             Command::Close { conn } => {
                 open_wavelets.retain(|_, open| {
@@ -328,6 +395,77 @@ fn unread(store: &Store, address: &str, wave: &str) -> Result<u64, Refusal> {
         return Err(Refusal::Forbidden);
     }
     Ok(Wave::open(store, wave)?.unread_count(address)?)
+}
+
+/// Drops the subscribers of an open wavelet who may no longer read it:
+/// those who have been removed from it, or, for a participant's own
+/// wavelet, who no longer take part in the wave. The store is asked, so a
+/// removal counts however it was made.
+fn prune(store: &Store, name: &WaveletName, open: &mut OpenWavelet<'_>) {
+    open.subscribers
+        .retain(|subscriber| may_open(store, &subscriber.address, name).unwrap_or(false));
+}
+
+/// Changes who takes part in a conversation, and drops at once the
+/// subscriptions of anyone the change shuts out.
+fn membership<'s>(
+    store: &'s Store,
+    open_wavelets: &mut OpenWavelets<'s>,
+    address: &str,
+    name: &WaveletName,
+    change: MembershipChange,
+) -> Result<Members, Refusal> {
+    // A participant's own wavelet has one participant, for good. Anything
+    // else the caller cannot open is refused without saying whether it
+    // exists.
+    if name.wavelet.starts_with(USER_DATA_PREFIX) || !may_open(store, address, name)? {
+        return Err(Refusal::Forbidden);
+    }
+    // Through the open wavelet if there is one, so that it stays level
+    // with its log.
+    let mut unopened;
+    let wavelet = match open_wavelets.get_mut(name) {
+        Some(open) => &mut open.wavelet,
+        None => {
+            unopened = Wavelet::open(store, &name.wave, &name.wavelet)?;
+            &mut unopened
+        }
+    };
+    match change {
+        MembershipChange::Add {
+            address: added,
+            role,
+        } => {
+            // Someone already there keeps the role they have.
+            if wavelet.add_participant(address, &added)? && role != Role::Full {
+                wavelet.set_role(address, &added, role)?;
+            }
+        }
+        MembershipChange::Remove { address: removed } => {
+            wavelet.remove_participant(address, &removed)?;
+        }
+        MembershipChange::SetRole {
+            address: changed,
+            role,
+        } => {
+            wavelet.set_role(address, &changed, role)?;
+        }
+    }
+    let members = Members {
+        head: wavelet.head()?,
+        participants: wavelet.roles()?,
+    };
+    // Someone removed from this conversation may also have stopped taking
+    // part in the wave, which closes their own wavelet to them.
+    for (open_name, open) in open_wavelets.iter_mut() {
+        if open_name.wave == name.wave
+            && (open_name == name || open_name.wavelet.starts_with(USER_DATA_PREFIX))
+        {
+            prune(store, open_name, open);
+        }
+    }
+    open_wavelets.retain(|_, open| !open.subscribers.is_empty());
+    Ok(members)
 }
 
 fn may_open(store: &Store, address: &str, name: &WaveletName) -> Result<bool, Refusal> {
@@ -392,6 +530,8 @@ fn open<'s>(
             },
         };
         Ok(Opened {
+            // A participant's own wavelet is theirs to change.
+            role: open.wavelet.role(address)?.unwrap_or(Role::ReadOnly),
             head: open.wavelet.head()?,
             catch_up,
             writer,
@@ -412,6 +552,7 @@ fn open<'s>(
         .retain(|subscriber| subscriber.conn != conn);
     open.subscribers.push(Subscriber {
         conn,
+        address: address.to_owned(),
         updates,
         writer: opened.writer,
     });
@@ -419,6 +560,7 @@ fn open<'s>(
 }
 
 fn submit(
+    store: &Store,
     open_wavelets: &mut OpenWavelets<'_>,
     conn: ConnId,
     address: &str,
@@ -427,6 +569,11 @@ fn submit(
 ) -> Result<Submitted, Refusal> {
     // A connection may only write to a wavelet it has opened, which is also
     // what makes sure it was allowed to.
+    // Whoever has been shut out since they opened the wavelet is dropped
+    // before anything is accepted from them or passed on to them.
+    if let Some(open) = open_wavelets.get_mut(name) {
+        prune(store, name, open);
+    }
     let open = open_wavelets
         .get_mut(name)
         .filter(|open| {

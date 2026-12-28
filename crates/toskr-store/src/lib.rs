@@ -24,7 +24,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// The longest name a local account can have, in bytes. This is also the
 /// limit on the part of an email address before the `@`.
@@ -342,6 +342,44 @@ PRAGMA user_version = 9;
 COMMIT;
 ";
 
+/// Version 10: each participant has a role. Everyone already there keeps
+/// full access.
+const SCHEMA_V10: &str = "
+BEGIN;
+ALTER TABLE wavelet_participant
+    ADD COLUMN role TEXT NOT NULL DEFAULT 'full' CHECK (role IN ('full', 'read-only'));
+PRAGMA user_version = 10;
+COMMIT;
+";
+
+/// What a participant may do in a wavelet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Read the wavelet, change it, and change who takes part.
+    Full,
+    /// Read the wavelet only.
+    ReadOnly,
+}
+
+impl Role {
+    /// The role's name, as it is stored and sent.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::ReadOnly => "read-only",
+        }
+    }
+
+    /// The role with this name, if there is one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "full" => Some(Self::Full),
+            "read-only" => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
+}
+
 /// A SHA-256 hash.
 pub type Hash = [u8; 32];
 
@@ -353,6 +391,16 @@ pub const KIND_UPDATE: &str = "update";
 /// address in UTF-8, as [`MEMBERSHIP_ENGINE`] encoding
 /// [`MEMBERSHIP_ENCODING`].
 pub const KIND_ADD_PARTICIPANT: &str = "add-participant";
+
+/// The kind of a log entry that removes a participant from the wavelet. Its
+/// author is whoever removed them, and its bytes are the participant's
+/// address in UTF-8.
+pub const KIND_REMOVE_PARTICIPANT: &str = "remove-participant";
+
+/// The kind of a log entry that sets a participant's role. Its author is
+/// whoever set it, and its bytes are the role's name, a space, and the
+/// participant's address, in UTF-8.
+pub const KIND_SET_PARTICIPANT_ROLE: &str = "set-participant-role";
 
 /// The engine and encoding version recorded for membership entries, which
 /// this server writes itself.
@@ -858,6 +906,9 @@ impl Store {
             if found < 9 {
                 conn.execute_batch(SCHEMA_V9)?;
             }
+            if found < 10 {
+                conn.execute_batch(SCHEMA_V10)?;
+            }
             let broken: Option<String> = conn
                 .query_row(
                     "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
@@ -1196,7 +1247,141 @@ impl Store {
         self.require_wavelet(wave_id, wavelet_id)?;
         Ok(participants_from_log(&self.conn, wave_id, wavelet_id, seq)?
             .into_iter()
-            .map(|(address, _, _)| address)
+            .map(|member| member.address)
+            .collect())
+    }
+
+    /// Removes a participant from a wavelet, on behalf of `by` if someone
+    /// asked for it. Returns whether the address was a participant. The
+    /// removal is an entry in the wavelet's change log, of kind
+    /// [`KIND_REMOVE_PARTICIPANT`].
+    pub fn remove_participant(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        address: &str,
+        by: Option<&str>,
+    ) -> Result<bool> {
+        let address = normalize_address(address)?;
+        let by = by.map(normalize_address).transpose()?;
+        self.require_wavelet(wave_id, wavelet_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM wavelet_participant
+             WHERE wave_id = ?1 AND wavelet_id = ?2 AND address = ?3",
+            params![wave_id, wavelet_id, address],
+        )?;
+        if removed == 0 {
+            return Ok(false);
+        }
+        append_entry(
+            &tx,
+            wave_id,
+            wavelet_id,
+            &Entry {
+                kind: KIND_REMOVE_PARTICIPANT,
+                author: by.as_deref(),
+                origin: &self.domain,
+                engine: MEMBERSHIP_ENGINE,
+                encoding: MEMBERSHIP_ENCODING,
+                recorded_at: now(),
+                bytes: address.as_bytes(),
+            },
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Sets a participant's role in a wavelet, on behalf of `by` if someone
+    /// asked for it. Returns whether anything changed: nothing does if the
+    /// address is not a participant or already has the role. The change is
+    /// an entry in the wavelet's change log, of kind
+    /// [`KIND_SET_PARTICIPANT_ROLE`].
+    pub fn set_participant_role(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        address: &str,
+        role: Role,
+        by: Option<&str>,
+    ) -> Result<bool> {
+        let address = normalize_address(address)?;
+        let by = by.map(normalize_address).transpose()?;
+        self.require_wavelet(wave_id, wavelet_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE wavelet_participant SET role = ?4
+             WHERE wave_id = ?1 AND wavelet_id = ?2 AND address = ?3 AND role <> ?4",
+            params![wave_id, wavelet_id, address, role.as_str()],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        append_entry(
+            &tx,
+            wave_id,
+            wavelet_id,
+            &Entry {
+                kind: KIND_SET_PARTICIPANT_ROLE,
+                author: by.as_deref(),
+                origin: &self.domain,
+                engine: MEMBERSHIP_ENGINE,
+                encoding: MEMBERSHIP_ENCODING,
+                recorded_at: now(),
+                bytes: format!("{} {address}", role.as_str()).as_bytes(),
+            },
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// A participant's role in a wavelet, or `None` if the address is not a
+    /// participant. A wave or wavelet that does not exist has none.
+    pub fn participant_role(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        address: &str,
+    ) -> Result<Option<Role>> {
+        let address = normalize_address(address)?;
+        let role: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT role FROM wavelet_participant
+                 WHERE wave_id = ?1 AND wavelet_id = ?2 AND address = ?3",
+                params![wave_id, wavelet_id, address],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(role.as_deref().and_then(Role::from_name))
+    }
+
+    /// A wavelet's participants with their roles, in the order they were
+    /// added.
+    pub fn participant_roles(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+    ) -> Result<Vec<(String, Role)>> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        Ok(read_participants(&self.conn, wave_id, wavelet_id)?
+            .into_iter()
+            .map(|member| (member.address, member.role))
+            .collect())
+    }
+
+    /// A wavelet's participants with their roles as they were when its log
+    /// stood at position `seq`, worked out from the log alone.
+    pub fn participant_roles_at(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        seq: u64,
+    ) -> Result<Vec<(String, Role)>> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        Ok(participants_from_log(&self.conn, wave_id, wavelet_id, seq)?
+            .into_iter()
+            .map(|member| (member.address, member.role))
             .collect())
     }
 
@@ -1206,28 +1391,26 @@ impl Store {
         self.require_wavelet(wave_id, wavelet_id)?;
         let tx = self.conn.unchecked_transaction()?;
         let from_log = participants_from_log(&tx, wave_id, wavelet_id, u64::MAX >> 1)?;
-        let kept: Vec<(String, u64, i64)> = {
-            let mut query = tx.prepare(
-                "SELECT address, seq, added_at FROM wavelet_participant
-                 WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY seq",
-            )?;
-            let rows = query.query_map(params![wave_id, wavelet_id], |row| {
-                Ok((row.get(0)?, seq_from_sql(row.get(1)?), row.get(2)?))
-            })?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        if kept == from_log {
+        if read_participants(&tx, wave_id, wavelet_id)? == from_log {
             return Ok(true);
         }
         tx.execute(
             "DELETE FROM wavelet_participant WHERE wave_id = ?1 AND wavelet_id = ?2",
             params![wave_id, wavelet_id],
         )?;
-        for (address, seq, at) in &from_log {
+        for member in &from_log {
             tx.execute(
-                "INSERT INTO wavelet_participant (wave_id, wavelet_id, address, seq, added_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![wave_id, wavelet_id, address, seq_to_sql(*seq), at],
+                "INSERT INTO wavelet_participant
+                     (wave_id, wavelet_id, address, seq, added_at, role)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    wave_id,
+                    wavelet_id,
+                    member.address,
+                    seq_to_sql(member.seq),
+                    member.added_at,
+                    member.role.as_str()
+                ],
             )?;
         }
         tx.commit()?;
@@ -1781,37 +1964,91 @@ fn append_participant(
     Ok(seq)
 }
 
+/// One participant of a wavelet: who, what they may do, and the position
+/// and time of the log entry that added them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Member {
+    address: String,
+    seq: u64,
+    added_at: i64,
+    role: Role,
+}
+
+/// The participants a wavelet is recorded as having now, in the order they
+/// were added.
+fn read_participants(conn: &Connection, wave_id: &str, wavelet_id: &str) -> Result<Vec<Member>> {
+    let mut query = conn.prepare(
+        "SELECT address, seq, added_at, role FROM wavelet_participant
+         WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY seq",
+    )?;
+    let rows = query.query_map(params![wave_id, wavelet_id], |row| {
+        let role: String = row.get(3)?;
+        Ok(Member {
+            address: row.get(0)?,
+            seq: seq_from_sql(row.get(1)?),
+            added_at: row.get(2)?,
+            // The table allows only these two names.
+            role: Role::from_name(&role).unwrap_or(Role::ReadOnly),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The participants a wavelet's log gives it up to and including position
-/// `upto`, in the order they were added, read from `conn`.
+/// `upto`, in the order they were added, read from `conn`: every addition,
+/// removal and change of role in the log, taken in order.
 fn participants_from_log(
     conn: &Connection,
     wave_id: &str,
     wavelet_id: &str,
     upto: u64,
-) -> Result<Vec<(String, u64, i64)>> {
+) -> Result<Vec<Member>> {
     let mut query = conn.prepare(
-        "SELECT seq, bytes, recorded_at FROM wavelet_change
-         WHERE wave_id = ?1 AND wavelet_id = ?2 AND seq <= ?3 AND kind = ?4 ORDER BY seq",
+        "SELECT seq, kind, bytes, recorded_at FROM wavelet_change
+         WHERE wave_id = ?1 AND wavelet_id = ?2 AND seq <= ?3 AND kind IN (?4, ?5, ?6)
+         ORDER BY seq",
     )?;
     let mut rows = query.query(params![
         wave_id,
         wavelet_id,
         seq_to_sql(upto),
-        KIND_ADD_PARTICIPANT
+        KIND_ADD_PARTICIPANT,
+        KIND_REMOVE_PARTICIPANT,
+        KIND_SET_PARTICIPANT_ROLE
     ])?;
-    let mut participants: Vec<(String, u64, i64)> = Vec::new();
+    let mut participants: Vec<Member> = Vec::new();
     while let Some(row) = rows.next()? {
         let seq = seq_from_sql(row.get(0)?);
-        let bytes: Option<Vec<u8>> = row.get(1)?;
+        let kind: String = row.get(1)?;
+        let bytes: Option<Vec<u8>> = row.get(2)?;
         let gone = || {
             StoreError::Inconsistent(format!(
                 "membership entry {seq} of {wave_id} {wavelet_id} cannot be read"
             ))
         };
-        let address = String::from_utf8(bytes.ok_or_else(gone)?).map_err(|_| gone())?;
-        // An address is added once. A second entry for it changes nothing.
-        if !participants.iter().any(|(known, _, _)| *known == address) {
-            participants.push((address, seq, row.get(2)?));
+        let text = String::from_utf8(bytes.ok_or_else(gone)?).map_err(|_| gone())?;
+        if kind == KIND_ADD_PARTICIPANT {
+            // An address is added once. A second entry for someone who is
+            // there changes nothing.
+            if !participants.iter().any(|member| member.address == text) {
+                participants.push(Member {
+                    address: text,
+                    seq,
+                    added_at: row.get(3)?,
+                    role: Role::Full,
+                });
+            }
+        } else if kind == KIND_REMOVE_PARTICIPANT {
+            participants.retain(|member| member.address != text);
+        } else {
+            let (role, address) = text.split_once(' ').ok_or_else(gone)?;
+            let role = Role::from_name(role).ok_or_else(gone)?;
+            if let Some(member) = participants
+                .iter_mut()
+                .find(|member| member.address == address)
+            {
+                member.role = role;
+            }
         }
     }
     Ok(participants)
@@ -3498,7 +3735,7 @@ mod tests {
             .execute_batch(
                 "DELETE FROM wavelet_participant WHERE address = 'bob@example.org';
                  INSERT INTO wavelet_participant
-                     SELECT wave_id, id, 'eve@example.org', 9, 9 FROM wavelet;",
+                     SELECT wave_id, id, 'eve@example.org', 9, 9, 'full' FROM wavelet;",
             )
             .unwrap();
         assert_eq!(
@@ -3687,5 +3924,187 @@ mod tests {
             store.item_changes(&w, "conv+none"),
             Err(StoreError::UnknownWavelet { .. })
         ));
+    }
+
+    #[test]
+    fn membership_entries_remove_participants_and_set_roles() {
+        let store = store_with_account();
+        let w = store.create_wave("Plan", "ada@example.org").unwrap().id;
+        let (ada, bob, zed) = (
+            "ada@example.org",
+            "bob@example.org",
+            "zed@elsewhere.example",
+        );
+        let roles = |seq: Option<u64>| -> Vec<(String, &'static str)> {
+            let members = match seq {
+                Some(seq) => store.participant_roles_at(&w, ROOT_WAVELET, seq).unwrap(),
+                None => store.participant_roles(&w, ROOT_WAVELET).unwrap(),
+            };
+            members
+                .into_iter()
+                .map(|(address, role)| (address, role.as_str()))
+                .collect()
+        };
+        let member = |address: &str, role: &'static str| (address.to_owned(), role);
+
+        store
+            .add_participant(&w, ROOT_WAVELET, ada, Some(ada))
+            .unwrap(); // 1
+        store
+            .add_participant(&w, ROOT_WAVELET, bob, Some(ada))
+            .unwrap(); // 2
+        store
+            .add_participant(&w, ROOT_WAVELET, zed, Some(bob))
+            .unwrap(); // 3
+        // Everyone starts with full access. Zed is made read-only.
+        assert!(
+            store
+                .set_participant_role(
+                    &w,
+                    ROOT_WAVELET,
+                    " ZED@elsewhere.example ",
+                    Role::ReadOnly,
+                    Some(ada)
+                )
+                .unwrap()
+        ); // 4
+        assert!(
+            !store
+                .set_participant_role(&w, ROOT_WAVELET, zed, Role::ReadOnly, Some(ada))
+                .unwrap()
+        );
+        assert_eq!(
+            store.participant_role(&w, ROOT_WAVELET, zed).unwrap(),
+            Some(Role::ReadOnly)
+        );
+        assert_eq!(
+            store.participant_role(&w, ROOT_WAVELET, bob).unwrap(),
+            Some(Role::Full)
+        );
+        // Bob is removed, by Ada.
+        assert!(
+            store
+                .remove_participant(&w, ROOT_WAVELET, "Bob@example.org", Some(ada))
+                .unwrap()
+        ); // 5
+        assert!(
+            !store
+                .remove_participant(&w, ROOT_WAVELET, bob, Some(ada))
+                .unwrap()
+        );
+        assert!(!store.is_participant(&w, ROOT_WAVELET, bob).unwrap());
+        assert!(!store.takes_part(&w, bob).unwrap());
+        assert_eq!(store.waves_of(bob).unwrap().len(), 0);
+        assert_eq!(store.participant_role(&w, ROOT_WAVELET, bob).unwrap(), None);
+        // Someone who is not there has no role to set.
+        assert!(
+            !store
+                .set_participant_role(&w, ROOT_WAVELET, bob, Role::ReadOnly, Some(ada))
+                .unwrap()
+        );
+        // Zed is given full access again, and Bob comes back, at the end.
+        store
+            .set_participant_role(&w, ROOT_WAVELET, zed, Role::Full, Some(ada))
+            .unwrap(); // 6
+        store
+            .add_participant(&w, ROOT_WAVELET, bob, Some(zed))
+            .unwrap(); // 7
+
+        // Each of those is a typed entry in the one chain.
+        let some = |address: &str| Some(address.to_owned());
+        assert_eq!(
+            entries(&store, &w, ROOT_WAVELET)[3..],
+            [
+                (
+                    4,
+                    KIND_SET_PARTICIPANT_ROLE.to_owned(),
+                    some(ada),
+                    format!("read-only {zed}")
+                ),
+                (
+                    5,
+                    KIND_REMOVE_PARTICIPANT.to_owned(),
+                    some(ada),
+                    bob.to_owned()
+                ),
+                (
+                    6,
+                    KIND_SET_PARTICIPANT_ROLE.to_owned(),
+                    some(ada),
+                    format!("full {zed}")
+                ),
+                (
+                    7,
+                    KIND_ADD_PARTICIPANT.to_owned(),
+                    some(zed),
+                    bob.to_owned()
+                ),
+            ]
+        );
+        assert_eq!(store.verify_log(&w, ROOT_WAVELET).unwrap().head.seq, 7);
+
+        // The list and roles at every position come from the log.
+        assert_eq!(
+            roles(Some(3)),
+            [
+                member(ada, "full"),
+                member(bob, "full"),
+                member(zed, "full")
+            ]
+        );
+        assert_eq!(
+            roles(Some(4)),
+            [
+                member(ada, "full"),
+                member(bob, "full"),
+                member(zed, "read-only")
+            ]
+        );
+        assert_eq!(
+            roles(Some(5)),
+            [member(ada, "full"), member(zed, "read-only")]
+        );
+        assert_eq!(roles(Some(6)), [member(ada, "full"), member(zed, "full")]);
+        let now = [
+            member(ada, "full"),
+            member(zed, "full"),
+            member(bob, "full"),
+        ];
+        assert_eq!(roles(Some(7)), now);
+        assert_eq!(roles(None), now);
+        assert_eq!(
+            store.participants(&w, ROOT_WAVELET).unwrap(),
+            [ada, zed, bob]
+        );
+        assert_eq!(
+            store.participants_at(&w, ROOT_WAVELET, 5).unwrap(),
+            [ada, zed]
+        );
+
+        // The kept list is the log's: lose it and it comes back the same.
+        assert!(store.rebuild_participants(&w, ROOT_WAVELET).unwrap());
+        store
+            .conn
+            .execute_batch(
+                "UPDATE wavelet_participant SET role = 'read-only';
+                 DELETE FROM wavelet_participant WHERE address = 'zed@elsewhere.example';",
+            )
+            .unwrap();
+        assert!(!store.rebuild_participants(&w, ROOT_WAVELET).unwrap());
+        assert_eq!(roles(None), now);
+        // These entries cannot be written as if they were updates.
+        for kind in [KIND_REMOVE_PARTICIPANT, KIND_SET_PARTICIPANT_ROLE] {
+            assert!(matches!(
+                store.append_change(
+                    &w,
+                    ROOT_WAVELET,
+                    &NewChange {
+                        kind,
+                        ..update(b"ada@example.org", Some(bob))
+                    }
+                ),
+                Err(StoreError::InvalidKind(_))
+            ));
+        }
     }
 }

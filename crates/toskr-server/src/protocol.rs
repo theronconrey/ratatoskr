@@ -62,6 +62,23 @@
 //! The client answers with one update holding everything since that version.
 //! The server keeps nothing from the refused update.
 //!
+//! # Access
+//!
+//! Only a participant of a wavelet can open it. To anyone else it is
+//! refused with `forbidden`, as a wavelet that does not exist is. A
+//! participant has a role: `full`, or `read-only`, which lets them open the
+//! wavelet and be sent its changes and nothing more. A change from a
+//! read-only participant is refused with `read-only` and not kept.
+//!
+//! A participant with full access changes who takes part with
+//! `add-participant`, `remove-participant` and `set-role`, each answered
+//! with `participants`. Each change is an entry in the wavelet's change
+//! log. A removed participant loses access at once: their connections stop
+//! being sent the wavelet's changes, and anything they send for it is
+//! refused with `forbidden`. A change of role counts from the next thing
+//! the participant sends. The server asks its store on every change, so a
+//! removal made by other means counts as well.
+//!
 //! # Read state
 //!
 //! What a participant has read is theirs alone. It is kept in their own
@@ -136,6 +153,52 @@ pub enum ClientMessage {
     /// Ask how many blips of a wave are unread for the signed-in
     /// participant.
     Unread { id: u32, wave: String },
+    /// Add a participant to a wavelet. Without `role`, with full access.
+    /// Someone who is already a participant keeps the role they have.
+    AddParticipant {
+        id: u32,
+        wave: String,
+        #[serde(default = "root_wavelet")]
+        wavelet: String,
+        address: String,
+        #[serde(default)]
+        role: RoleName,
+    },
+    /// Remove a participant from a wavelet.
+    RemoveParticipant {
+        id: u32,
+        wave: String,
+        #[serde(default = "root_wavelet")]
+        wavelet: String,
+        address: String,
+    },
+    /// Set what a participant may do in a wavelet.
+    SetRole {
+        id: u32,
+        wave: String,
+        #[serde(default = "root_wavelet")]
+        wavelet: String,
+        address: String,
+        role: RoleName,
+    },
+}
+
+/// What a participant may do in a wavelet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoleName {
+    /// Read the wavelet, change it, and change who takes part.
+    #[default]
+    Full,
+    /// Read the wavelet only.
+    ReadOnly,
+}
+
+/// A participant of a wavelet and what they may do.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Participant {
+    pub address: String,
+    pub role: RoleName,
 }
 
 /// How the frame that follows `opened` brings the client level.
@@ -166,10 +229,13 @@ pub enum ServerMessage {
     /// in decimal. It is a string because it can be larger than a JSON
     /// reader's exact integers. `writers` maps each writer id that has
     /// changed the document so far to the address it was issued to.
+    ///
+    /// `role` is what this participant may do in the wavelet.
     Opened {
         id: u32,
         wave: String,
         wavelet: String,
+        role: RoleName,
         seq: u64,
         hash: String,
         catch_up: CatchUp,
@@ -201,6 +267,18 @@ pub enum ServerMessage {
     /// How many blips of the wave are unread for the signed-in participant,
     /// over the conversations they take part in.
     Unread { id: u32, wave: String, count: u64 },
+    /// The answer to `add-participant`, `remove-participant` and
+    /// `set-role`: the wavelet's participants as they now stand, in the
+    /// order they were added, and the log position and hash after the
+    /// change. A request that changed nothing gets the same answer.
+    Participants {
+        id: u32,
+        wave: String,
+        wavelet: String,
+        seq: u64,
+        hash: String,
+        participants: Vec<Participant>,
+    },
     /// The request with this id was refused. `wave` and `wavelet` are given
     /// when the request was about a wavelet. `supported` lists the protocol
     /// versions the server speaks, when the refusal is about the version.
@@ -266,6 +344,9 @@ pub enum ErrorCode {
     TooLarge,
     /// The update is not one the document engine accepts.
     Rejected,
+    /// The participant may read the wavelet but not change it or who takes
+    /// part in it.
+    ReadOnly,
     /// The update holds changes made under a writer id that was not issued
     /// to the sender.
     UnownedWriter,
