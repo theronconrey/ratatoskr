@@ -23,10 +23,19 @@
 //! that wavelet. A client submits its own changes as update frames and gets
 //! `submitted` back for each.
 //!
+//! `opened` carries a writer id, issued to this participant for this wavelet
+//! and this connection. The client must make its changes to the wavelet's
+//! document under that id. An update bringing changes made under any id the
+//! participant was not issued is refused with `unowned-writer`. A blip's
+//! author is whoever was issued the writer id it was created under, so
+//! nothing a client writes into a document can name someone else as author.
+//!
 //! An update that builds on changes the server does not have is refused with
 //! `missing-dependencies`, which carries the server's version of the wave.
 //! The client answers with one update holding everything since that version.
 //! The server keeps nothing from the refused update.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -54,10 +63,17 @@ pub enum ServerMessage {
     Authenticated { address: String },
     /// The wavelet is open. Its snapshot frame follows; `seq` is the position
     /// in the wavelet's change log that the snapshot stands at.
+    ///
+    /// `writer` is the writer id issued to this connection for the wavelet,
+    /// in decimal. It is a string because it can be larger than a JSON
+    /// reader's exact integers. `writers` maps each writer id that has
+    /// changed the document so far to the address it was issued to.
     Opened {
         wave: String,
         wavelet: String,
         seq: u64,
+        writer: String,
+        writers: BTreeMap<String, String>,
     },
     /// An update frame was applied. `seq` is its position in the change log,
     /// or absent if the update held nothing the server did not already have.
@@ -120,6 +136,9 @@ pub enum ErrorCode {
     BadRequest,
     /// The update is not one the document engine accepts.
     Rejected,
+    /// The update holds changes made under a writer id that was not issued
+    /// to the sender.
+    UnownedWriter,
     /// The server failed.
     Internal,
 }

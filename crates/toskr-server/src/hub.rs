@@ -36,6 +36,8 @@ pub(crate) enum Refusal {
     Forbidden,
     /// The update is not one the document engine accepts.
     Rejected,
+    /// The update holds changes under a writer id that is not the sender's.
+    UnownedWriter,
     /// The update builds on changes the wavelet does not have. Carries the
     /// wavelet's version, so the client can send everything since then.
     Missing(Vec<u8>),
@@ -47,7 +49,8 @@ impl From<WaveError> for Refusal {
     fn from(err: WaveError) -> Self {
         match err {
             WaveError::NotParticipant(_) => Self::Forbidden,
-            WaveError::Document(_) => Self::Rejected,
+            WaveError::Document(_) | WaveError::Forged(_) => Self::Rejected,
+            WaveError::UnownedWriter { .. } => Self::UnownedWriter,
             WaveError::MissingDependencies { have } => Self::Missing(have),
             other => Self::Internal(other.to_string()),
         }
@@ -61,10 +64,14 @@ pub(crate) struct WaveletName {
     pub wavelet: String,
 }
 
-/// A wavelet's state when it was opened: its log position and a snapshot.
+/// A wavelet's state when it was opened: its log position and a snapshot,
+/// the writer id issued to the connection, and who owns each writer id that
+/// has changed the document.
 pub(crate) struct Opened {
     pub seq: u64,
     pub snapshot: Vec<u8>,
+    pub writer: u64,
+    pub authors: Vec<(u64, String)>,
 }
 
 enum Command {
@@ -192,7 +199,15 @@ fn internal<E: std::fmt::Display>(err: E) -> Refusal {
 /// A wavelet held open because at least one connection is subscribed to it.
 struct OpenWavelet<'s> {
     wavelet: Wavelet<'s>,
-    subscribers: Vec<(ConnId, Updates)>,
+    subscribers: Vec<Subscriber>,
+}
+
+/// A connection that has a wavelet open.
+struct Subscriber {
+    conn: ConnId,
+    updates: Updates,
+    /// The writer id issued to the connection for this wavelet.
+    writer: u64,
 }
 
 type OpenWavelets<'s> = HashMap<WaveletName, OpenWavelet<'s>>;
@@ -235,7 +250,8 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
             }
             Command::Close { conn } => {
                 open_wavelets.retain(|_, open| {
-                    open.subscribers.retain(|(id, _)| *id != conn);
+                    open.subscribers
+                        .retain(|subscriber| subscriber.conn != conn);
                     !open.subscribers.is_empty()
                 });
             }
@@ -295,12 +311,41 @@ fn open<'s>(
         );
     }
     let open = open_wavelets.get_mut(&name).ok_or_else(stopped)?;
-    let opened = Opened {
-        seq: open.wavelet.seq(),
-        snapshot: open.wavelet.export_snapshot()?,
+    // One writer id per wavelet and connection: opening again keeps it.
+    let held = open
+        .subscribers
+        .iter()
+        .find(|subscriber| subscriber.conn == conn)
+        .map(|subscriber| subscriber.writer);
+    let issued = match held {
+        Some(writer) => Ok(writer),
+        None => open.wavelet.issue_writer(address),
     };
-    open.subscribers.retain(|(other, _)| *other != conn);
-    open.subscribers.push((conn, updates));
+    let opened = issued.and_then(|writer| {
+        Ok(Opened {
+            seq: open.wavelet.seq(),
+            snapshot: open.wavelet.export_snapshot()?,
+            writer,
+            authors: open.wavelet.authors()?,
+        })
+    });
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(err) => {
+            // Do not keep a wavelet open that nobody is subscribed to.
+            if open.subscribers.is_empty() {
+                open_wavelets.remove(&name);
+            }
+            return Err(err.into());
+        }
+    };
+    open.subscribers
+        .retain(|subscriber| subscriber.conn != conn);
+    open.subscribers.push(Subscriber {
+        conn,
+        updates,
+        writer: opened.writer,
+    });
     Ok(opened)
 }
 
@@ -315,7 +360,11 @@ fn submit(
     // what makes sure it was allowed to.
     let open = open_wavelets
         .get_mut(name)
-        .filter(|open| open.subscribers.iter().any(|(other, _)| *other == conn))
+        .filter(|open| {
+            open.subscribers
+                .iter()
+                .any(|subscriber| subscriber.conn == conn)
+        })
         .ok_or(Refusal::Forbidden)?;
     let Some((seq, applied)) = open.wavelet.apply_update(address, bytes)? else {
         return Ok(None);
@@ -328,7 +377,8 @@ fn submit(
     });
     // Everyone else with the wavelet open gets the change. A subscriber whose
     // connection has gone is dropped here.
-    open.subscribers
-        .retain(|(other, updates)| *other == conn || updates.send(Arc::clone(&frame)).is_ok());
+    open.subscribers.retain(|subscriber| {
+        subscriber.conn == conn || subscriber.updates.send(Arc::clone(&frame)).is_ok()
+    });
     Ok(Some(seq))
 }

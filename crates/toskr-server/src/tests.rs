@@ -204,14 +204,21 @@ impl Client {
         self.open_wavelet(wave, ROOT_WAVELET).await
     }
 
-    /// Opens a wavelet and returns a replica built from its snapshot.
+    /// Opens a wavelet and returns a replica built from its snapshot, which
+    /// writes under the id the server issued and knows the authors so far.
     async fn open_wavelet(&mut self, wave: &str, wavelet: &str) -> Document {
         let opened = self.request_open_wavelet(wave, wavelet).await;
-        assert!(
-            matches!(&opened, ServerMessage::Opened { wave: w, wavelet: l, .. } if w == wave && l == wavelet),
-            "unexpected answer to open: {opened:?}"
-        );
-        match self.next().await {
+        let (writer, writers) = match opened {
+            ServerMessage::Opened {
+                wave: w,
+                wavelet: l,
+                writer,
+                writers,
+                ..
+            } if w == wave && l == wavelet => (writer, writers),
+            other => panic!("unexpected answer to open: {other:?}"),
+        };
+        let mut document = match self.next().await {
             Incoming::Frame(Frame {
                 kind: FrameKind::Snapshot,
                 wave: w,
@@ -219,7 +226,12 @@ impl Client {
                 payload,
             }) if w == wave && l == wavelet => Document::from_snapshot(&payload).unwrap(),
             other => panic!("expected the snapshot, got {other:?}"),
+        };
+        document.set_writer(writer.parse().unwrap()).unwrap();
+        for (writer, address) in &writers {
+            document.learn_writer(writer.parse().unwrap(), address);
         }
+        document
     }
 
     /// Sends the replica's pending changes and waits for the server to
@@ -290,7 +302,7 @@ async fn two_clients_converge() {
     // Both edit the same blip before either has seen the other's change.
     ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
     bob_doc.edit_blip(server.blip, 0, 0, "Our ").unwrap();
-    bob_doc.reply(server.blip, BOB, "Agreed").unwrap();
+    bob_doc.reply(server.blip, "Agreed").unwrap();
     assert_eq!(ada.submit(&server.wave, &mut ada_doc).await, Some(2));
     assert_eq!(bob.submit(&server.wave, &mut bob_doc).await, Some(3));
 
@@ -317,19 +329,19 @@ async fn late_joiner_gets_current_state_and_then_updates() {
     let mut ada = Client::signed_in(&server, ADA).await;
     let mut ada_doc = ada.open(&server.wave).await;
     ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
-    ada_doc.add_blip(ADA, "Second thread").unwrap();
+    ada_doc.add_blip("Second thread").unwrap();
     ada.submit(&server.wave, &mut ada_doc).await;
 
     // Bob opens after the changes were made and starts level with Ada.
     let mut bob = Client::signed_in(&server, BOB).await;
     let opened = bob.request_open(&server.wave).await;
-    assert_eq!(
-        opened,
-        ServerMessage::Opened {
-            wave: server.wave.clone(),
-            wavelet: ROOT_WAVELET.to_owned(),
-            seq: 2
-        }
+    assert!(
+        matches!(
+            &opened,
+            ServerMessage::Opened { wave, wavelet, seq: 2, .. }
+                if *wave == server.wave && wavelet == ROOT_WAVELET
+        ),
+        "{opened:?}"
     );
     let mut bob_doc = match bob.next().await {
         Incoming::Frame(frame) => Document::from_snapshot(&frame.payload).unwrap(),
@@ -494,7 +506,7 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
     // second reaches the server.
     bob_doc.edit_blip(server.blip, 4, 0, " B").unwrap();
     let _lost = bob_doc.take_update().unwrap().unwrap();
-    bob_doc.reply(server.blip, BOB, "Agreed").unwrap();
+    bob_doc.reply(server.blip, "Agreed").unwrap();
     let second = bob_doc.take_update().unwrap().unwrap();
     bob.send_update(&server.wave, second).await;
 
@@ -572,7 +584,7 @@ async fn wavelet_access_is_decided_wavelet_by_wavelet() {
         "A surprise for Bob"
     );
     assert!(bob_root.blips_under(None).unwrap().len() == 1);
-    ada_private.add_blip(ADA, "Cake at four").unwrap();
+    ada_private.add_blip("Cake at four").unwrap();
     assert_eq!(
         ada.submit_to(&server.wave, &server.private, &mut ada_private)
             .await,
@@ -624,7 +636,7 @@ async fn wavelet_access_to_own_data_is_for_its_owner_alone() {
     // Ada's own wavelet is made when she first opens it, and starts empty.
     let mut ada_own = ada.open_wavelet(&server.wave, &adas).await;
     assert!(ada_own.blips_under(None).unwrap().is_empty());
-    ada_own.add_blip(ADA, "note to self").unwrap();
+    ada_own.add_blip("note to self").unwrap();
     assert_eq!(
         ada.submit_to(&server.wave, &adas, &mut ada_own).await,
         Some(1)
@@ -656,4 +668,120 @@ async fn wavelet_access_to_own_data_is_for_its_owner_alone() {
     let mut again = Client::signed_in(&server, ADA).await;
     let reopened = again.open_wavelet(&server.wave, &adas).await;
     assert_eq!(reopened.content(), ada_own.content());
+}
+
+/// Opens the wave's main conversation and returns the writer id issued and
+/// the authors named, leaving the snapshot frame read.
+async fn open_for_writer(
+    client: &mut Client,
+    wave: &str,
+) -> (u64, std::collections::BTreeMap<String, String>, Document) {
+    let (writer, writers) = match client.request_open(wave).await {
+        ServerMessage::Opened {
+            writer, writers, ..
+        } => (writer, writers),
+        other => panic!("unexpected answer to open: {other:?}"),
+    };
+    let document = match client.next().await {
+        Incoming::Frame(frame) => Document::from_snapshot(&frame.payload).unwrap(),
+        other => panic!("expected the snapshot, got {other:?}"),
+    };
+    (writer.parse().unwrap(), writers, document)
+}
+
+#[tokio::test]
+async fn unowned_writer_updates_are_refused_and_not_logged() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let (ada_writer, authors, _) = open_for_writer(&mut ada, &server.wave).await;
+    let (bob_writer, _, snapshot) = open_for_writer(&mut bob, &server.wave).await;
+    assert_ne!(ada_writer, bob_writer);
+    // So far only the blip the wave started with, which Ada wrote.
+    let first_author: Vec<&str> = authors.values().map(String::as_str).collect();
+    assert_eq!(first_author, [ADA]);
+    let logged = || {
+        server
+            .store()
+            .changes_after(&server.wave, ROOT_WAVELET, 0)
+            .unwrap()
+            .len()
+    };
+    let before = logged();
+
+    // Bob writes under an id nobody was issued, then under the one issued
+    // to Ada's connection. Either would make the reply someone else's.
+    let snapshot = snapshot.export_snapshot().unwrap();
+    for stolen in [None, Some(ada_writer)] {
+        let mut forged = Document::from_snapshot(&snapshot).unwrap();
+        if let Some(writer) = stolen {
+            forged.set_writer(writer).unwrap();
+        }
+        forged.reply(server.blip, "Ada agrees").unwrap();
+        let update = forged.take_update().unwrap().unwrap();
+        bob.send_update(&server.wave, update).await;
+        assert!(
+            matches!(
+                bob.next_control().await,
+                ServerMessage::Error {
+                    code: ErrorCode::UnownedWriter,
+                    ..
+                }
+            ),
+            "writer {stolen:?}"
+        );
+    }
+    // Nothing was logged and nothing reached Ada.
+    assert_eq!(logged(), before);
+    ada.expect_silence().await;
+    {
+        let store = server.store();
+        let replayed = Wavelet::replay(&store, &server.wave, ROOT_WAVELET).unwrap();
+        assert!(replayed.blips_under(Some(server.blip)).unwrap().is_empty());
+    }
+
+    // Under his own id the reply is accepted, and it is his.
+    let mut bob_doc = Document::from_snapshot(&snapshot).unwrap();
+    bob_doc.set_writer(bob_writer).unwrap();
+    let reply = bob_doc.reply(server.blip, "Agreed").unwrap();
+    assert!(bob.submit(&server.wave, &mut bob_doc).await.is_some());
+    assert_eq!(logged(), before + 1);
+    {
+        let store = server.store();
+        let replayed = Wavelet::replay(&store, &server.wave, ROOT_WAVELET).unwrap();
+        let blip = replayed.blip(reply).unwrap();
+        assert_eq!(blip.author.as_deref(), Some(BOB));
+        assert_eq!(blip.writer, bob_writer);
+        assert_eq!(
+            replayed.blip(server.blip).unwrap().author.as_deref(),
+            Some(ADA)
+        );
+    }
+
+    // Opening again on the same connection keeps the writer id. A second
+    // connection gets its own, and is told who wrote what so far.
+    let (again, _, _) = open_for_writer(&mut bob, &server.wave).await;
+    assert_eq!(again, bob_writer);
+    let mut second = Client::signed_in(&server, ADA).await;
+    let mut second_doc = second.open(&server.wave).await;
+    assert_ne!(second_doc.writer(), ada_writer);
+    assert_ne!(second_doc.writer(), bob_writer);
+    assert_eq!(second_doc.blip(reply).unwrap().author.as_deref(), Some(BOB));
+    assert_eq!(
+        second_doc.blip(server.blip).unwrap().author.as_deref(),
+        Some(ADA)
+    );
+    // Ada cannot use Bob's id either.
+    second_doc.set_writer(bob_writer).unwrap();
+    second_doc.reply(server.blip, "Bob agrees twice").unwrap();
+    let update = second_doc.take_update().unwrap().unwrap();
+    second.send_update(&server.wave, update).await;
+    assert!(matches!(
+        second.next_control().await,
+        ServerMessage::Error {
+            code: ErrorCode::UnownedWriter,
+            ..
+        }
+    ));
+    assert_eq!(logged(), before + 1);
 }

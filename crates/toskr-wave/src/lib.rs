@@ -13,18 +13,18 @@
 //! The participant list is kept in the store, outside the shared document, so
 //! that the server and not the document decides who may take part.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use loro::cursor::{Cursor, Side};
 use loro::{
-    ExportMode, LoroDoc, LoroMap, LoroText, LoroTree, LoroValue, TreeID, TreeParentId,
-    VersionVector,
+    ContainerID, ExportMode, ID, JsonOpContent, JsonTreeOp, LoroDoc, LoroMap, LoroText, LoroTree,
+    LoroValue, TreeID, TreeParentId, VersionVector,
 };
 use toskr_store::{ROOT_WAVELET, Store, StoreError};
 
 /// The document's root container holding the tree of blips.
 const BLIPS: &str = "blips";
-const AUTHOR: &str = "author";
 const TEXT: &str = "text";
 const ANCHOR: &str = "anchor";
 
@@ -47,6 +47,13 @@ pub enum WaveError {
     /// [`Document::updates_since`] that version, which will include what was
     /// missing.
     MissingDependencies { have: Vec<u8> },
+    /// The update holds changes made under a writer id that was not issued
+    /// to the participant who sent it. Nothing from it was kept.
+    UnownedWriter { writer: u64 },
+    /// The update is built to make a blip appear under an id that no writer
+    /// created it with, which would give it a false author. Nothing from it
+    /// was kept.
+    Forged(String),
 }
 
 impl fmt::Display for WaveError {
@@ -68,6 +75,11 @@ impl fmt::Display for WaveError {
                     "the update builds on changes this document does not have"
                 )
             }
+            Self::UnownedWriter { writer } => write!(
+                f,
+                "the update holds changes under writer id {writer}, which is not the sender's"
+            ),
+            Self::Forged(reason) => write!(f, "the update is forged: {reason}"),
         }
     }
 }
@@ -120,8 +132,17 @@ pub struct Blip {
     pub id: BlipId,
     /// The blip this one replies to, or `None` for a blip that starts a thread.
     pub parent: Option<BlipId>,
-    /// Address of the participant who wrote it.
-    pub author: String,
+    /// The writer id the blip was created under. This is part of the blip's
+    /// id and cannot be changed afterwards by anyone.
+    pub writer: u64,
+    /// Address of the participant who wrote it: the one `writer` was issued
+    /// to. `None` if this replica has not been told who that is.
+    pub author: Option<String>,
+    /// When it was created, in seconds since 1970, by the clock of the
+    /// replica that created it, and never earlier than the changes it was
+    /// made on top of. The same on every replica. The time is the writer's
+    /// own claim: the server does not check it against its clock.
+    pub created_at: i64,
     pub text: String,
     /// For an inline reply, where in the parent's text it is anchored now,
     /// counted in characters. `None` for a reply that follows its parent.
@@ -140,8 +161,11 @@ pub struct Document {
     /// What the other side is known to hold already.
     synced: VersionVector,
     /// Set if the engine buffered changes it could not apply. The document
-    /// then holds something that is not in any log and must be rebuilt.
+    /// then holds something that is not in any log and must be rebuilt. Also
+    /// set when an update was taken in and then found to break a rule.
     tainted: bool,
+    /// Who each writer id was issued to, as far as this replica knows.
+    writers: HashMap<u64, String>,
 }
 
 impl Default for Document {
@@ -154,12 +178,46 @@ impl Document {
     /// An empty document.
     pub fn new() -> Self {
         let doc = LoroDoc::new();
+        // Every change carries the time it was made, and changes made at
+        // different times are kept apart so that each keeps its own time.
+        doc.set_record_timestamp(true);
+        doc.set_change_merge_interval(0);
         let synced = doc.oplog_vv();
         Self {
             doc,
             synced,
             tainted: false,
+            writers: HashMap::new(),
         }
+    }
+
+    /// The writer id this replica makes its changes under. A new document
+    /// has a random one that belongs to nobody; the server refuses changes
+    /// made under it.
+    pub fn writer(&self) -> u64 {
+        self.doc.peer_id()
+    }
+
+    /// Makes later changes under `writer`, an id the server issued to this
+    /// participant for this wavelet and session. An id must never be used by
+    /// two replicas at once.
+    pub fn set_writer(&mut self, writer: u64) -> Result<()> {
+        self.doc.commit();
+        self.doc.set_peer_id(writer).map_err(document)
+    }
+
+    /// Records that `writer` was issued to `address`, so that blips made
+    /// under it show their author.
+    pub fn learn_writer(&mut self, writer: u64, address: &str) {
+        self.writers.insert(writer, address.to_owned());
+    }
+
+    /// The writer ids that have made changes to this document.
+    pub fn writers(&self) -> Vec<u64> {
+        self.doc.commit();
+        let mut writers: Vec<u64> = self.doc.oplog_vv().keys().copied().collect();
+        writers.sort_unstable();
+        writers
     }
 
     /// A replica starting from a snapshot made by [`Document::export_snapshot`].
@@ -219,6 +277,134 @@ impl Document {
         Ok(Some(applied))
     }
 
+    /// Applies an update from a participant, as the server does, checking
+    /// who made what. `owns` says whether a writer id was issued to the
+    /// sender.
+    ///
+    /// On top of what [`Document::import`] checks, the update is refused
+    /// with [`WaveError::UnownedWriter`] if it brings changes made under a
+    /// writer id the sender does not own, and with [`WaveError::Forged`] if
+    /// it moves or deletes a blip that was never created, which is how a
+    /// blip could be given an id, and so an author, of the sender's choosing.
+    /// Changes this document already holds may be repeated in the update,
+    /// whoever made them.
+    ///
+    /// The checks that need the update applied first leave the document
+    /// unfit for use when they fail: the caller must then discard it and
+    /// rebuild it from the log, which [`Wavelet::apply_update`] does.
+    pub fn import_from(
+        &mut self,
+        bytes: &[u8],
+        owns: &mut dyn FnMut(u64) -> Result<bool>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.doc.commit();
+        let before = self.doc.oplog_vv();
+        let held = |peer: &loro::PeerID| before.get(peer).copied().unwrap_or(0);
+        // What the update says it holds. An honest client is refused here,
+        // before anything is applied.
+        let meta = LoroDoc::decode_import_blob_meta(bytes, true).map_err(document)?;
+        for (peer, end) in meta.partial_end_vv.iter() {
+            if *end > held(peer) && !owns(*peer)? {
+                return Err(WaveError::UnownedWriter { writer: *peer });
+            }
+        }
+        let Some(applied) = self.import(bytes)? else {
+            return Ok(None);
+        };
+        // What it really held.
+        let after = self.doc.oplog_vv();
+        let mut verdict = Ok(());
+        for (peer, counter) in after.iter() {
+            if *counter > held(peer) && !owns(*peer)? {
+                verdict = Err(WaveError::UnownedWriter { writer: *peer });
+                break;
+            }
+        }
+        if let Err(err) = verdict.and_then(|()| self.check_blip_ids(&before, &after)) {
+            self.tainted = true;
+            return Err(err);
+        }
+        Ok(Some(applied))
+    }
+
+    /// Checks that the changes between two versions do not conjure a blip.
+    ///
+    /// A blip's id is the id of the operation that created it, which names
+    /// the writer. The engine also accepts a move or a delete of a blip that
+    /// was never created and then shows a blip under that id, so those are
+    /// refused: every blip moved or deleted must have been created, in these
+    /// changes or before them.
+    fn check_blip_ids(&self, before: &VersionVector, after: &VersionVector) -> Result<()> {
+        let changes = self
+            .doc
+            .export_json_updates_without_peer_compression(before, after)
+            .map_err(document)?;
+        let tree_ops = || {
+            changes
+                .changes
+                .iter()
+                .flat_map(|change| &change.ops)
+                .filter_map(|op| match &op.content {
+                    JsonOpContent::Tree(tree_op) => Some((&op.container, tree_op)),
+                    _ => None,
+                })
+        };
+        let created: HashSet<(&ContainerID, TreeID)> = tree_ops()
+            .filter_map(|(container, op)| match op {
+                JsonTreeOp::Create { target, .. } => Some((container, *target)),
+                _ => None,
+            })
+            .collect();
+        for (container, op) in tree_ops() {
+            let target = match op {
+                JsonTreeOp::Create { .. } => continue,
+                JsonTreeOp::Move { target, .. } | JsonTreeOp::Delete { target } => *target,
+            };
+            if !created.contains(&(container, target))
+                && !self.was_created(container, target, before)?
+            {
+                return Err(WaveError::Forged(format!(
+                    "blip {target} was never created"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the history up to `version` holds the operation that created
+    /// tree node `target` in `container`.
+    fn was_created(
+        &self,
+        container: &ContainerID,
+        target: TreeID,
+        version: &VersionVector,
+    ) -> Result<bool> {
+        if version.get(&target.peer).copied().unwrap_or(0) <= target.counter {
+            return Ok(false);
+        }
+        // Read the one operation with the node's id.
+        let mut from = VersionVector::new();
+        from.insert(target.peer, target.counter);
+        let mut to = VersionVector::new();
+        to.insert(target.peer, target.counter + 1);
+        let found = self
+            .doc
+            .export_json_updates_without_peer_compression(&from, &to)
+            .map_err(document)?;
+        Ok(found
+            .changes
+            .iter()
+            .flat_map(|change| &change.ops)
+            .any(|op| {
+                op.container == *container
+                    && matches!(
+                        &op.content,
+                        JsonOpContent::Tree(JsonTreeOp::Create { target: made, .. })
+                            if *made == target
+                    )
+            }))
+    }
+
     /// This document's version, in a form to hand to
     /// [`Document::updates_since`] on another replica.
     pub fn version(&self) -> Vec<u8> {
@@ -254,25 +440,22 @@ impl Document {
     }
 
     /// Starts a new thread with a blip at the end of the wave.
-    pub fn add_blip(&self, author: &str, text: &str) -> Result<BlipId> {
-        self.new_blip(TreeParentId::Root, author, text, None)
+    ///
+    /// A blip's author is whoever owns the writer id it is created under;
+    /// see [`Document::set_writer`].
+    pub fn add_blip(&self, text: &str) -> Result<BlipId> {
+        self.new_blip(TreeParentId::Root, text, None)
     }
 
     /// Adds a reply that follows the blip it answers.
-    pub fn reply(&self, to: BlipId, author: &str, text: &str) -> Result<BlipId> {
+    pub fn reply(&self, to: BlipId, text: &str) -> Result<BlipId> {
         self.require_blip(to)?;
-        self.new_blip(TreeParentId::Node(to.0), author, text, None)
+        self.new_blip(TreeParentId::Node(to.0), text, None)
     }
 
     /// Adds a reply anchored at character `position` inside the text of the
     /// blip it answers. The anchor moves with the text as it is edited.
-    pub fn reply_inline(
-        &self,
-        to: BlipId,
-        position: usize,
-        author: &str,
-        text: &str,
-    ) -> Result<BlipId> {
+    pub fn reply_inline(&self, to: BlipId, position: usize, text: &str) -> Result<BlipId> {
         let parent_text = self.text_of(to)?;
         let length = parent_text.len_unicode();
         if position > length {
@@ -281,20 +464,15 @@ impl Document {
         let cursor = parent_text
             .get_cursor(position, Side::Left)
             .ok_or(WaveError::OutOfRange { position, length })?;
-        self.new_blip(TreeParentId::Node(to.0), author, text, Some(cursor))
+        self.new_blip(TreeParentId::Node(to.0), text, Some(cursor))
     }
 
-    fn new_blip(
-        &self,
-        parent: TreeParentId,
-        author: &str,
-        text: &str,
-        anchor: Option<Cursor>,
-    ) -> Result<BlipId> {
+    fn new_blip(&self, parent: TreeParentId, text: &str, anchor: Option<Cursor>) -> Result<BlipId> {
+        // Each blip starts a change of its own, with its own time.
+        self.doc.commit();
         let tree = self.tree();
         let node = tree.create(parent).map_err(document)?;
         let meta = tree.get_meta(node).map_err(document)?;
-        meta.insert(AUTHOR, author).map_err(document)?;
         if let Some(cursor) = anchor {
             meta.insert(ANCHOR, cursor.encode()).map_err(document)?;
         }
@@ -334,10 +512,15 @@ impl Document {
     /// One blip as it stands now.
     pub fn blip(&self, id: BlipId) -> Result<Blip> {
         let meta = self.require_blip(id)?;
-        let author = match meta.get(AUTHOR).map(|value| value.get_deep_value()) {
-            Some(LoroValue::String(author)) => author.to_string(),
-            _ => String::new(),
-        };
+        // The id of a blip is the id of the operation that created it: the
+        // writer and that writer's count of operations. Nothing stored in
+        // the blip says who wrote it, so nothing stored can lie about it.
+        let writer = id.0.peer;
+        self.doc.commit();
+        let created_at = self
+            .doc
+            .get_change(ID::new(writer, id.0.counter))
+            .map_or(0, |change| change.timestamp);
         let anchor = match meta.get(ANCHOR).map(|value| value.get_deep_value()) {
             Some(LoroValue::Binary(bytes)) => self.resolve_anchor(&bytes),
             _ => None,
@@ -349,7 +532,9 @@ impl Document {
         Ok(Blip {
             id,
             parent,
-            author,
+            writer,
+            author: self.writers.get(&writer).cloned(),
+            created_at,
             text: self.text_of(id)?.to_string(),
             anchor,
         })
@@ -522,6 +707,8 @@ pub struct Wavelet<'s> {
     document: Document,
     /// The log position of the last change this wavelet has seen.
     seq: u64,
+    /// The writer id this handle makes each participant's changes under.
+    writers: HashMap<String, u64>,
 }
 
 impl<'s> Wavelet<'s> {
@@ -552,6 +739,7 @@ impl<'s> Wavelet<'s> {
             id: id.to_owned(),
             document,
             seq,
+            writers: HashMap::new(),
         }
     }
 
@@ -608,18 +796,53 @@ impl<'s> Wavelet<'s> {
         Ok(self.store.add_participant(&self.wave, &self.id, address)?)
     }
 
+    /// Issues a writer id to a participant, for a replica of this wavelet
+    /// that they will change. Each session needs its own.
+    pub fn issue_writer(&self, address: &str) -> Result<u64> {
+        let address = self.require_participant(address)?;
+        Ok(self.store.issue_writer(&self.wave, &self.id, &address)?)
+    }
+
+    /// The writer ids that have made changes to this wavelet, each with the
+    /// address it was issued to. Writers nobody owns are left out.
+    pub fn authors(&self) -> Result<Vec<(u64, String)>> {
+        let mut authors = Vec::new();
+        for writer in self.document.writers() {
+            if let Some(address) = self.store.writer_owner(&self.wave, &self.id, writer)? {
+                authors.push((writer, address));
+            }
+        }
+        Ok(authors)
+    }
+
+    /// Checks that `address` may write here and switches the document to
+    /// the writer id this handle uses for them, issuing one on first use.
+    fn write_as(&mut self, address: &str) -> Result<String> {
+        let address = self.require_participant(address)?;
+        let writer = match self.writers.get(&address) {
+            Some(writer) => *writer,
+            None => {
+                let writer = self.store.issue_writer(&self.wave, &self.id, &address)?;
+                self.writers.insert(address.clone(), writer);
+                writer
+            }
+        };
+        self.document.set_writer(writer)?;
+        Ok(address)
+    }
+
     /// Starts a new thread with a blip at the end of the wave.
     pub fn add_blip(&mut self, author: &str, text: &str) -> Result<BlipId> {
-        let author = self.require_participant(author)?;
-        let id = self.document.add_blip(&author, text)?;
+        let author = self.write_as(author)?;
+        let id = self.document.add_blip(text)?;
         self.log(&author)?;
         Ok(id)
     }
 
     /// Adds a reply that follows the blip it answers.
     pub fn reply(&mut self, to: BlipId, author: &str, text: &str) -> Result<BlipId> {
-        let author = self.require_participant(author)?;
-        let id = self.document.reply(to, &author, text)?;
+        let author = self.write_as(author)?;
+        let id = self.document.reply(to, text)?;
         self.log(&author)?;
         Ok(id)
     }
@@ -633,8 +856,8 @@ impl<'s> Wavelet<'s> {
         author: &str,
         text: &str,
     ) -> Result<BlipId> {
-        let author = self.require_participant(author)?;
-        let id = self.document.reply_inline(to, position, &author, text)?;
+        let author = self.write_as(author)?;
+        let id = self.document.reply_inline(to, position, text)?;
         self.log(&author)?;
         Ok(id)
     }
@@ -649,7 +872,7 @@ impl<'s> Wavelet<'s> {
         delete: usize,
         insert: &str,
     ) -> Result<()> {
-        let editor = self.require_participant(editor)?;
+        let editor = self.write_as(editor)?;
         self.document.edit_blip(id, position, delete, insert)?;
         self.log(&editor)
     }
@@ -658,17 +881,26 @@ impl<'s> Wavelet<'s> {
     /// to the change log. Returns the log position and the changes that were
     /// new, for passing on to other replicas, or `None` if the update held
     /// nothing this wave did not already have.
+    ///
+    /// Every new change in the update must have been made under a writer id
+    /// issued to `author` for this wavelet, and the update must not forge a
+    /// blip's id: see [`Document::import_from`]. A refused update leaves
+    /// nothing behind, in the document or in the log.
     pub fn apply_update(&mut self, author: &str, bytes: &[u8]) -> Result<Option<(u64, Vec<u8>)>> {
         let author = self.require_participant(author)?;
+        let (store, wave, id) = (self.store, self.wave.as_str(), self.id.as_str());
+        let mut owns = |writer: u64| -> Result<bool> {
+            Ok(store.writer_owner(wave, id, writer)?.as_deref() == Some(author.as_str()))
+        };
         // The log records what was actually applied, not the bytes received,
         // so a replay of the log always equals this document.
-        let applied = match self.document.import(bytes) {
+        let applied = match self.document.import_from(bytes, &mut owns) {
             Ok(Some(applied)) => applied,
             Ok(None) => return Ok(None),
             Err(err) => {
                 if self.document.tainted {
-                    // Drop whatever the engine buffered by rebuilding the
-                    // document from the log.
+                    // Drop whatever the engine buffered or applied by
+                    // rebuilding the document from the log.
                     let rebuilt = Self::open(self.store, &self.wave, &self.id)?;
                     self.document = rebuilt.document;
                     self.seq = rebuilt.seq;
@@ -687,13 +919,24 @@ impl<'s> Wavelet<'s> {
 
     /// One blip as it stands now.
     pub fn blip(&self, id: BlipId) -> Result<Blip> {
-        self.document.blip(id)
+        self.with_author(self.document.blip(id)?)
     }
 
     /// The blips directly under `parent`, in order: the wave's threads for
     /// `None`, or the replies to a blip.
     pub fn blips_under(&self, parent: Option<BlipId>) -> Result<Vec<Blip>> {
-        self.document.blips_under(parent)
+        self.document
+            .blips_under(parent)?
+            .into_iter()
+            .map(|blip| self.with_author(blip))
+            .collect()
+    }
+
+    /// Fills in a blip's author from the store's record of who its writer
+    /// id was issued to.
+    fn with_author(&self, mut blip: Blip) -> Result<Blip> {
+        blip.author = self.store.writer_owner(&self.wave, &self.id, blip.writer)?;
+        Ok(blip)
     }
 
     /// Saves a snapshot of the document as it stands, so that opening the wave
@@ -763,6 +1006,16 @@ mod tests {
         store.waves_of(ADA).unwrap().remove(0).id
     }
 
+    /// A participant's own replica of a wavelet, as a client would hold it:
+    /// started from a snapshot, writing under an id issued to them.
+    fn replica(wavelet: &Wavelet<'_>, address: &str) -> Document {
+        let mut document = Document::from_snapshot(&wavelet.export_snapshot().unwrap()).unwrap();
+        document
+            .set_writer(wavelet.issue_writer(address).unwrap())
+            .unwrap();
+        document
+    }
+
     /// A new wave's main conversation, with Ada and Bob taking part.
     fn wave(store: &Store) -> Wavelet<'_> {
         let root = Wave::create(store, "Trip plan", ADA)
@@ -824,7 +1077,7 @@ mod tests {
 
         let inline_blip = wave.blip(inline).unwrap();
         assert_eq!(inline_blip.parent, Some(blip));
-        assert_eq!(inline_blip.author, BOB);
+        assert_eq!(inline_blip.author.as_deref(), Some(BOB));
         assert_eq!(inline_blip.anchor, Some(5));
         assert_eq!(wave.blip(after).unwrap().anchor, None);
         assert_eq!(wave.blip(blip).unwrap().parent, None);
@@ -1008,7 +1261,7 @@ mod tests {
     #[test]
     fn replicas_exchange_updates_without_echo() {
         let mut ada = Document::new();
-        let blip = ada.add_blip(ADA, "Plan").unwrap();
+        let blip = ada.add_blip("Plan").unwrap();
         let mut bob = Document::from_snapshot(&ada.export_snapshot().unwrap()).unwrap();
         // Ada has sent nothing yet, so her first update carries the blip.
         // Bob started from her snapshot and owes nothing.
@@ -1040,9 +1293,9 @@ mod tests {
         let mut wave = wave(&store);
         let blip = wave.add_blip(ADA, "Plan").unwrap();
 
-        let mut bob = Document::from_snapshot(&wave.export_snapshot().unwrap()).unwrap();
+        let mut bob = replica(&wave, BOB);
         bob.edit_blip(blip, 4, 0, " B").unwrap();
-        bob.reply(blip, BOB, "Agreed").unwrap();
+        bob.reply(blip, "Agreed").unwrap();
         let update = bob.take_update().unwrap().unwrap();
 
         let (seq, applied) = wave.apply_update(BOB, &update).unwrap().unwrap();
@@ -1092,10 +1345,10 @@ mod tests {
         let blip = wave.add_blip(ADA, "Plan").unwrap();
 
         // Bob makes two changes on his replica. The second builds on the first.
-        let mut bob = Document::from_snapshot(&wave.export_snapshot().unwrap()).unwrap();
+        let mut bob = replica(&wave, BOB);
         bob.edit_blip(blip, 4, 0, " B").unwrap();
         let first = bob.take_update().unwrap().unwrap();
-        bob.reply(blip, BOB, "Agreed").unwrap();
+        bob.reply(blip, "Agreed").unwrap();
         let second = bob.take_update().unwrap().unwrap();
 
         // Only the second arrives. It must be refused, not reported as
@@ -1150,7 +1403,7 @@ mod tests {
         // Snapshots, updates in order, repeats and concurrent work from two
         // replicas all import without being mistaken for a gap.
         let mut ada = Document::new();
-        let blip = ada.add_blip(ADA, "Plan").unwrap();
+        let blip = ada.add_blip("Plan").unwrap();
         let mut bob = Document::from_snapshot(&ada.export_snapshot().unwrap()).unwrap();
         ada.take_update().unwrap();
 
@@ -1298,5 +1551,263 @@ mod tests {
             Wave::open(&store, "example.org/w+none"),
             Err(WaveError::Store(StoreError::UnknownWave(_)))
         ));
+    }
+
+    #[test]
+    fn authorship_is_the_owner_of_the_writer_that_created_the_blip() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Plan").unwrap();
+
+        let mut bob = replica(&wave, BOB);
+        let bob_writer = bob.writer();
+        let reply = bob.reply(blip, "Agreed").unwrap();
+        // Bob edits Ada's blip. That does not make it his.
+        bob.edit_blip(blip, 4, 0, " B").unwrap();
+        let update = bob.take_update().unwrap().unwrap();
+        wave.apply_update(BOB, &update).unwrap().unwrap();
+
+        let by_ada = wave.blip(blip).unwrap();
+        let by_bob = wave.blip(reply).unwrap();
+        assert_eq!(by_ada.text, "Plan B");
+        assert_eq!(by_ada.author.as_deref(), Some(ADA));
+        assert_eq!(by_bob.author.as_deref(), Some(BOB));
+        assert_eq!(by_bob.writer, bob_writer);
+        assert_ne!(by_ada.writer, bob_writer);
+        assert_eq!(
+            store
+                .writer_owner(wave.wave_id(), ROOT_WAVELET, by_ada.writer)
+                .unwrap()
+                .as_deref(),
+            Some(ADA)
+        );
+        let mut authors = wave.authors().unwrap();
+        authors.sort();
+        let mut expected = vec![
+            (by_ada.writer, ADA.to_owned()),
+            (bob_writer, BOB.to_owned()),
+        ];
+        expected.sort();
+        assert_eq!(authors, expected);
+
+        // The same answer after rebuilding from the log.
+        let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert_eq!(replayed.blip(reply).unwrap(), by_bob);
+        assert_eq!(replayed.blip(blip).unwrap(), by_ada);
+
+        // A replica without a store knows the writer, and the author once
+        // it has been told whose writer that is.
+        assert_eq!(bob.blip(blip).unwrap().writer, by_ada.writer);
+        assert_eq!(bob.blip(blip).unwrap().author, None);
+        bob.learn_writer(by_ada.writer, ADA);
+        assert_eq!(bob.blip(blip).unwrap().author.as_deref(), Some(ADA));
+    }
+
+    #[test]
+    fn authorship_ignores_a_forged_or_overwritten_author_field() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Plan").unwrap();
+
+        let mut bob = replica(&wave, BOB);
+        let forged = bob.add_blip("Ada said this, honest").unwrap();
+        // Bob writes an author field into his own blip, naming Ada, and one
+        // into Ada's blip, naming himself.
+        let tree = bob.tree();
+        tree.get_meta(forged.0)
+            .unwrap()
+            .insert("author", ADA)
+            .unwrap();
+        tree.get_meta(blip.0)
+            .unwrap()
+            .insert("author", BOB)
+            .unwrap();
+        let update = bob.take_update().unwrap().unwrap();
+        wave.apply_update(BOB, &update).unwrap().unwrap();
+
+        assert_eq!(wave.blip(forged).unwrap().author.as_deref(), Some(BOB));
+        assert_eq!(wave.blip(blip).unwrap().author.as_deref(), Some(ADA));
+        let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert_eq!(replayed.blip(forged).unwrap().author.as_deref(), Some(BOB));
+        assert_eq!(replayed.blip(blip).unwrap().author.as_deref(), Some(ADA));
+    }
+
+    #[test]
+    fn authorship_cannot_be_taken_by_writing_under_someone_elses_id() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Plan").unwrap();
+        let ada_writer = wave.blip(blip).unwrap().writer;
+        let before = wave.content();
+
+        // Bob writes under an id nobody was issued, under one issued to Ada
+        // for this wavelet, and under one issued to himself for another.
+        let unissued = Document::from_snapshot(&wave.export_snapshot().unwrap()).unwrap();
+        let mut as_ada = Document::from_snapshot(&wave.export_snapshot().unwrap()).unwrap();
+        as_ada.set_writer(wave.issue_writer(ADA).unwrap()).unwrap();
+        let other = Wave::open(&store, wave.wave_id())
+            .unwrap()
+            .new_conversation(BOB)
+            .unwrap();
+        let mut elsewhere = Document::from_snapshot(&wave.export_snapshot().unwrap()).unwrap();
+        elsewhere
+            .set_writer(other.issue_writer(BOB).unwrap())
+            .unwrap();
+        for mut document in [unissued, as_ada, elsewhere] {
+            let writer = document.writer();
+            assert_ne!(writer, ada_writer);
+            document.reply(blip, "Agreed").unwrap();
+            let update = document.take_update().unwrap().unwrap();
+            match wave.apply_update(BOB, &update) {
+                Err(WaveError::UnownedWriter { writer: refused }) => assert_eq!(refused, writer),
+                other => panic!("expected the writer to be refused, got {other:?}"),
+            }
+        }
+        assert_eq!(wave.content(), before);
+        assert_eq!(wave.seq(), 1);
+        assert_eq!(
+            store
+                .changes_after(wave.wave_id(), ROOT_WAVELET, 0)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // An update may repeat changes the wavelet already holds, whoever
+        // made them: Bob sends the whole document back with his reply.
+        let bob = replica(&wave, BOB);
+        bob.reply(blip, "Agreed").unwrap();
+        let everything = bob.updates_since(&Document::new().version()).unwrap();
+        assert!(wave.apply_update(BOB, &everything).unwrap().is_some());
+        assert_eq!(wave.blips_under(Some(blip)).unwrap().len(), 1);
+    }
+
+    /// An update, made to be sent by the owner of `writer`, that moves a
+    /// blip nobody created. The blip's id is `counter` under `victim`.
+    fn conjured_blip(wavelet: &Wavelet<'_>, writer: u64, victim: u64, counter: i32) -> Vec<u8> {
+        // An honest blip made under `writer`, as JSON.
+        let honest = LoroDoc::new();
+        honest.set_peer_id(writer).unwrap();
+        let tree = honest.get_tree(BLIPS);
+        tree.enable_fractional_index(0);
+        let node = tree.create(TreeParentId::Root).unwrap();
+        let body = tree
+            .get_meta(node)
+            .unwrap()
+            .insert_container(TEXT, LoroText::new())
+            .unwrap();
+        body.insert(0, "Ada said this, honest").unwrap();
+        honest.commit();
+        let json = honest
+            .export_json_updates_without_peer_compression(&VersionVector::new(), &honest.oplog_vv())
+            .unwrap();
+        let json = serde_json::to_string(&json).unwrap();
+        // Turn the creation into a move of a blip with the victim's id.
+        let create = format!(r#""type":"create","target":"0@{writer}""#);
+        let conjure = format!(r#""type":"move","target":"{counter}@{victim}""#);
+        assert!(json.contains(&create), "{json}");
+        let json = json.replace(&create, &conjure).replace(
+            &format!("cid:0@{writer}:Map"),
+            &format!("cid:{counter}@{victim}:Map"),
+        );
+
+        let forger = LoroDoc::new();
+        forger.import(&wavelet.export_snapshot().unwrap()).unwrap();
+        let before = forger.oplog_vv();
+        forger.import_json_updates(json.as_str()).unwrap();
+        forger.export(ExportMode::updates(&before)).unwrap()
+    }
+
+    #[test]
+    fn authorship_cannot_be_forged_by_moving_a_blip_that_was_never_created() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Plan").unwrap();
+        let ada_writer = wave.blip(blip).unwrap().writer;
+        let bob_writer = wave.issue_writer(BOB).unwrap();
+        let before = wave.content();
+
+        // Two ids to steal: one Ada's writer has not reached yet, and one it
+        // has used for something that is not the creation of a blip.
+        for counter in [40, 1] {
+            let update = conjured_blip(&wave, bob_writer, ada_writer, counter);
+
+            // Without the check, the forgery works: a replica that takes
+            // the update in shows a second blip under Ada's writer id.
+            let mut gullible = Document::from_snapshot(&wave.export_snapshot().unwrap()).unwrap();
+            gullible.import(&update).unwrap().unwrap();
+            let shown = gullible.blips_under(None).unwrap();
+            assert_eq!(shown.len(), 2, "counter {counter}");
+            assert!(shown.iter().all(|blip| blip.writer == ada_writer));
+
+            match wave.apply_update(BOB, &update) {
+                Err(WaveError::Forged(_)) => {}
+                other => panic!("expected the forgery to be refused, got {other:?}"),
+            }
+            // Nothing of it is left, in the document or the log.
+            assert_eq!(wave.content(), before, "counter {counter}");
+            assert_eq!(wave.blips_under(None).unwrap().len(), 1);
+            assert_eq!(wave.seq(), 1);
+            let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+            assert_eq!(replayed.content(), before);
+        }
+
+        // The wavelet still works afterwards, for Bob too.
+        let mut bob = replica(&wave, BOB);
+        let reply = bob.reply(blip, "Agreed").unwrap();
+        let update = bob.take_update().unwrap().unwrap();
+        wave.apply_update(BOB, &update).unwrap().unwrap();
+        assert_eq!(wave.blip(reply).unwrap().author.as_deref(), Some(BOB));
+        wave.add_blip(ADA, "Second thread").unwrap();
+        assert_eq!(wave.blips_under(None).unwrap().len(), 2);
+    }
+
+    fn now() -> i64 {
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        i64::try_from(elapsed.as_secs()).unwrap()
+    }
+
+    #[test]
+    fn change_timestamps_are_recorded_and_agree_on_every_replica() {
+        let store = store();
+        let mut wave = wave(&store);
+        let started = now();
+        let blip = wave.add_blip(ADA, "Plan").unwrap();
+        let made = wave.blip(blip).unwrap().created_at;
+        // The engine rounds to the nearest second.
+        assert!((started..=now() + 1).contains(&made), "{made}");
+
+        // Bob's replica makes two blips at times of his clock's choosing,
+        // long apart, and sends them in one update. A change is never
+        // dated before the changes it builds on, so these are after Ada's.
+        let (early, late_time) = (made + 1_000, made + 10_000);
+        let mut bob = replica(&wave, BOB);
+        let first = bob.reply(blip, "Agreed").unwrap();
+        bob.doc.set_next_commit_timestamp(early);
+        bob.doc.commit();
+        let second = bob.add_blip("Second thread").unwrap();
+        bob.doc.set_next_commit_timestamp(late_time);
+        let update = bob.take_update().unwrap().unwrap();
+        let (_, applied) = wave.apply_update(BOB, &update).unwrap().unwrap();
+
+        let mut ada = Document::from_snapshot(&bob.export_snapshot().unwrap()).unwrap();
+        // A replica that starts later, from the server's snapshot.
+        let late = Document::from_snapshot(&wave.export_snapshot().unwrap()).unwrap();
+        ada.import(&applied).unwrap();
+        let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        let times = |blip: BlipId| {
+            [
+                bob.blip(blip).unwrap().created_at,
+                ada.blip(blip).unwrap().created_at,
+                late.blip(blip).unwrap().created_at,
+                wave.blip(blip).unwrap().created_at,
+                replayed.blip(blip).unwrap().created_at,
+            ]
+        };
+        assert_eq!(times(first), [early; 5]);
+        assert_eq!(times(second), [late_time; 5]);
+        assert_eq!(times(blip), [made; 5]);
     }
 }

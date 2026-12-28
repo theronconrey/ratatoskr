@@ -12,3 +12,6 @@ workspace = true
 [dependencies]
 loro = { workspace = true }
 toskr-store = { path = "../toskr-store" }
+
+[dev-dependencies]
+serde_json.workspace = true

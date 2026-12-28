@@ -141,6 +141,12 @@ impl Session {
                         wave,
                         wavelet,
                         seq: opened.seq,
+                        writer: opened.writer.to_string(),
+                        writers: opened
+                            .authors
+                            .into_iter()
+                            .map(|(writer, address)| (writer.to_string(), address))
+                            .collect(),
                     }),
                     Message::Binary(bytes.into()),
                 ]
@@ -210,6 +216,10 @@ fn refused(refusal: Refusal) -> Message {
         Refusal::Rejected | Refusal::Missing(_) => {
             refuse(ErrorCode::Rejected, "the update was not accepted")
         }
+        Refusal::UnownedWriter => refuse(
+            ErrorCode::UnownedWriter,
+            "the update holds changes under a writer id that was not issued to you",
+        ),
         // Details of a server failure stay on the server, in its log.
         Refusal::Internal(reason) => {
             eprintln!("toskr-server: internal error: {reason}");

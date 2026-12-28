@@ -23,7 +23,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// The longest name a local account can have, in bytes. This is also the
 /// limit on the part of an email address before the `@`.
@@ -102,6 +102,26 @@ CREATE TABLE wave_snapshot (
     PRIMARY KEY (wave_id, seq)
 ) STRICT, WITHOUT ROWID;
 PRAGMA user_version = 2;
+COMMIT;
+";
+
+/// Version 6: writer ids. Every change to a wavelet's document is made under
+/// a writer id, and this table records which participant each one was issued
+/// to, so that what a writer did can be attributed and nobody can submit
+/// changes under an id that is not theirs. Documents written before this
+/// have writers with no recorded owner.
+const SCHEMA_V6: &str = "
+BEGIN;
+CREATE TABLE wavelet_writer (
+    wave_id    TEXT NOT NULL,
+    wavelet_id TEXT NOT NULL,
+    writer     INTEGER NOT NULL,
+    address    TEXT NOT NULL,
+    issued_at  INTEGER NOT NULL,
+    PRIMARY KEY (wave_id, wavelet_id, writer),
+    FOREIGN KEY (wave_id, wavelet_id) REFERENCES wavelet (wave_id, id)
+) STRICT, WITHOUT ROWID;
+PRAGMA user_version = 6;
 COMMIT;
 ";
 
@@ -405,6 +425,9 @@ impl Store {
             if found < 5 {
                 migrate_to_v5(&conn, &domain)?;
             }
+            if found < 6 {
+                conn.execute_batch(SCHEMA_V6)?;
+            }
             let broken: Option<String> = conn
                 .query_row(
                     "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
@@ -705,6 +728,59 @@ impl Store {
             )
             .optional()?;
         Ok(found.is_some())
+    }
+
+    /// Issues a new writer id for `address` in a wavelet and records the
+    /// owner. The id is random, positive and below 2^63, and is never issued
+    /// twice in the same wavelet. Each session that will change the document
+    /// needs one of its own: two writers must never share an id.
+    pub fn issue_writer(&self, wave_id: &str, wavelet_id: &str, address: &str) -> Result<u64> {
+        let address = normalize_address(address)?;
+        self.require_wavelet(wave_id, wavelet_id)?;
+        for _ in 0..4 {
+            let mut bytes = [0_u8; 8];
+            OsRng.fill_bytes(&mut bytes);
+            let writer = u64::from_le_bytes(bytes) >> 1;
+            if writer == 0 {
+                continue;
+            }
+            let added = self.conn.execute(
+                "INSERT OR IGNORE INTO wavelet_writer
+                     (wave_id, wavelet_id, writer, address, issued_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![wave_id, wavelet_id, seq_to_sql(writer), address, now()],
+            )?;
+            if added == 1 {
+                return Ok(writer);
+            }
+        }
+        Err(StoreError::Inconsistent(format!(
+            "could not find an unused writer id in {wave_id} {wavelet_id}"
+        )))
+    }
+
+    /// The address a writer id was issued to in a wavelet, if it was issued
+    /// here at all.
+    pub fn writer_owner(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        writer: u64,
+    ) -> Result<Option<String>> {
+        let Ok(writer) = i64::try_from(writer) else {
+            // Ids at or above 2^63 are never issued.
+            return Ok(None);
+        };
+        let owner = self
+            .conn
+            .query_row(
+                "SELECT address FROM wavelet_writer
+                 WHERE wave_id = ?1 AND wavelet_id = ?2 AND writer = ?3",
+                params![wave_id, wavelet_id, writer],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(owner)
     }
 
     /// Whether `address` is a participant of any conversation in the wave.
@@ -1831,6 +1907,45 @@ mod tests {
         assert!(matches!(
             store.add_participant(&w, ROOT_WAVELET, "not an address"),
             Err(StoreError::InvalidAddress(_))
+        ));
+    }
+
+    #[test]
+    fn writer_ids_are_issued_once_and_remember_their_owner() {
+        let (store, w) = store_with_wave();
+        let private = store.create_conversation_wavelet(&w).unwrap();
+        let ada = store
+            .issue_writer(&w, ROOT_WAVELET, " Ada@Example.org ")
+            .unwrap();
+        let ada_again = store
+            .issue_writer(&w, ROOT_WAVELET, "ada@example.org")
+            .unwrap();
+        let bob = store
+            .issue_writer(&w, ROOT_WAVELET, "bob@example.org")
+            .unwrap();
+        // A new id every time, even for the same person, and always in range.
+        assert_ne!(ada, ada_again);
+        assert_ne!(ada, bob);
+        for writer in [ada, ada_again, bob] {
+            assert!(writer > 0 && writer < 1 << 63, "{writer}");
+        }
+
+        let owner = |wavelet: &str, writer| store.writer_owner(&w, wavelet, writer).unwrap();
+        assert_eq!(owner(ROOT_WAVELET, ada).as_deref(), Some("ada@example.org"));
+        assert_eq!(
+            owner(ROOT_WAVELET, ada_again).as_deref(),
+            Some("ada@example.org")
+        );
+        assert_eq!(owner(ROOT_WAVELET, bob).as_deref(), Some("bob@example.org"));
+        // An id belongs to the wavelet it was issued in, and an id never
+        // issued has no owner.
+        assert_eq!(owner(&private, ada), None);
+        assert_eq!(owner(ROOT_WAVELET, ada ^ 1), None);
+        assert_eq!(owner(ROOT_WAVELET, u64::MAX), None);
+
+        assert!(matches!(
+            store.issue_writer(&w, "conv+none", "ada@example.org"),
+            Err(StoreError::UnknownWavelet { .. })
         ));
     }
 }
