@@ -49,4 +49,8 @@ where the specification leaves room:
   blip stays as a placeholder and is lost if the blip is removed. A blip
   added to a thread at the moment the thread is emptied is lost with it.
 
-The goal's `owner` check is the owner's to give, in their own words.
+**2026-12-28, confirmed by the owner.** With G1.3m built, the owner was
+shown the rule as built (the three points of the decision above, with the
+placeholder removed once its last reply is deleted) and the consequence for
+a reply made at the same moment as a deletion, was asked to confirm it, and
+answered: "confirmed".
