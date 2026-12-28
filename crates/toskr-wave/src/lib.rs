@@ -18,8 +18,9 @@ use std::fmt;
 
 use loro::cursor::{Cursor, Side};
 use loro::{
-    ContainerID, ContainerTrait, ExportMode, ID, JsonOpContent, JsonTreeOp, LoroDoc, LoroMap,
-    LoroText, LoroTree, LoroValue, TreeID, TreeParentId, VersionVector,
+    ContainerID, ContainerTrait, ExpandType, ExportMode, ID, JsonOpContent, JsonTreeOp, LoroDoc,
+    LoroMap, LoroText, LoroTree, LoroValue, StyleConfig, StyleConfigMap, TextDelta, TreeID,
+    TreeParentId, VersionVector,
 };
 use toskr_store::{
     CONVERSATION_PREFIX, Head, ItemChange, KIND_UPDATE, NewChange, ROOT_WAVELET, Role, Store,
@@ -44,6 +45,15 @@ const KIND_THREAD: &str = "thread";
 /// their own user-data wavelet, in a map at the document's root named this
 /// followed by the conversation wavelet's id.
 const READ_PREFIX: &str = "read:";
+/// The formatting marks a blip's text can carry. Bold and italic are on or
+/// off; a link holds its address. Every replica must set its engine up with
+/// the same marks behaving the same way at their edges: text typed at the
+/// end of bold or italic text takes the mark, text typed at the end of a
+/// link does not.
+pub const MARK_BOLD: &str = "bold";
+pub const MARK_ITALIC: &str = "italic";
+pub const MARK_LINK: &str = "link";
+
 /// The key that marks a blip as deleted but kept in place, because replies
 /// still hang from it.
 const DELETED: &str = "deleted";
@@ -203,9 +213,31 @@ pub struct Blip {
     pub created_at: i64,
     /// The blip's text. Empty for a deleted blip.
     pub text: String,
+    /// The text again, cut into runs of the same formatting, in order.
+    /// Their texts joined are `text`.
+    pub spans: Vec<Span>,
     /// Whether the blip has been deleted and stays only as the place its
     /// remaining replies hang from.
     pub deleted: bool,
+}
+
+/// A run of a blip's text with one formatting throughout.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    /// The address the text links to, if it is a link.
+    pub link: Option<String>,
+}
+
+/// A change to the formatting of a stretch of text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Format {
+    Bold(bool),
+    Italic(bool),
+    /// Make the stretch a link to this address, or with `None` no link.
+    Link(Option<String>),
 }
 
 /// A thread as it stands now: a run of blips, each continuing the one
@@ -255,6 +287,15 @@ impl Document {
         // different times are kept apart so that each keeps its own time.
         doc.set_record_timestamp(true);
         doc.set_change_merge_interval(0);
+        let mut marks = StyleConfigMap::new();
+        for (mark, expand) in [
+            (MARK_BOLD, ExpandType::After),
+            (MARK_ITALIC, ExpandType::After),
+            (MARK_LINK, ExpandType::None),
+        ] {
+            marks.insert(mark.into(), StyleConfig { expand });
+        }
+        doc.config_text_style(marks);
         let synced = doc.oplog_vv();
         Self {
             doc,
@@ -669,13 +710,12 @@ impl Document {
         // A blip whose text is missing or is not text reads as empty, and
         // so does a deleted blip, whatever its text holds: an edit made by
         // someone who had not yet seen the deletion must not show.
-        let text = match meta.get(TEXT).map(|value| value.into_container()) {
-            Some(Ok(container)) if !deleted => container
-                .into_text()
-                .map(|text| text.to_string())
-                .unwrap_or_default(),
-            _ => String::new(),
+        let body = match meta.get(TEXT).map(|value| value.into_container()) {
+            Some(Ok(container)) if !deleted => container.into_text().ok(),
+            _ => None,
         };
+        let text = body.as_ref().map(LoroText::to_string).unwrap_or_default();
+        let spans = body.as_ref().map(Self::spans_of).unwrap_or_default();
         Ok(Blip {
             id,
             thread,
@@ -684,8 +724,65 @@ impl Document {
             author: self.writers.get(&writer).cloned(),
             created_at,
             text,
+            spans,
             deleted,
         })
+    }
+
+    /// A text's runs of formatting. A mark whose value is not of the
+    /// expected kind counts as not set.
+    fn spans_of(text: &LoroText) -> Vec<Span> {
+        text.to_delta()
+            .into_iter()
+            .filter_map(|run| match run {
+                TextDelta::Insert { insert, attributes } => {
+                    let mark = |name: &str| attributes.as_ref().and_then(|marks| marks.get(name));
+                    Some(Span {
+                        text: insert,
+                        bold: matches!(mark(MARK_BOLD), Some(LoroValue::Bool(true))),
+                        italic: matches!(mark(MARK_ITALIC), Some(LoroValue::Bool(true))),
+                        link: match mark(MARK_LINK) {
+                            Some(LoroValue::String(address)) => Some(address.to_string()),
+                            _ => None,
+                        },
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Changes the formatting of `length` characters of a blip's text from
+    /// `position`.
+    pub fn format_blip(
+        &self,
+        id: BlipId,
+        position: usize,
+        length: usize,
+        format: &Format,
+    ) -> Result<()> {
+        let text = self.text_of(id)?;
+        let total = text.len_unicode();
+        let end = position.saturating_add(length);
+        if end > total {
+            return Err(WaveError::OutOfRange {
+                position: end,
+                length: total,
+            });
+        }
+        if length == 0 {
+            return Ok(());
+        }
+        let range = position..end;
+        match format {
+            Format::Bold(true) => text.mark(range, MARK_BOLD, true),
+            Format::Bold(false) => text.unmark(range, MARK_BOLD),
+            Format::Italic(true) => text.mark(range, MARK_ITALIC, true),
+            Format::Italic(false) => text.unmark(range, MARK_ITALIC),
+            Format::Link(Some(address)) => text.mark(range, MARK_LINK, address.as_str()),
+            Format::Link(None) => text.unmark(range, MARK_LINK),
+        }
+        .map_err(document)
     }
 
     fn marked_deleted(meta: &LoroMap) -> bool {
@@ -1479,6 +1576,22 @@ impl<'s> Wavelet<'s> {
         let id = self.document.reply_inline(to, position, text)?;
         self.log(&author)?;
         Ok(id)
+    }
+
+    /// Changes the formatting of `length` characters of a blip's text from
+    /// `position`.
+    pub fn format_blip(
+        &mut self,
+        id: BlipId,
+        editor: &str,
+        position: usize,
+        length: usize,
+        format: &Format,
+    ) -> Result<()> {
+        let editor = self.write_as(editor)?;
+        self.document.format_blip(id, position, length, format)?;
+        self.log(&editor)?;
+        Ok(())
     }
 
     /// Deletes a blip: see [`Document::delete_blip`]. Any participant may
@@ -3849,5 +3962,93 @@ mod tests {
         assert_eq!(wave.seq(), head(&store, &wave));
         let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
         assert_eq!(replayed.content(), wave.content());
+    }
+
+    /// A blip's runs as text with its marks spelled out.
+    fn runs(blip: &Blip) -> Vec<(String, bool, bool, Option<String>)> {
+        blip.spans
+            .iter()
+            .map(|span| (span.text.clone(), span.bold, span.italic, span.link.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn rich_text_marks_are_kept_merged_and_replayed() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Hello brave world").unwrap();
+        let run = |text: &str, bold, italic, link: Option<&str>| {
+            (text.to_owned(), bold, italic, link.map(str::to_owned))
+        };
+        assert_eq!(
+            runs(&wave.blip(blip).unwrap()),
+            [run("Hello brave world", false, false, None)]
+        );
+
+        wave.format_blip(blip, ADA, 6, 5, &Format::Bold(true))
+            .unwrap();
+        wave.format_blip(blip, BOB, 0, 11, &Format::Italic(true))
+            .unwrap();
+        let link = Format::Link(Some("https://example.org/".to_owned()));
+        wave.format_blip(blip, BOB, 12, 5, &link).unwrap();
+        let formatted = [
+            run("Hello ", false, true, None),
+            run("brave", true, true, None),
+            run(" ", false, false, None),
+            run("world", false, false, Some("https://example.org/")),
+        ];
+        let read = wave.blip(blip).unwrap();
+        assert_eq!(runs(&read), formatted);
+        // The plain text is unchanged, and is the runs joined.
+        assert_eq!(read.text, "Hello brave world");
+        let joined: String = read.spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(joined, read.text);
+        // Formatting is a change to the blip like any other.
+        assert_eq!(wave.last_modified(blip).unwrap(), Some(wave.seq()));
+
+        // Text typed at the end of bold text is bold; at the end of a link
+        // it is not part of the link.
+        wave.edit_blip(blip, ADA, 11, 0, "st").unwrap();
+        wave.edit_blip(blip, ADA, 19, 0, "!").unwrap();
+        let read = wave.blip(blip).unwrap();
+        assert_eq!(read.text, "Hello bravest world!");
+        assert_eq!(runs(&read)[1], run("bravest", true, true, None));
+        assert_eq!(runs(&read)[4], run("!", false, false, None));
+
+        // A replica formats while the server's copy is edited, and both
+        // end up the same. Marks can be taken off again.
+        let mut bob = replica(&wave, BOB);
+        bob.format_blip(blip, 0, 5, &Format::Bold(true)).unwrap();
+        bob.format_blip(blip, 14, 5, &Format::Link(None)).unwrap();
+        bob.format_blip(blip, 6, 7, &Format::Italic(false)).unwrap();
+        wave.edit_blip(blip, ADA, 0, 0, "Oh. ").unwrap();
+        let update = bob.take_update().unwrap().unwrap();
+        wave.apply_update(BOB, &update).unwrap().unwrap();
+        bob.import(&wave.export_snapshot().unwrap()).unwrap();
+        let merged = [
+            run("Oh. ", false, false, None),
+            run("Hello", true, true, None),
+            run(" ", false, true, None),
+            run("bravest", true, false, None),
+            run(" world!", false, false, None),
+        ];
+        assert_eq!(runs(&wave.blip(blip).unwrap()), merged);
+        assert_eq!(runs(&bob.blip(blip).unwrap()), merged);
+        let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert_eq!(runs(&replayed.blip(blip).unwrap()), merged);
+
+        // Out of range, and on a deleted blip, formatting is refused. A
+        // deleted blip has no runs.
+        assert!(matches!(
+            wave.format_blip(blip, ADA, 20, 9, &Format::Bold(true)),
+            Err(WaveError::OutOfRange { .. })
+        ));
+        wave.reply(blip, BOB, "A reply").unwrap();
+        wave.delete_blip(blip, ADA).unwrap();
+        assert!(matches!(
+            wave.format_blip(blip, ADA, 0, 1, &Format::Bold(true)),
+            Err(WaveError::DeletedBlip(_))
+        ));
+        assert_eq!(wave.blip(blip).unwrap().spans, []);
     }
 }
