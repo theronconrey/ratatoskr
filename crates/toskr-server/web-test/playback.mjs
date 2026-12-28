@@ -154,6 +154,23 @@ try {
     JSON.stringify(dragged.past) === JSON.stringify(seen.steps.find((step) => step.seq === middle).texts),
     "the slider shows the same as stepping there",
   );
+  // Moving away and straight back, before the other step has arrived,
+  // leaves the step that was shown on screen, not a notice in its place.
+  await browser.value(`(() => {
+    document.querySelector("#playback-forward").click();
+    document.querySelector("#playback-back").click();
+  })()`);
+  await sleep(600);
+  const returned = await shownAt(middle, "the step returned to");
+  seen.awayAndBack = { seq: middle, texts: returned.past, showing: returned.showing };
+  check(
+    returned.showing === "past" && JSON.stringify(returned.past) === JSON.stringify(dragged.past),
+    "the step returned to is drawn",
+  );
+  check(
+    !(await browser.value(`document.querySelector("#past").textContent.includes("Fetching")`)),
+    "no notice is left over it",
+  );
   // The slider with the keyboard, as someone using it without a mouse would.
   await browser.value(`document.querySelector("#playback-slider").focus()`);
   await browser.press("ArrowRight", 39);

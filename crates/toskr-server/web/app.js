@@ -759,6 +759,7 @@ function closePlayback() {
   $("history-toggle").setAttribute("aria-expanded", "false");
   $("past").hidden = true;
   $("past").replaceChildren();
+  delete $("past").dataset.seq;
   $("conversation").hidden = false;
   delete $("playback-where").dataset.seq;
   if (open) drawParticipants();
@@ -860,6 +861,7 @@ function drawPlayback() {
     }
     $("past").hidden = true;
     $("past").replaceChildren();
+    delete $("past").dataset.seq;
     $("conversation").hidden = false;
     where.dataset.seq = String(playback.at);
     where.dataset.showing = "now";
@@ -874,10 +876,16 @@ function drawPlayback() {
       document.activeElement.blur();
     }
     if (showingPast) {
+      // The step held may have been covered by the notice below while
+      // another was on its way: it is drawn again if it is not on screen.
+      if ($("past").dataset.seq !== String(playback.at)) {
+        drawPast(playback.past.conversation, playback.at);
+      }
       where.dataset.seq = String(playback.at);
       where.dataset.showing = "past";
     } else {
       $("past").replaceChildren(el("p", "empty", "Fetching this step…"));
+      delete $("past").dataset.seq;
       where.dataset.showing = "loading";
     }
   }
@@ -919,7 +927,7 @@ async function fetchPast(open, playback, seq) {
     if (playback.at === seq) {
       playback.past?.conversation.doc.free?.();
       playback.past = { seq, conversation, participants: at.participants };
-      drawPast(conversation);
+      drawPast(conversation, seq);
     } else {
       conversation.doc.free?.();
     }
@@ -933,7 +941,7 @@ async function fetchPast(open, playback, seq) {
         // held, or the wave as it is now.
         playback.wanted = null;
         playback.at = playback.past ? playback.past.seq : playback.end;
-        if (playback.past) drawPast(playback.past.conversation);
+        if (playback.past) drawPast(playback.past.conversation, playback.past.seq);
       }
     }
   } finally {
@@ -948,8 +956,8 @@ async function fetchPast(open, playback, seq) {
   }
 }
 
-// Draws a conversation as it stood, for reading only.
-function drawPast(conversation) {
+// Draws a conversation as it stood at position `seq`, for reading only.
+function drawPast(conversation, seq) {
   const thread = (id) => {
     const nodes = [];
     for (const blip of conversation.blipsIn(id)) {
@@ -989,6 +997,7 @@ function drawPast(conversation) {
   $("past").replaceChildren(
     ...(nodes.length > 0 ? nodes : [el("p", "empty", "Nothing had been written yet.")]),
   );
+  $("past").dataset.seq = String(seq);
 }
 
 // --------------------------------------------------------------- presence
