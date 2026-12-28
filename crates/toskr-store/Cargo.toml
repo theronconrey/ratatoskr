@@ -13,3 +13,8 @@ workspace = true
 argon2 = { workspace = true }
 rusqlite = { workspace = true }
 sha2 = { workspace = true }
+
+[dev-dependencies]
+# For the tests of search, which index real waves. The wave model depends
+# on this crate, which Cargo allows of a dependency used only by tests.
+toskr-wave = { path = "../toskr-wave" }

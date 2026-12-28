@@ -23,8 +23,14 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+mod contacts;
+mod search;
+
+pub use contacts::{Contact, MAX_CONTACT_NAME_BYTES, MAX_CONTACTS};
+pub use search::{MAX_QUERY_BYTES, MAX_SEARCH_HITS, SEARCH_INDEX_VERSION, SearchHit};
+
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// The longest name a local account can have, in bytes. This is also the
 /// limit on the part of an email address before the `@`.
@@ -352,6 +358,20 @@ PRAGMA user_version = 10;
 COMMIT;
 ";
 
+/// Version 11: each account's contacts.
+const SCHEMA_V11: &str = "
+BEGIN;
+CREATE TABLE contact (
+    owner    TEXT NOT NULL REFERENCES account (address),
+    address  TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (owner, address)
+) STRICT, WITHOUT ROWID;
+PRAGMA user_version = 11;
+COMMIT;
+";
+
 /// What a participant may do in a wavelet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -670,6 +690,15 @@ pub enum StoreError {
     UnknownWavelet { wave: String, wavelet: String },
     /// The password could not be hashed, or a stored hash is malformed.
     PasswordHash(String),
+    /// There is no account with this address.
+    UnknownAccount(String),
+    /// A contact's name is too long or holds control characters.
+    InvalidContactName(String),
+    /// The account already has as many contacts as it can keep.
+    TooManyContacts(usize),
+    /// The search index beside the store cannot be used. It holds nothing
+    /// that is not in the store, so its file can be deleted.
+    SearchIndex { path: String, reason: String },
 }
 
 impl fmt::Display for StoreError {
@@ -717,6 +746,20 @@ impl fmt::Display for StoreError {
                 write!(f, "the wave {wave} has no wavelet {wavelet}")
             }
             Self::PasswordHash(reason) => write!(f, "password hashing failed: {reason}"),
+            Self::UnknownAccount(address) => write!(f, "there is no account for {address}"),
+            Self::InvalidContactName(name) => write!(
+                f,
+                "'{name}' cannot be a contact's name: at most {MAX_CONTACT_NAME_BYTES} bytes \
+                 and no control characters"
+            ),
+            Self::TooManyContacts(limit) => {
+                write!(f, "an account can keep at most {limit} contacts")
+            }
+            Self::SearchIndex { path, reason } => write!(
+                f,
+                "the search index at {path} cannot be used ({reason}); it holds nothing that \
+                 is not in the store, so it can be deleted and rebuilt"
+            ),
         }
     }
 }
@@ -870,16 +913,20 @@ impl Store {
     /// Opens the store at `path` for the server whose domain is `domain`,
     /// creating it if it does not exist. A store is bound to the domain it
     /// was first opened with and refuses any other.
+    ///
+    /// The search index is kept beside it, in the file
+    /// [`Store::search_index_path`] names, and is made if it is not there.
     pub fn open(path: impl AsRef<Path>, domain: &str) -> Result<Self> {
-        Self::prepare(Connection::open(path)?, domain)
+        let index = search::index_path(path.as_ref());
+        Self::prepare(Connection::open(path)?, domain, Some(&index))
     }
 
     /// Opens a store that lives only in memory, for tests and trials.
     pub fn open_in_memory(domain: &str) -> Result<Self> {
-        Self::prepare(Connection::open_in_memory()?, domain)
+        Self::prepare(Connection::open_in_memory()?, domain, None)
     }
 
-    fn prepare(conn: Connection, domain: &str) -> Result<Self> {
+    fn prepare(conn: Connection, domain: &str, index: Option<&Path>) -> Result<Self> {
         let domain = normalize_domain(domain)?;
         let found = read_schema_version(&conn)?;
         if found > SCHEMA_VERSION {
@@ -924,6 +971,9 @@ impl Store {
             if found < 10 {
                 conn.execute_batch(SCHEMA_V10)?;
             }
+            if found < 11 {
+                conn.execute_batch(SCHEMA_V11)?;
+            }
             let broken: Option<String> = conn
                 .query_row(
                     "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
@@ -945,6 +995,7 @@ impl Store {
                 given: domain,
             });
         }
+        search::attach(&conn, index)?;
         Ok(Self { conn, domain })
     }
 
@@ -1084,6 +1135,7 @@ impl Store {
                 params![wave.id, ROOT_WAVELET, created_at],
             )?;
             tx.commit()?;
+            search::index_title(&self.conn, &wave.id, &wave.title)?;
             return Ok(wave);
         }
         Err(StoreError::WaveExists(format!("{}/w+…", self.domain)))
@@ -1130,6 +1182,7 @@ impl Store {
         if changed == 0 {
             return Err(StoreError::UnknownWave(id.to_owned()));
         }
+        search::index_title(&self.conn, id, title)?;
         self.wave(id)?
             .ok_or_else(|| StoreError::UnknownWave(id.to_owned()))
     }

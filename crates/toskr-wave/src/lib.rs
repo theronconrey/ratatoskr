@@ -2132,11 +2132,104 @@ impl<'s> Wavelet<'s> {
         )?;
         // If nobody else wrote in between, this wave is now level with the
         // log. Otherwise `refresh` picks up the entries it has not seen.
-        if seq == self.seq + 1 {
+        let level = seq == self.seq + 1;
+        if level {
             self.seq = seq;
         }
+        // The change is logged whatever becomes of the search index, which
+        // holds nothing the log does not. If indexing fails the index is
+        // left behind for this conversation, which the store can tell, and
+        // it is indexed whole at the next change or the next catch-up.
+        let _ = self.index_change(seq, level, touched);
         Ok(seq)
     }
+
+    /// Brings the search index up to date with the change just logged at
+    /// position `seq`, which touched the blips `touched`.
+    fn index_change(&mut self, seq: u64, level: bool, touched: &[BlipId]) -> Result<()> {
+        if !self.id.starts_with(CONVERSATION_PREFIX) {
+            // Only conversations are searched: never a participant's own
+            // data.
+            return Ok(());
+        }
+        if level {
+            let items: Vec<(String, Option<String>)> = touched
+                .iter()
+                .map(|id| (id.to_string(), self.searchable(*id)))
+                .collect();
+            // A blip that is gone may have taken others with it, so then,
+            // and when the index does not hold the conversation as it
+            // stood before this change, the whole of it is indexed.
+            let nothing_gone = items.iter().all(|(_, text)| text.is_some());
+            if nothing_gone && self.store.index_items(&self.wave, &self.id, seq, &items)? {
+                return Ok(());
+            }
+        }
+        self.index_for_search()
+    }
+
+    /// The text of a blip that search should find, or `None` for a blip
+    /// that is deleted or not there.
+    fn searchable(&self, id: BlipId) -> Option<String> {
+        self.document
+            .blip(id)
+            .ok()
+            .filter(|blip| !blip.deleted)
+            .map(|blip| blip.text)
+    }
+
+    /// Indexes the whole conversation for search, as its log stands now,
+    /// replacing what the index held for it. Does nothing for a wavelet
+    /// that is not a conversation.
+    pub fn index_for_search(&mut self) -> Result<()> {
+        if !self.id.starts_with(CONVERSATION_PREFIX) {
+            return Ok(());
+        }
+        self.refresh()?;
+        let items: Vec<(String, String)> = self
+            .document
+            .all_blips()
+            .into_iter()
+            .filter_map(|id| Some((id.to_string(), self.searchable(id)?)))
+            .collect();
+        self.store
+            .index_wavelet(&self.wave, &self.id, self.last_update()?, &items)?;
+        Ok(())
+    }
+
+    /// The log position of the newest change to the document that this
+    /// handle has seen.
+    fn last_update(&self) -> Result<u64> {
+        Ok(self
+            .store
+            .log_entries(&self.wave, &self.id, 0, usize::MAX)?
+            .into_iter()
+            .filter(|entry| entry.kind == KIND_UPDATE && entry.seq <= self.seq)
+            .map(|entry| entry.seq)
+            .next_back()
+            .unwrap_or(0))
+    }
+}
+
+/// Indexes for search every conversation whose text in the index is not
+/// that of its newest change, and every title that is not as it is now.
+/// Returns how many conversations were indexed. After the index has been
+/// deleted or emptied that is all of them: the index holds nothing that
+/// this cannot put back from the store.
+pub fn catch_up_search_index(store: &Store) -> Result<usize> {
+    store.index_titles()?;
+    let behind = store.search_index_behind()?;
+    for (wave, wavelet) in &behind {
+        Wavelet::open(store, wave, wavelet)?.index_for_search()?;
+    }
+    Ok(behind.len())
+}
+
+/// Empties the search index and builds it again from the store. Returns
+/// how many conversations were indexed.
+pub fn rebuild_search_index(store: &Store) -> Result<usize> {
+    store.clear_search_index()?;
+    catch_up_search_index(store)
 }
 
 #[cfg(test)]

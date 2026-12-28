@@ -1698,6 +1698,7 @@ dependencies = [
  "argon2",
  "rusqlite",
  "sha2",
+ "toskr-wave",
 ]
 
 [[package]]
