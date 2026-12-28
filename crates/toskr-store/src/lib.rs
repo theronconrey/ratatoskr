@@ -698,6 +698,9 @@ pub enum StoreError {
     ContactAddressTooLong(usize),
     /// The account already has as many contacts as it can keep.
     TooManyContacts(usize),
+    /// The store was opened by a path under which the search index kept
+    /// beside it would be the store's own file. Nothing was changed.
+    StorePathNotPlain(String),
     /// The search index beside the store cannot be used. It holds nothing
     /// that is not in the store, so its file can be deleted.
     SearchIndex { path: String, reason: String },
@@ -760,6 +763,11 @@ impl fmt::Display for StoreError {
             Self::TooManyContacts(limit) => {
                 write!(f, "an account can keep at most {limit} contacts")
             }
+            Self::StorePathNotPlain(path) => write!(
+                f,
+                "the search index's path, {path}, names the store itself: give the store as a \
+                 plain file path"
+            ),
             Self::SearchIndex { path, reason } => write!(
                 f,
                 "the search index at {path} cannot be used ({reason}); it holds nothing that \

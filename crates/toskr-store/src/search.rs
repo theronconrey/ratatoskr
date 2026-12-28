@@ -127,7 +127,11 @@ pub(crate) fn attach(conn: &Connection, path: Option<&Path>) -> Result<()> {
         }
         Ok(())
     };
-    ready().map_err(|err| unusable(path, &err))
+    ready().map_err(|err| match err {
+        // Not an index that can be deleted: it is the store.
+        rusqlite::Error::InvalidPath(_) => StoreError::StorePathNotPlain(target.clone()),
+        other => unusable(path, &other),
+    })
 }
 
 /// Sets, or with `None` or blank text removes, what the index holds for one
@@ -436,7 +440,7 @@ impl Store {
         let stale: Vec<(String, String)> = {
             let mut query = self.conn.prepare(
                 "SELECT w.id, w.title FROM main.wave w
-                 WHERE w.title IS NOT (
+                 WHERE replace(replace(w.title, char(2), ' '), char(3), ' ') IS NOT (
                      SELECT b.text FROM search.item i JOIN search.body b ON b.rowid = i.id
                      WHERE i.wave_id = w.id AND i.wavelet_id = '' AND i.item = ''
                  ) AND NOT (trim(w.title) = '' AND NOT EXISTS (

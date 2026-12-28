@@ -797,8 +797,16 @@ fn index_rebuilds_from_store_and_holds_nothing_the_store_does_not() {
     let tricky = format!("file:{}?x=1", file.0.display());
     assert!(matches!(
         Store::open(&tricky, DOMAIN),
-        Err(StoreError::SearchIndex { .. })
+        Err(StoreError::StorePathNotPlain(_))
     ));
+    // A title with the marks of a snippet in it is indexed once, cleaned,
+    // and is not thought stale at every catch-up after.
+    let store = Store::open(&file.0, DOMAIN).unwrap();
+    let odd = Wave::create(&store, "Odd \u{2}title\u{3} gannet", ADA).unwrap();
+    assert_eq!(found(&store, ADA, "gannet"), [odd.id()]);
+    assert_eq!(store.index_titles().unwrap(), 0);
+    drop(odd);
+    drop(store);
     let store = Store::open(&file.0, DOMAIN).unwrap();
     assert_eq!(store.schema_version().unwrap(), version);
     assert_eq!(found(&store, ADA, "plover").len(), 1);

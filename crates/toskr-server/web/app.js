@@ -34,12 +34,7 @@ function el(tag, className, text) {
 function button(label, action, title) {
   const node = el("button", null, label);
   node.type = "button";
-  if (title) {
-    node.title = title;
-    // Buttons that look alike, such as one for each contact, are told
-    // apart by what they are said to do.
-    node.setAttribute("aria-label", title);
-  }
+  if (title) node.title = title;
   node.addEventListener("click", action);
   return node;
 }
@@ -336,6 +331,11 @@ function drawContacts() {
           `Remove ${contact.address} from your contacts`,
         ),
       );
+      // The buttons of every contact read alike, so each is named with
+      // its own words first and then whose it is.
+      for (const each of item.querySelectorAll("button")) {
+        each.setAttribute("aria-label", `${each.textContent}: ${contact.address}`);
+      }
       return item;
     }),
   );
