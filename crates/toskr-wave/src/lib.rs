@@ -18,8 +18,8 @@ use std::fmt;
 
 use loro::cursor::{Cursor, Side};
 use loro::{
-    ContainerID, ExportMode, ID, JsonOpContent, JsonTreeOp, LoroDoc, LoroMap, LoroText, LoroTree,
-    LoroValue, TreeID, TreeParentId, VersionVector,
+    ContainerID, ContainerTrait, ExportMode, ID, JsonOpContent, JsonTreeOp, LoroDoc, LoroMap,
+    LoroText, LoroTree, LoroValue, TreeID, TreeParentId, VersionVector,
 };
 use toskr_store::{Head, KIND_UPDATE, NewChange, ROOT_WAVELET, Store, StoreError};
 
@@ -34,6 +34,9 @@ pub const ENCODING: u32 = 1;
 const BLIPS: &str = "blips";
 const TEXT: &str = "text";
 const ANCHOR: &str = "anchor";
+/// The key that marks a node of the tree as a thread, and its value.
+const KIND: &str = "kind";
+const KIND_THREAD: &str = "thread";
 
 /// Why a wave operation failed.
 #[derive(Debug)]
@@ -46,6 +49,8 @@ pub enum WaveError {
     NotParticipant(String),
     /// No blip has this id.
     UnknownBlip(String),
+    /// No such thread in this wave.
+    UnknownThread(String),
     /// The position is past the end of the blip's text.
     OutOfRange { position: usize, length: usize },
     /// The update builds on changes this document does not have. Nothing
@@ -72,6 +77,7 @@ impl fmt::Display for WaveError {
                 write!(f, "{address} is not a participant of this wave")
             }
             Self::UnknownBlip(id) => write!(f, "there is no blip with id {id}"),
+            Self::UnknownThread(id) => write!(f, "there is no thread with id {id}"),
             Self::OutOfRange { position, length } => write!(
                 f,
                 "position {position} is past the end of the text, which is {length} long"
@@ -133,11 +139,36 @@ impl std::str::FromStr for BlipId {
     }
 }
 
+/// Identifies a thread within its wavelet. Stable for the life of the
+/// wavelet, so that state kept elsewhere, such as whether a participant has
+/// a thread collapsed, can refer to it. The id has no other meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ThreadId(TreeID);
+
+impl fmt::Display for ThreadId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::str::FromStr for ThreadId {
+    type Err = WaveError;
+
+    fn from_str(text: &str) -> Result<Self> {
+        TreeID::try_from(text)
+            .map(Self)
+            .map_err(|_| WaveError::UnknownThread(text.to_owned()))
+    }
+}
+
 /// A blip as it stands now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Blip {
     pub id: BlipId,
-    /// The blip this one replies to, or `None` for a blip that starts a thread.
+    /// The thread the blip is in, or `None` for the wavelet's root thread,
+    /// which its top-level blips form.
+    pub thread: Option<ThreadId>,
+    /// The blip its thread replies to, or `None` in the root thread.
     pub parent: Option<BlipId>,
     /// The writer id the blip was created under. This is part of the blip's
     /// id and cannot be changed afterwards by anyone.
@@ -151,9 +182,20 @@ pub struct Blip {
     /// own claim: the server does not check it against its clock.
     pub created_at: i64,
     pub text: String,
-    /// For an inline reply, where in the parent's text it is anchored now,
-    /// counted in characters. `None` for a reply that follows its parent.
+}
+
+/// A thread as it stands now: a run of blips, each continuing the one
+/// before, that together reply to one blip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thread {
+    pub id: ThreadId,
+    /// The blip this thread replies to.
+    pub blip: BlipId,
+    /// For an inline thread, where in that blip's text it is anchored now,
+    /// counted in characters. `None` for a thread that follows the blip.
     pub anchor: Option<usize>,
+    /// The blips in the thread, in order.
+    pub blips: Vec<BlipId>,
 }
 
 /// A wave's shared document: the tree of blips, without any storage.
@@ -465,22 +507,38 @@ impl Document {
         Ok(Some(bytes))
     }
 
-    /// Starts a new thread with a blip at the end of the wave.
+    // The conversation's structure, as in Wave's conversation model: a
+    // blip contains threads and a thread contains blips. The wavelet's
+    // top-level blips form its root thread, which has no node of its own.
+    // In the tree, the children of the root and of a thread node are blips,
+    // and the children of a blip node are threads. A thread node is one
+    // whose map says so under `kind`; any other node is a blip.
+    //
+    // The server does not check the structure of what participants submit,
+    // so reading has to cope with anything: a node in a place its kind does
+    // not belong is passed over, and a part that is missing or of the wrong
+    // type reads as empty.
+
+    /// Adds a blip at the end of the wavelet's root thread.
     ///
     /// A blip's author is whoever owns the writer id it is created under;
     /// see [`Document::set_writer`].
     pub fn add_blip(&self, text: &str) -> Result<BlipId> {
-        self.new_blip(TreeParentId::Root, text, None)
+        self.doc.commit();
+        self.new_blip(TreeParentId::Root, text)
     }
 
-    /// Adds a reply that follows the blip it answers.
+    /// Replies to a blip: starts a new thread under it, holding one blip.
+    /// The thread follows the blip it answers.
     pub fn reply(&self, to: BlipId, text: &str) -> Result<BlipId> {
         self.require_blip(to)?;
-        self.new_blip(TreeParentId::Node(to.0), text, None)
+        let thread = self.new_thread(to, None)?;
+        self.new_blip(TreeParentId::Node(thread.0), text)
     }
 
-    /// Adds a reply anchored at character `position` inside the text of the
-    /// blip it answers. The anchor moves with the text as it is edited.
+    /// Replies to a blip in a new thread anchored at character `position`
+    /// inside the blip's text. The anchor belongs to the thread and moves
+    /// with the text as it is edited.
     pub fn reply_inline(&self, to: BlipId, position: usize, text: &str) -> Result<BlipId> {
         let parent_text = self.text_of(to)?;
         let length = parent_text.len_unicode();
@@ -490,18 +548,38 @@ impl Document {
         let cursor = parent_text
             .get_cursor(position, Side::Left)
             .ok_or(WaveError::OutOfRange { position, length })?;
-        self.new_blip(TreeParentId::Node(to.0), text, Some(cursor))
+        let thread = self.new_thread(to, Some(cursor))?;
+        self.new_blip(TreeParentId::Node(thread.0), text)
     }
 
-    fn new_blip(&self, parent: TreeParentId, text: &str, anchor: Option<Cursor>) -> Result<BlipId> {
-        // Each blip starts a change of its own, with its own time.
+    /// Adds a blip at the end of an existing thread, continuing it. To
+    /// continue the root thread, use [`Document::add_blip`].
+    pub fn continue_thread(&self, thread: ThreadId, text: &str) -> Result<BlipId> {
+        self.require_thread(thread)?;
+        self.doc.commit();
+        self.new_blip(TreeParentId::Node(thread.0), text)
+    }
+
+    fn new_thread(&self, under: BlipId, anchor: Option<Cursor>) -> Result<ThreadId> {
+        // A reply starts a change of its own, with its own time.
         self.doc.commit();
         let tree = self.tree();
-        let node = tree.create(parent).map_err(document)?;
+        let node = tree.create(TreeParentId::Node(under.0)).map_err(document)?;
         let meta = tree.get_meta(node).map_err(document)?;
+        meta.insert(KIND, KIND_THREAD).map_err(document)?;
         if let Some(cursor) = anchor {
             meta.insert(ANCHOR, cursor.encode()).map_err(document)?;
         }
+        Ok(ThreadId(node))
+    }
+
+    /// Adds a blip under the root or a thread. The caller has committed what
+    /// came before, so that the blip, with the thread it may have been
+    /// started with, is a change of its own with its own time.
+    fn new_blip(&self, parent: TreeParentId, text: &str) -> Result<BlipId> {
+        let tree = self.tree();
+        let node = tree.create(parent).map_err(document)?;
+        let meta = tree.get_meta(node).map_err(document)?;
         let body = meta
             .insert_container(TEXT, LoroText::new())
             .map_err(document)?;
@@ -547,41 +625,98 @@ impl Document {
             .doc
             .get_change(ID::new(writer, id.0.counter))
             .map_or(0, |change| change.timestamp);
-        let anchor = match meta.get(ANCHOR).map(|value| value.get_deep_value()) {
-            Some(LoroValue::Binary(bytes)) => self.resolve_anchor(&bytes),
-            _ => None,
+        let tree = self.tree();
+        // Where the blip is: in the root thread, or in a thread under a
+        // blip. Anything else is a blip out of place, and says so by having
+        // neither.
+        let (thread, parent) = match tree.parent(id.0) {
+            Some(TreeParentId::Node(above)) if self.is_thread(above) => match tree.parent(above) {
+                Some(TreeParentId::Node(blip)) if !self.is_thread(blip) => {
+                    (Some(ThreadId(above)), Some(BlipId(blip)))
+                }
+                _ => (Some(ThreadId(above)), None),
+            },
+            Some(TreeParentId::Node(above)) => (None, Some(BlipId(above))),
+            _ => (None, None),
         };
-        let parent = match self.tree().parent(id.0) {
-            Some(TreeParentId::Node(parent)) => Some(BlipId(parent)),
-            _ => None,
+        // A blip whose text is missing or is not text reads as empty.
+        let text = match meta.get(TEXT).map(|value| value.into_container()) {
+            Some(Ok(container)) => container
+                .into_text()
+                .map(|text| text.to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
         };
         Ok(Blip {
             id,
+            thread,
             parent,
             writer,
             author: self.writers.get(&writer).cloned(),
             created_at,
-            text: self.text_of(id)?.to_string(),
-            anchor,
+            text,
         })
     }
 
-    /// The blips directly under `parent`, in order: the wave's threads for
-    /// `None`, or the replies to a blip.
-    pub fn blips_under(&self, parent: Option<BlipId>) -> Result<Vec<Blip>> {
-        let parent = match parent {
+    /// One thread as it stands now.
+    pub fn thread(&self, id: ThreadId) -> Result<Thread> {
+        let (meta, blip) = self.require_thread(id)?;
+        // An anchor that is missing, is not an anchor or no longer points
+        // into the blip's text leaves a thread that follows its blip.
+        let anchor = match meta.get(ANCHOR).map(|value| value.get_deep_value()) {
+            Some(LoroValue::Binary(bytes)) => self.resolve_anchor(blip, &bytes),
+            _ => None,
+        };
+        Ok(Thread {
+            id,
+            blip,
+            anchor,
+            blips: self.blip_nodes(TreeParentId::Node(id.0)),
+        })
+    }
+
+    /// The threads that reply to a blip, in the order they were started.
+    pub fn threads(&self, blip: BlipId) -> Result<Vec<Thread>> {
+        self.require_blip(blip)?;
+        Ok(self
+            .tree()
+            .children(TreeParentId::Node(blip.0))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|node| self.thread(ThreadId(node)).ok())
+            .collect())
+    }
+
+    /// The blips of a thread, in order: of the wavelet's root thread for
+    /// `None`.
+    pub fn blips_in(&self, thread: Option<ThreadId>) -> Result<Vec<Blip>> {
+        let parent = match thread {
             Some(id) => {
-                self.require_blip(id)?;
+                self.require_thread(id)?;
                 TreeParentId::Node(id.0)
             }
             None => TreeParentId::Root,
         };
-        self.tree()
-            .children(parent)
-            .unwrap_or_default()
+        Ok(self
+            .blip_nodes(parent)
             .into_iter()
-            .map(|node| self.blip(BlipId(node)))
-            .collect()
+            .filter_map(|id| self.blip(id).ok())
+            .collect())
+    }
+
+    /// The blips directly under `parent`, in order: the wavelet's root
+    /// thread for `None`, or every blip that replies to a blip, thread by
+    /// thread. Use [`Document::threads`] to tell the threads apart.
+    pub fn blips_under(&self, parent: Option<BlipId>) -> Result<Vec<Blip>> {
+        let Some(parent) = parent else {
+            return self.blips_in(None);
+        };
+        Ok(self
+            .threads(parent)?
+            .into_iter()
+            .flat_map(|thread| thread.blips)
+            .filter_map(|id| self.blip(id).ok())
+            .collect())
     }
 
     /// The whole document as a plain value. Two documents with equal content
@@ -597,12 +732,55 @@ impl Document {
         tree
     }
 
-    fn require_blip(&self, id: BlipId) -> Result<LoroMap> {
+    /// Whether a node of the tree is there and not deleted.
+    fn is_live(&self, node: TreeID) -> bool {
         let tree = self.tree();
-        if !tree.contains(id.0) || tree.is_node_deleted(&id.0).unwrap_or(true) {
+        tree.contains(node) && !tree.is_node_deleted(&node).unwrap_or(true)
+    }
+
+    /// Whether a node of the tree is marked as a thread.
+    fn is_thread(&self, node: TreeID) -> bool {
+        let Ok(meta) = self.tree().get_meta(node) else {
+            return false;
+        };
+        matches!(
+            meta.get(KIND).map(|value| value.get_deep_value()),
+            Some(LoroValue::String(kind)) if kind.as_str() == KIND_THREAD
+        )
+    }
+
+    /// The children of a node that are blips, in order. A thread found
+    /// where a blip belongs is passed over.
+    fn blip_nodes(&self, parent: TreeParentId) -> Vec<BlipId> {
+        self.tree()
+            .children(parent)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|node| !self.is_thread(*node))
+            .map(BlipId)
+            .collect()
+    }
+
+    fn require_blip(&self, id: BlipId) -> Result<LoroMap> {
+        if !self.is_live(id.0) || self.is_thread(id.0) {
             return Err(WaveError::UnknownBlip(id.to_string()));
         }
-        tree.get_meta(id.0).map_err(document)
+        self.tree().get_meta(id.0).map_err(document)
+    }
+
+    /// A thread's map and the blip it replies to. A thread node that is not
+    /// directly under a blip is not a thread of the conversation.
+    fn require_thread(&self, id: ThreadId) -> Result<(LoroMap, BlipId)> {
+        let unknown = || WaveError::UnknownThread(id.to_string());
+        if !self.is_live(id.0) || !self.is_thread(id.0) {
+            return Err(unknown());
+        }
+        let tree = self.tree();
+        let blip = match tree.parent(id.0) {
+            Some(TreeParentId::Node(above)) if !self.is_thread(above) => BlipId(above),
+            _ => return Err(unknown()),
+        };
+        Ok((tree.get_meta(id.0).map_err(document)?, blip))
     }
 
     fn text_of(&self, id: BlipId) -> Result<LoroText> {
@@ -613,8 +791,13 @@ impl Document {
             .ok_or_else(|| WaveError::Document(format!("blip {id} has no text")))
     }
 
-    fn resolve_anchor(&self, encoded: &[u8]) -> Option<usize> {
+    /// Where an anchor stands now in `blip`'s text, if it is an anchor into
+    /// that text.
+    fn resolve_anchor(&self, blip: BlipId, encoded: &[u8]) -> Option<usize> {
         let cursor = Cursor::decode(encoded).ok()?;
+        if cursor.container != self.text_of(blip).ok()?.id() {
+            return None;
+        }
         let found = self.doc.get_cursor_pos(&cursor).ok()?;
         Some(found.current.pos)
     }
@@ -917,6 +1100,19 @@ impl<'s> Wavelet<'s> {
         Ok(id)
     }
 
+    /// Adds a blip at the end of an existing thread, continuing it.
+    pub fn continue_thread(
+        &mut self,
+        thread: ThreadId,
+        author: &str,
+        text: &str,
+    ) -> Result<BlipId> {
+        let author = self.write_as(author)?;
+        let id = self.document.continue_thread(thread, text)?;
+        self.log(&author)?;
+        Ok(id)
+    }
+
     /// Edits a blip's text: removes `delete` characters at `position`, then
     /// inserts `insert` there. Any participant may edit any blip.
     pub fn edit_blip(
@@ -991,6 +1187,25 @@ impl<'s> Wavelet<'s> {
     /// One blip as it stands now.
     pub fn blip(&self, id: BlipId) -> Result<Blip> {
         self.with_author(self.document.blip(id)?)
+    }
+
+    /// One thread as it stands now.
+    pub fn thread(&self, id: ThreadId) -> Result<Thread> {
+        self.document.thread(id)
+    }
+
+    /// The threads that reply to a blip, in the order they were started.
+    pub fn threads(&self, blip: BlipId) -> Result<Vec<Thread>> {
+        self.document.threads(blip)
+    }
+
+    /// The blips of a thread, in order: of the root thread for `None`.
+    pub fn blips_in(&self, thread: Option<ThreadId>) -> Result<Vec<Blip>> {
+        self.document
+            .blips_in(thread)?
+            .into_iter()
+            .map(|blip| self.with_author(blip))
+            .collect()
     }
 
     /// The blips directly under `parent`, in order: the wave's threads for
@@ -1096,6 +1311,13 @@ mod tests {
         document
     }
 
+    /// Where the thread a blip is in is anchored in the text of the blip
+    /// it replies to, if it is an inline thread.
+    fn anchor_of(wavelet: &Wavelet<'_>, blip: BlipId) -> Option<usize> {
+        let thread = wavelet.blip(blip).unwrap().thread?;
+        wavelet.thread(thread).unwrap().anchor
+    }
+
     /// A new wave's main conversation, with Ada and Bob taking part.
     fn wave(store: &Store) -> Wavelet<'_> {
         let mut root = Wave::create(store, "Trip plan", ADA)
@@ -1158,15 +1380,15 @@ mod tests {
         let inline_blip = wave.blip(inline).unwrap();
         assert_eq!(inline_blip.parent, Some(blip));
         assert_eq!(inline_blip.author.as_deref(), Some(BOB));
-        assert_eq!(inline_blip.anchor, Some(5));
-        assert_eq!(wave.blip(after).unwrap().anchor, None);
+        assert_eq!(anchor_of(&wave, inline), Some(5));
+        assert_eq!(anchor_of(&wave, after), None);
         assert_eq!(wave.blip(blip).unwrap().parent, None);
 
         // Text typed before the anchor pushes it along; text after does not.
         wave.edit_blip(blip, ADA, 0, 0, "Oh, ").unwrap();
         wave.edit_blip(blip, ADA, 15, 0, "!").unwrap();
         assert_eq!(wave.blip(blip).unwrap().text, "Oh, Hello world!");
-        assert_eq!(wave.blip(inline).unwrap().anchor, Some(9));
+        assert_eq!(anchor_of(&wave, inline), Some(9));
 
         let replies: Vec<BlipId> = wave
             .blips_under(Some(blip))
@@ -1191,7 +1413,7 @@ mod tests {
         ));
         // The end of the text is a valid place to anchor.
         let at_end = wave.reply_inline(blip, 2, BOB, "!").unwrap();
-        assert_eq!(wave.blip(at_end).unwrap().anchor, Some(2));
+        assert_eq!(anchor_of(&wave, at_end), Some(2));
     }
 
     #[test]
@@ -1242,7 +1464,7 @@ mod tests {
         assert_eq!(threads[0].text, "Where on earth shall we go?");
         assert_eq!(threads[1].text, "And when?");
         let replies = replayed.blips_under(Some(threads[0].id)).unwrap();
-        assert_eq!(replies[0].anchor, Some(14));
+        assert_eq!(anchor_of(&replayed, replies[0].id), Some(14));
         assert_eq!(replies[1].text, "Lisbon");
     }
 
@@ -2050,5 +2272,422 @@ mod tests {
         assert_eq!(private.participants_at(0).unwrap(), [""; 0]);
         assert_eq!(private.participants_at(1).unwrap(), [BOB]);
         assert_eq!(private.participants().unwrap(), [BOB]);
+    }
+
+    /// A blip's threads as lists of blip ids.
+    fn shape(wavelet: &Wavelet<'_>, blip: BlipId) -> Vec<Vec<BlipId>> {
+        wavelet
+            .threads(blip)
+            .unwrap()
+            .into_iter()
+            .map(|thread| thread.blips)
+            .collect()
+    }
+
+    #[test]
+    fn thread_entity_one_thread_of_two_differs_from_two_threads_of_one() {
+        let store = store();
+        let mut wave = wave(&store);
+        let one = wave.add_blip(ADA, "One thread, two replies").unwrap();
+        let two = wave.add_blip(ADA, "Two threads, one reply each").unwrap();
+
+        // Under the first blip: a reply, and a blip continuing that reply.
+        let first = wave.reply(one, BOB, "b").unwrap();
+        let thread = wave.blip(first).unwrap().thread.unwrap();
+        let second = wave.continue_thread(thread, ADA, "c").unwrap();
+        // Under the second: two separate replies.
+        let left = wave.reply(two, BOB, "b").unwrap();
+        let right = wave.reply(two, ADA, "c").unwrap();
+
+        assert_eq!(shape(&wave, one), [vec![first, second]]);
+        assert_eq!(shape(&wave, two), [vec![left], vec![right]]);
+        // Counting replies alone cannot tell them apart; the threads can.
+        assert_eq!(wave.blips_under(Some(one)).unwrap().len(), 2);
+        assert_eq!(wave.blips_under(Some(two)).unwrap().len(), 2);
+        assert_eq!(wave.threads(one).unwrap().len(), 1);
+        assert_eq!(wave.threads(two).unwrap().len(), 2);
+
+        // Each blip knows its thread and the blip that thread replies to.
+        let in_thread = |blip| {
+            let blip = wave.blip(blip).unwrap();
+            (blip.thread, blip.parent)
+        };
+        assert_eq!(in_thread(first), (Some(thread), Some(one)));
+        assert_eq!(in_thread(second), (Some(thread), Some(one)));
+        let (left_thread, right_thread) = (in_thread(left).0, in_thread(right).0);
+        assert_ne!(left_thread, right_thread);
+        assert_eq!(in_thread(right), (right_thread, Some(two)));
+        // The top-level blips form the root thread, which has no id.
+        assert_eq!(in_thread(one), (None, None));
+        let root: Vec<BlipId> = wave
+            .blips_in(None)
+            .unwrap()
+            .into_iter()
+            .map(|blip| blip.id)
+            .collect();
+        assert_eq!(root, [one, two]);
+
+        // A thread has a stable id that can be written down and read back.
+        let described = wave.thread(thread).unwrap();
+        assert_eq!((described.id, described.blip), (thread, one));
+        assert_eq!(described.blips, [first, second]);
+        assert_eq!(thread.to_string().parse::<ThreadId>().unwrap(), thread);
+        assert!(matches!(
+            "nonsense".parse::<ThreadId>(),
+            Err(WaveError::UnknownThread(_))
+        ));
+
+        // Both shapes, and the thread ids, survive a replay of the log and
+        // reach a replica.
+        let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert_eq!(shape(&replayed, one), [vec![first, second]]);
+        assert_eq!(shape(&replayed, two), [vec![left], vec![right]]);
+        assert_eq!(replayed.threads(one).unwrap(), wave.threads(one).unwrap());
+        assert_eq!(replayed.threads(two).unwrap(), wave.threads(two).unwrap());
+        assert_eq!(replayed.content(), wave.content());
+        let bob = replica(&wave, BOB);
+        assert_eq!(bob.threads(one).unwrap(), wave.threads(one).unwrap());
+        assert_eq!(bob.threads(two).unwrap(), wave.threads(two).unwrap());
+    }
+
+    #[test]
+    fn continue_thread_or_start_a_new_one_and_order_is_kept() {
+        let store = store();
+        let mut wave = wave(&store);
+        let top = wave.add_blip(ADA, "Plan").unwrap();
+
+        // A reply starts a thread; three more blips continue it, in order.
+        let a = wave.reply(top, BOB, "a").unwrap();
+        let thread = wave.blip(a).unwrap().thread.unwrap();
+        let b = wave.continue_thread(thread, ADA, "b").unwrap();
+        // A new thread started in between does not disturb the first.
+        let other = wave.reply(top, ADA, "another reply").unwrap();
+        let c = wave.continue_thread(thread, BOB, "c").unwrap();
+        let d = wave.continue_thread(thread, ADA, "d").unwrap();
+        assert_eq!(shape(&wave, top), [vec![a, b, c, d], vec![other]]);
+        let texts: Vec<String> = wave
+            .blips_in(Some(thread))
+            .unwrap()
+            .into_iter()
+            .map(|blip| blip.text)
+            .collect();
+        assert_eq!(texts, ["a", "b", "c", "d"]);
+        assert_eq!(wave.blip(c).unwrap().author.as_deref(), Some(BOB));
+
+        // Threads nest: a blip inside a thread can be replied to, and that
+        // reply's thread continued.
+        let deep = wave.reply(b, BOB, "about b").unwrap();
+        let deep_thread = wave.blip(deep).unwrap().thread.unwrap();
+        let deeper = wave
+            .continue_thread(deep_thread, ADA, "more about b")
+            .unwrap();
+        assert_eq!(shape(&wave, b), [vec![deep, deeper]]);
+        assert_eq!(wave.blip(deeper).unwrap().parent, Some(b));
+        assert_eq!(shape(&wave, top), [vec![a, b, c, d], vec![other]]);
+
+        // The root thread is continued by adding a blip.
+        let next = wave.add_blip(BOB, "And then?").unwrap();
+        let root: Vec<BlipId> = wave
+            .blips_in(None)
+            .unwrap()
+            .into_iter()
+            .map(|blip| blip.id)
+            .collect();
+        assert_eq!(root, [top, next]);
+
+        // Only a thread can be continued, and only by a participant.
+        let before = wave.content();
+        let not_a_thread = ThreadId(a.0);
+        for missing in [not_a_thread, "5@77".parse::<ThreadId>().unwrap()] {
+            assert!(matches!(
+                wave.continue_thread(missing, ADA, "x"),
+                Err(WaveError::UnknownThread(_))
+            ));
+            assert!(matches!(
+                wave.thread(missing),
+                Err(WaveError::UnknownThread(_))
+            ));
+        }
+        assert!(matches!(
+            wave.continue_thread(thread, "eve@example.org", "x"),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert_eq!(wave.content(), before);
+
+        // Two replicas continue the same thread at once. Both blips are
+        // kept, after what was there, in the same order everywhere.
+        let mut ada = replica(&wave, ADA);
+        let mut bob = replica(&wave, BOB);
+        let from_ada = ada.continue_thread(thread, "e from Ada").unwrap();
+        let from_bob = bob.continue_thread(thread, "e from Bob").unwrap();
+        let ada_update = ada.take_update().unwrap().unwrap();
+        let bob_update = bob.take_update().unwrap().unwrap();
+        wave.apply_update(BOB, &bob_update).unwrap().unwrap();
+        wave.apply_update(ADA, &ada_update).unwrap().unwrap();
+        ada.import(&bob_update).unwrap();
+        bob.import(&ada_update).unwrap();
+        let order = wave.thread(thread).unwrap().blips;
+        assert_eq!(order.len(), 6);
+        assert_eq!(order[..4], [a, b, c, d]);
+        assert!(order[4..].contains(&from_ada) && order[4..].contains(&from_bob));
+        assert_eq!(ada.thread(thread).unwrap().blips, order);
+        assert_eq!(bob.thread(thread).unwrap().blips, order);
+        assert_eq!(wave.blip(from_bob).unwrap().author.as_deref(), Some(BOB));
+        let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert_eq!(replayed.thread(thread).unwrap().blips, order);
+        assert_eq!(shape(&replayed, b), [vec![deep, deeper]]);
+    }
+
+    #[test]
+    fn inline_thread_anchor_belongs_to_the_thread_and_follows_edits() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Hello world").unwrap();
+
+        let inline = wave.reply_inline(blip, 5, BOB, "which world?").unwrap();
+        let thread = wave.blip(inline).unwrap().thread.unwrap();
+        // A second blip continues the inline thread. It has no anchor of
+        // its own: the thread has one, and both blips sit at it.
+        let more = wave.continue_thread(thread, ADA, "this one").unwrap();
+        let after = wave.reply(blip, BOB, "Sounds good").unwrap();
+        let after_thread = wave.blip(after).unwrap().thread.unwrap();
+
+        let anchors = |wavelet: &Wavelet<'_>| -> Vec<(ThreadId, Option<usize>, Vec<BlipId>)> {
+            wavelet
+                .threads(blip)
+                .unwrap()
+                .into_iter()
+                .map(|thread| (thread.id, thread.anchor, thread.blips))
+                .collect()
+        };
+        assert_eq!(
+            anchors(&wave),
+            [
+                (thread, Some(5), vec![inline, more]),
+                (after_thread, None, vec![after]),
+            ]
+        );
+
+        // Text typed before the anchor pushes it along; text after does
+        // not; text removed before it pulls it back.
+        wave.edit_blip(blip, ADA, 0, 0, "Oh, ").unwrap();
+        wave.edit_blip(blip, ADA, 15, 0, "!").unwrap();
+        assert_eq!(wave.blip(blip).unwrap().text, "Oh, Hello world!");
+        assert_eq!(wave.thread(thread).unwrap().anchor, Some(9));
+        wave.edit_blip(blip, BOB, 0, 2, "").unwrap();
+        assert_eq!(wave.blip(blip).unwrap().text, ", Hello world!");
+        assert_eq!(wave.thread(thread).unwrap().anchor, Some(7));
+        // Editing the replies themselves, or continuing the thread, leaves
+        // the anchor where it is.
+        wave.edit_blip(inline, BOB, 0, 0, "Tell me, ").unwrap();
+        wave.continue_thread(thread, BOB, "the round one?").unwrap();
+        assert_eq!(wave.thread(thread).unwrap().anchor, Some(7));
+        assert_eq!(wave.thread(after_thread).unwrap().anchor, None);
+
+        // A replica that edits the blip moves the anchor for everyone, and
+        // the anchor is the same after a replay.
+        let mut bob = replica(&wave, BOB);
+        assert_eq!(bob.thread(thread).unwrap().anchor, Some(7));
+        bob.edit_blip(blip, 0, 0, "Well").unwrap();
+        let update = bob.take_update().unwrap().unwrap();
+        wave.apply_update(BOB, &update).unwrap().unwrap();
+        assert_eq!(wave.thread(thread).unwrap().anchor, Some(11));
+        assert_eq!(bob.thread(thread).unwrap().anchor, Some(11));
+        let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert_eq!(anchors(&replayed), anchors(&wave));
+        assert_eq!(anchors(&wave)[0].1, Some(11));
+        assert_eq!(anchors(&wave)[0].2.len(), 3);
+    }
+
+    /// Reads everything reachable in a wavelet and returns the text of
+    /// every blip found, in reading order. Panics if any read fails.
+    fn read_all(wavelet: &Wavelet<'_>) -> Vec<String> {
+        fn walk(wavelet: &Wavelet<'_>, blips: Vec<Blip>, found: &mut Vec<String>) {
+            for blip in blips {
+                found.push(blip.text.clone());
+                assert_eq!(wavelet.blip(blip.id).unwrap(), blip);
+                wavelet.blips_under(Some(blip.id)).unwrap();
+                for thread in wavelet.threads(blip.id).unwrap() {
+                    assert_eq!(thread.blip, blip.id);
+                    assert_eq!(wavelet.thread(thread.id).unwrap(), thread);
+                    walk(wavelet, wavelet.blips_in(Some(thread.id)).unwrap(), found);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(wavelet, wavelet.blips_in(None).unwrap(), &mut found);
+        wavelet.content();
+        found
+    }
+
+    #[test]
+    fn malformed_structure_is_skipped_or_shown_empty_and_the_rest_still_reads() {
+        let store = store();
+        let mut wave = wave(&store);
+        let good = wave.add_blip(ADA, "Hello world").unwrap();
+        let reply = wave.reply(good, BOB, "A proper reply").unwrap();
+        let other = wave.add_blip(ADA, "Another blip").unwrap();
+
+        // Bob's replica writes straight into the tree, as a client that
+        // ignores the conversation's rules could. The server takes it: it
+        // does not check structure.
+        let mut bob = replica(&wave, BOB);
+        let tree = bob.tree();
+        let node = |parent: TreeParentId| tree.create(parent).unwrap();
+        let mark_thread = |node: TreeID| {
+            tree.get_meta(node)
+                .unwrap()
+                .insert(KIND, KIND_THREAD)
+                .unwrap();
+        };
+        let with_text = |node: TreeID, text: &str| {
+            let body = tree
+                .get_meta(node)
+                .unwrap()
+                .insert_container(TEXT, LoroText::new())
+                .unwrap();
+            body.insert(0, text).unwrap();
+        };
+        // A thread at the top level, with a blip in it.
+        let stray_thread = node(TreeParentId::Root);
+        mark_thread(stray_thread);
+        let in_stray = node(TreeParentId::Node(stray_thread));
+        with_text(in_stray, "in a thread that hangs from nothing");
+        // A blip directly under a blip, with no thread between.
+        let under_blip = node(TreeParentId::Node(good.0));
+        with_text(under_blip, "a blip where a thread belongs");
+        // A thread directly inside a thread.
+        let proper_thread = bob.blip(reply).unwrap().thread.unwrap();
+        let nested_thread = node(TreeParentId::Node(proper_thread.0));
+        mark_thread(nested_thread);
+        with_text(node(TreeParentId::Node(nested_thread)), "too deep");
+        // Blips with no text, with text that is not text, and with a kind
+        // nobody knows.
+        let no_text = node(TreeParentId::Root);
+        let wrong_text = node(TreeParentId::Root);
+        tree.get_meta(wrong_text).unwrap().insert(TEXT, 42).unwrap();
+        let odd_kind = node(TreeParentId::Root);
+        tree.get_meta(odd_kind)
+            .unwrap()
+            .insert(KIND, "banana")
+            .unwrap();
+        let numeric_kind = node(TreeParentId::Root);
+        tree.get_meta(numeric_kind)
+            .unwrap()
+            .insert(KIND, 7)
+            .unwrap();
+        with_text(numeric_kind, "kind is a number");
+        // Threads under the good blip: one with nothing in it, and three
+        // whose anchors are not anchors into that blip's text.
+        let empty_thread = node(TreeParentId::Node(good.0));
+        mark_thread(empty_thread);
+        let mut odd_anchors = Vec::new();
+        let elsewhere = bob
+            .text_of(other)
+            .unwrap()
+            .get_cursor(3, Side::Left)
+            .unwrap()
+            .encode();
+        for anchor in [
+            LoroValue::from("not an anchor"),
+            LoroValue::from(vec![0xff_u8, 0x00, 0x13, 0x37]),
+            LoroValue::from(elsewhere),
+        ] {
+            let thread = node(TreeParentId::Node(good.0));
+            mark_thread(thread);
+            tree.get_meta(thread)
+                .unwrap()
+                .insert(ANCHOR, anchor)
+                .unwrap();
+            let blip = node(TreeParentId::Node(thread));
+            with_text(blip, "anchored to nothing");
+            odd_anchors.push((ThreadId(thread), BlipId(blip)));
+        }
+        let update = bob.take_update().unwrap().unwrap();
+        wave.apply_update(BOB, &update).unwrap().unwrap();
+
+        for wavelet in [
+            &wave,
+            &Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap(),
+        ] {
+            // Everything reachable reads without an error.
+            let texts = read_all(wavelet);
+
+            // The root thread: the two proper blips, and the four that
+            // lack parts, shown with what they have. The stray thread is
+            // passed over.
+            let root = wavelet.blips_in(None).unwrap();
+            let listed: Vec<(BlipId, &str)> = root
+                .iter()
+                .map(|blip| (blip.id, blip.text.as_str()))
+                .collect();
+            assert_eq!(
+                listed,
+                [
+                    (good, "Hello world"),
+                    (other, "Another blip"),
+                    (BlipId(no_text), ""),
+                    (BlipId(wrong_text), ""),
+                    (BlipId(odd_kind), ""),
+                    (BlipId(numeric_kind), "kind is a number"),
+                ]
+            );
+            assert!(!texts.iter().any(|text| text.contains("hangs from nothing")));
+            assert!(matches!(
+                wavelet.thread(ThreadId(stray_thread)),
+                Err(WaveError::UnknownThread(_))
+            ));
+
+            // Under the good blip: its proper thread, the empty thread
+            // shown empty, and the three with bad anchors shown as threads
+            // that follow the blip. The blip put where a thread belongs is
+            // passed over.
+            let threads = wavelet.threads(good).unwrap();
+            let seen: Vec<(ThreadId, Option<usize>, Vec<BlipId>)> = threads
+                .into_iter()
+                .map(|thread| (thread.id, thread.anchor, thread.blips))
+                .collect();
+            let mut expected = vec![
+                (proper_thread, None, vec![reply]),
+                (ThreadId(empty_thread), None, vec![]),
+            ];
+            expected.extend(
+                odd_anchors
+                    .iter()
+                    .map(|(thread, blip)| (*thread, None, vec![*blip])),
+            );
+            assert_eq!(seen, expected);
+            assert!(
+                !texts
+                    .iter()
+                    .any(|text| text.contains("where a thread belongs"))
+            );
+            // The thread inside a thread is passed over; the thread around
+            // it still reads.
+            assert_eq!(wavelet.thread(proper_thread).unwrap().blips, [reply]);
+            assert!(!texts.iter().any(|text| text == "too deep"));
+
+            // What is passed over can still be asked for by id, and says
+            // that it is out of place rather than failing.
+            let misplaced = wavelet.blip(BlipId(under_blip)).unwrap();
+            assert_eq!((misplaced.thread, misplaced.parent), (None, Some(good)));
+            assert_eq!(wavelet.blip(BlipId(in_stray)).unwrap().parent, None);
+            assert!(matches!(
+                wavelet.blip(BlipId(stray_thread)),
+                Err(WaveError::UnknownBlip(_))
+            ));
+        }
+
+        // The wavelet is still usable: the good parts can be replied to,
+        // continued and edited, and a blip without text can be replied to.
+        wave.continue_thread(proper_thread, ADA, "carrying on")
+            .unwrap();
+        wave.edit_blip(good, ADA, 0, 0, "Oh, ").unwrap();
+        wave.reply(BlipId(no_text), ADA, "what was this?").unwrap();
+        wave.continue_thread(ThreadId(empty_thread), ADA, "first in here")
+            .unwrap();
+        assert!(wave.edit_blip(BlipId(no_text), ADA, 0, 0, "x").is_err());
+        assert!(read_all(&wave).contains(&"first in here".to_owned()));
+        assert_eq!(wave.blip(good).unwrap().text, "Oh, Hello world");
     }
 }
