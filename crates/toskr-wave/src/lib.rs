@@ -44,6 +44,9 @@ const KIND_THREAD: &str = "thread";
 /// their own user-data wavelet, in a map at the document's root named this
 /// followed by the conversation wavelet's id.
 const READ_PREFIX: &str = "read:";
+/// The key that marks a blip as deleted but kept in place, because replies
+/// still hang from it.
+const DELETED: &str = "deleted";
 
 /// Why a wave operation failed.
 #[derive(Debug)]
@@ -58,6 +61,9 @@ pub enum WaveError {
     UnknownBlip(String),
     /// No such thread in this wave.
     UnknownThread(String),
+    /// The blip has been deleted. It is still there because replies hang
+    /// from it, but it can no longer be edited or replied to.
+    DeletedBlip(String),
     /// The position is past the end of the blip's text.
     OutOfRange { position: usize, length: usize },
     /// The update builds on changes this document does not have. Nothing
@@ -85,6 +91,7 @@ impl fmt::Display for WaveError {
             }
             Self::UnknownBlip(id) => write!(f, "there is no blip with id {id}"),
             Self::UnknownThread(id) => write!(f, "there is no thread with id {id}"),
+            Self::DeletedBlip(id) => write!(f, "blip {id} has been deleted"),
             Self::OutOfRange { position, length } => write!(
                 f,
                 "position {position} is past the end of the text, which is {length} long"
@@ -188,7 +195,11 @@ pub struct Blip {
     /// made on top of. The same on every replica. The time is the writer's
     /// own claim: the server does not check it against its clock.
     pub created_at: i64,
+    /// The blip's text. Empty for a deleted blip.
     pub text: String,
+    /// Whether the blip has been deleted and stays only as the place its
+    /// remaining replies hang from.
+    pub deleted: bool,
 }
 
 /// A thread as it stands now: a run of blips, each continuing the one
@@ -538,7 +549,9 @@ impl Document {
     /// Replies to a blip: starts a new thread under it, holding one blip.
     /// The thread follows the blip it answers.
     pub fn reply(&self, to: BlipId, text: &str) -> Result<BlipId> {
-        self.require_blip(to)?;
+        if Self::marked_deleted(&self.require_blip(to)?) {
+            return Err(WaveError::DeletedBlip(to.to_string()));
+        }
         let thread = self.new_thread(to, None)?;
         self.new_blip(TreeParentId::Node(thread.0), text)
     }
@@ -646,9 +659,12 @@ impl Document {
             Some(TreeParentId::Node(above)) => (None, Some(BlipId(above))),
             _ => (None, None),
         };
-        // A blip whose text is missing or is not text reads as empty.
+        let deleted = Self::marked_deleted(&meta);
+        // A blip whose text is missing or is not text reads as empty, and
+        // so does a deleted blip, whatever its text holds: an edit made by
+        // someone who had not yet seen the deletion must not show.
         let text = match meta.get(TEXT).map(|value| value.into_container()) {
-            Some(Ok(container)) => container
+            Some(Ok(container)) if !deleted => container
                 .into_text()
                 .map(|text| text.to_string())
                 .unwrap_or_default(),
@@ -662,7 +678,95 @@ impl Document {
             author: self.writers.get(&writer).cloned(),
             created_at,
             text,
+            deleted,
         })
+    }
+
+    fn marked_deleted(meta: &LoroMap) -> bool {
+        matches!(
+            meta.get(DELETED).map(|value| value.get_deep_value()),
+            Some(LoroValue::Bool(true))
+        )
+    }
+
+    /// Deletes a blip, by the rule of Wave's conversation specification.
+    ///
+    /// The inline threads under the blip are deleted with it, anchors and
+    /// all. If other replies remain, the blip stays as an empty placeholder
+    /// marked deleted, so that those replies keep their place; otherwise it
+    /// is removed. A thread left with no blips is removed, and so is a
+    /// deleted placeholder left with no replies.
+    ///
+    /// Deleting does not delete what others wrote in reply, except inline.
+    /// A change someone makes to the blip before they have seen the
+    /// deletion does not bring it back: a removed blip stays removed, and a
+    /// placeholder reads as empty whatever is written into it. A reply
+    /// started at the same moment survives only under a placeholder.
+    pub fn delete_blip(&self, id: BlipId) -> Result<()> {
+        let meta = self.require_blip(id)?;
+        if Self::marked_deleted(&meta) {
+            return Ok(());
+        }
+        self.doc.commit();
+        let tree = self.tree();
+        let mut replies_remain = false;
+        for node in tree.children(TreeParentId::Node(id.0)).unwrap_or_default() {
+            let inline = tree
+                .get_meta(node)
+                .is_ok_and(|meta| meta.get(ANCHOR).is_some());
+            let empty = self.blip_nodes(TreeParentId::Node(node)).is_empty();
+            if self.is_thread(node) && !inline && !empty {
+                replies_remain = true;
+            } else {
+                // An inline thread, an empty thread, or something that is
+                // not a thread at all.
+                tree.delete(node).map_err(document)?;
+            }
+        }
+        if replies_remain {
+            if let Ok(text) = self.text_of(id) {
+                let length = text.len_unicode();
+                if length > 0 {
+                    text.delete(0, length).map_err(document)?;
+                }
+            }
+            meta.insert(DELETED, true).map_err(document)?;
+            return Ok(());
+        }
+        // Remove the blip, then whatever that leaves empty above it: its
+        // thread if no blip is left in it, then the blip that thread hung
+        // from if it is a placeholder with no replies left, and so on up.
+        let mut blip = id;
+        loop {
+            let above = tree.parent(blip.0);
+            tree.delete(blip.0).map_err(document)?;
+            let Some(TreeParentId::Node(thread)) = above else {
+                break;
+            };
+            if !self.is_thread(thread) || !self.blip_nodes(TreeParentId::Node(thread)).is_empty() {
+                break;
+            }
+            let holder = tree.parent(thread);
+            tree.delete(thread).map_err(document)?;
+            let Some(TreeParentId::Node(holder)) = holder else {
+                break;
+            };
+            let placeholder = tree
+                .get_meta(holder)
+                .is_ok_and(|meta| Self::marked_deleted(&meta));
+            let has_replies = tree
+                .children(TreeParentId::Node(holder))
+                .unwrap_or_default()
+                .into_iter()
+                .any(|node| {
+                    self.is_thread(node) && !self.blip_nodes(TreeParentId::Node(node)).is_empty()
+                });
+            if !placeholder || has_replies {
+                break;
+            }
+            blip = BlipId(holder);
+        }
+        Ok(())
     }
 
     /// One thread as it stands now.
@@ -917,8 +1021,13 @@ impl Document {
         Ok((tree.get_meta(id.0).map_err(document)?, blip))
     }
 
+    /// A blip's text, for changing it or anchoring to it. A deleted blip
+    /// has none to change.
     fn text_of(&self, id: BlipId) -> Result<LoroText> {
         let meta = self.require_blip(id)?;
+        if Self::marked_deleted(&meta) {
+            return Err(WaveError::DeletedBlip(id.to_string()));
+        }
         meta.get(TEXT)
             .and_then(|value| value.into_container().ok())
             .and_then(|container| container.into_text().ok())
@@ -1068,6 +1177,8 @@ impl<'s> Wave<'s> {
             let blips: Vec<BlipId> = conversation
                 .all_blips()
                 .into_iter()
+                // A deleted blip kept as a placeholder has nothing to read.
+                .filter(|blip| !conversation.blip(*blip).is_ok_and(|blip| blip.deleted))
                 .filter(|blip| {
                     let changed = changed.get(&blip.to_string()).copied().unwrap_or(0);
                     let read = read
@@ -1325,6 +1436,16 @@ impl<'s> Wavelet<'s> {
         let id = self.document.reply_inline(to, position, text)?;
         self.log(&author)?;
         Ok(id)
+    }
+
+    /// Deletes a blip: see [`Document::delete_blip`]. Any participant may
+    /// delete any blip. The deletion is a change like any other and is
+    /// appended to the change log.
+    pub fn delete_blip(&mut self, id: BlipId, by: &str) -> Result<()> {
+        let by = self.write_as(by)?;
+        self.document.delete_blip(id)?;
+        self.log(&by)?;
+        Ok(())
     }
 
     /// Adds a blip at the end of an existing thread, continuing it.
@@ -3281,5 +3402,301 @@ mod tests {
         let replayed = Wavelet::replay(&store, wave.id(), own.id()).unwrap();
         assert_eq!(positions(&replayed.document), (20, 12, 9));
         assert_eq!(replayed.read_position(ROOT_WAVELET, a), 20);
+    }
+
+    /// The ids of the blips in the root thread.
+    fn root_ids(wavelet: &Wavelet<'_>) -> Vec<BlipId> {
+        wavelet
+            .blips_in(None)
+            .unwrap()
+            .into_iter()
+            .map(|blip| blip.id)
+            .collect()
+    }
+
+    #[test]
+    fn delete_blip_follows_the_recorded_rule_and_is_in_the_log() {
+        let store = store();
+        let wave_handle = Wave::create(&store, "Trip plan", ADA).unwrap();
+        let mut wave = wave_handle.root().unwrap();
+        wave.add_participant(ADA, BOB).unwrap();
+        let first = wave.add_blip(ADA, "Hello world").unwrap();
+        let lone = wave.add_blip(ADA, "Nobody answers this").unwrap();
+        let last = wave.add_blip(BOB, "The end").unwrap();
+
+        // Under the first blip: an inline thread of two blips, one of them
+        // with a reply of its own, and an ordinary thread of two replies.
+        let inline = wave.reply_inline(first, 5, BOB, "which world?").unwrap();
+        let inline_thread = wave.blip(inline).unwrap().thread.unwrap();
+        let inline_more = wave
+            .continue_thread(inline_thread, ADA, "this one")
+            .unwrap();
+        let under_inline = wave
+            .reply(inline, ADA, "a reply to the inline reply")
+            .unwrap();
+        let reply = wave.reply(first, BOB, "Sounds good").unwrap();
+        let reply_thread = wave.blip(reply).unwrap().thread.unwrap();
+        let reply_more = wave
+            .continue_thread(reply_thread, ADA, "Doesn't it")
+            .unwrap();
+
+        // A blip nobody replied to is simply removed.
+        let before = store.head(wave.wave_id(), ROOT_WAVELET).unwrap().seq;
+        wave.delete_blip(lone, BOB).unwrap();
+        assert_eq!(root_ids(&wave), [first, last]);
+        assert!(matches!(wave.blip(lone), Err(WaveError::UnknownBlip(_))));
+        // The deletion is one entry in the log, by whoever deleted, and it
+        // counts as a change to the blip.
+        let log = store
+            .changes_after(wave.wave_id(), ROOT_WAVELET, before)
+            .unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(
+            (log[0].kind.as_str(), log[0].author.as_deref()),
+            (KIND_UPDATE, Some(BOB))
+        );
+        assert_eq!(wave.last_modified(lone).unwrap(), Some(before + 1));
+
+        // Deleting the first blip: its inline thread goes, with everything
+        // under it and its anchor. Its other replies stay, so the blip
+        // stays in place as an empty placeholder marked deleted.
+        wave.delete_blip(first, ADA).unwrap();
+        assert_eq!(root_ids(&wave), [first, last]);
+        let placeholder = wave.blip(first).unwrap();
+        assert!(placeholder.deleted);
+        assert_eq!(placeholder.text, "");
+        assert_eq!(placeholder.author.as_deref(), Some(ADA));
+        let threads = wave.threads(first).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(
+            (
+                threads[0].id,
+                threads[0].anchor,
+                threads[0].blips.as_slice()
+            ),
+            (reply_thread, None, [reply, reply_more].as_slice())
+        );
+        for gone in [inline, inline_more, under_inline] {
+            assert!(matches!(wave.blip(gone), Err(WaveError::UnknownBlip(_))));
+        }
+        assert!(matches!(
+            wave.thread(inline_thread),
+            Err(WaveError::UnknownThread(_))
+        ));
+        // Other people's replies were not deleted.
+        let kept = wave.blip(reply).unwrap();
+        assert_eq!(
+            (kept.text.as_str(), kept.author.as_deref(), kept.deleted),
+            ("Sounds good", Some(BOB), false)
+        );
+        assert_eq!(wave.all_blips(), [first, reply, reply_more, last]);
+
+        // A deleted blip cannot be edited or replied to, and deleting it
+        // again changes nothing. Its remaining thread can still be
+        // continued.
+        let head = store.head(wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert!(matches!(
+            wave.edit_blip(first, ADA, 0, 0, "x"),
+            Err(WaveError::DeletedBlip(_))
+        ));
+        assert!(matches!(
+            wave.reply(first, BOB, "x"),
+            Err(WaveError::DeletedBlip(_))
+        ));
+        assert!(matches!(
+            wave.reply_inline(first, 0, BOB, "x"),
+            Err(WaveError::DeletedBlip(_))
+        ));
+        wave.delete_blip(first, BOB).unwrap();
+        // Nor can someone outside the wave delete, or anyone delete what
+        // is not a blip.
+        assert!(matches!(
+            wave.delete_blip(last, "eve@example.org"),
+            Err(WaveError::NotParticipant(_))
+        ));
+        assert!(matches!(
+            wave.delete_blip(BlipId(reply_thread.0), ADA),
+            Err(WaveError::UnknownBlip(_))
+        ));
+        assert!(matches!(
+            wave.delete_blip(lone, ADA),
+            Err(WaveError::UnknownBlip(_))
+        ));
+        assert_eq!(store.head(wave.wave_id(), ROOT_WAVELET).unwrap(), head);
+        let extra = wave.continue_thread(reply_thread, BOB, "Quite").unwrap();
+
+        // A placeholder has nothing to read, so it is not unread, and a
+        // removed blip is not counted either.
+        let unread = &wave_handle.unread(BOB).unwrap()[0].1;
+        assert_eq!(*unread, [reply_more]);
+
+        // Deleting one blip of a thread leaves the thread with the others.
+        wave.delete_blip(reply_more, ADA).unwrap();
+        assert_eq!(wave.thread(reply_thread).unwrap().blips, [reply, extra]);
+        assert!(wave.blip(first).unwrap().deleted);
+        // Deleting the last blips of the thread removes the thread, and
+        // with it the placeholder, which has no replies left to hold.
+        wave.delete_blip(extra, BOB).unwrap();
+        assert_eq!(root_ids(&wave), [first, last]);
+        wave.delete_blip(reply, BOB).unwrap();
+        assert!(matches!(
+            wave.thread(reply_thread),
+            Err(WaveError::UnknownThread(_))
+        ));
+        assert!(matches!(wave.blip(first), Err(WaveError::UnknownBlip(_))));
+        assert_eq!(root_ids(&wave), [last]);
+        assert_eq!(wave.all_blips(), [last]);
+
+        // The log replays to the same conversation, and replaying it part
+        // of the way shows what was there before each deletion.
+        let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert_eq!(replayed.content(), wave.content());
+        assert_eq!(root_ids(&replayed), [last]);
+        let mut history = Document::new();
+        let mut seen_lone = false;
+        for change in store
+            .changes_after(wave.wave_id(), ROOT_WAVELET, 0)
+            .unwrap()
+        {
+            if change.kind != KIND_UPDATE {
+                continue;
+            }
+            history.import(change.bytes.as_deref().unwrap()).unwrap();
+            let there = history.blip(lone).is_ok();
+            // Present up to the entry before its deletion, gone from then.
+            assert_eq!(
+                there,
+                change.seq >= 4 && change.seq <= before,
+                "at {}",
+                change.seq
+            );
+            seen_lone |= there;
+            if change.seq == before {
+                assert_eq!(history.blip(inline).unwrap().text, "which world?");
+                assert_eq!(history.thread(inline_thread).unwrap().anchor, Some(5));
+            }
+        }
+        assert!(seen_lone);
+        assert_eq!(history.content(), wave.content());
+    }
+
+    #[test]
+    fn delete_blip_concurrent_edit_does_not_restore_the_blip() {
+        let store = store();
+        let mut wave = wave(&store);
+        let removed = wave.add_blip(ADA, "To be removed").unwrap();
+        let kept = wave.add_blip(ADA, "To be a placeholder").unwrap();
+        let reply = wave.reply(kept, BOB, "A reply that stays").unwrap();
+        let third = wave.add_blip(ADA, "Third").unwrap();
+
+        // Bob's replica has not seen the deletions that follow. On it he
+        // edits both blips, replies to both, and replies inline to one.
+        let mut bob = replica(&wave, BOB);
+        bob.edit_blip(removed, 0, 0, "Do not remove: ").unwrap();
+        bob.edit_blip(kept, 0, 0, "Still here: ").unwrap();
+        let late_reply = bob.reply(removed, "a reply made too late").unwrap();
+        let late_inline = bob.reply_inline(kept, 3, "an inline reply").unwrap();
+        let late_other = bob.reply(kept, "another reply").unwrap();
+        let from_bob = bob.take_update().unwrap().unwrap();
+
+        // Meanwhile Ada deletes both. One is removed; the other has a
+        // reply, so it becomes a placeholder.
+        let mut ada = replica(&wave, ADA);
+        ada.delete_blip(removed).unwrap();
+        ada.delete_blip(kept).unwrap();
+        let from_ada = ada.take_update().unwrap().unwrap();
+
+        // The server takes the deletions first and the edits after; a
+        // replica that starts from before both takes them the other way
+        // round.
+        wave.apply_update(ADA, &from_ada).unwrap().unwrap();
+        wave.apply_update(BOB, &from_bob).unwrap().unwrap();
+        ada.import(&from_bob).unwrap();
+        bob.import(&from_ada).unwrap();
+        let mut edits_first = Document::from_snapshot(&third_snapshot(&store, &wave)).unwrap();
+        edits_first.import(&from_bob).unwrap();
+        edits_first.import(&from_ada).unwrap();
+
+        let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        for document in [&wave.document, &ada, &bob, &edits_first, &replayed.document] {
+            // The removed blip did not come back with Bob's edit, and the
+            // reply he made to it went with it.
+            assert!(matches!(
+                document.blip(removed),
+                Err(WaveError::UnknownBlip(_))
+            ));
+            assert!(matches!(
+                document.blip(late_reply),
+                Err(WaveError::UnknownBlip(_))
+            ));
+            // The placeholder is still deleted and still empty: the text
+            // Bob typed into it does not show.
+            let placeholder = document.blip(kept).unwrap();
+            assert!(placeholder.deleted);
+            assert_eq!(placeholder.text, "");
+            // The replies made to it at the same moment survive, since
+            // the blip is still there to hold them. The inline one has no
+            // text left to be anchored in.
+            let threads = document.threads(kept).unwrap();
+            let blips: Vec<Vec<BlipId>> =
+                threads.iter().map(|thread| thread.blips.clone()).collect();
+            assert_eq!(blips, [vec![reply], vec![late_inline], vec![late_other]]);
+            assert!(threads.iter().all(|thread| thread.anchor.is_none()));
+            assert_eq!(document.blip(late_other).unwrap().text, "another reply");
+            // The rest of the wavelet reads as before.
+            assert_eq!(document.blip(third).unwrap().text, "Third");
+            let root: Vec<BlipId> = document
+                .blips_in(None)
+                .unwrap()
+                .into_iter()
+                .map(|blip| blip.id)
+                .collect();
+            assert_eq!(root, [kept, third]);
+        }
+        assert_eq!(ada.content(), bob.content());
+        assert_eq!(ada.content(), wave.content());
+        assert_eq!(edits_first.content(), wave.content());
+
+        // Two participants deleting the same blip at once agree, and a
+        // blip deleted on one replica while another continues its thread
+        // stays deleted.
+        let mut ada = replica(&wave, ADA);
+        let mut bob = replica(&wave, BOB);
+        ada.delete_blip(third).unwrap();
+        bob.delete_blip(third).unwrap();
+        bob.delete_blip(late_other).unwrap();
+        let other_thread = ada.blip(late_other).unwrap().thread.unwrap();
+        let continued = ada.continue_thread(other_thread, "carrying on").unwrap();
+        let from_ada = ada.take_update().unwrap().unwrap();
+        let from_bob = bob.take_update().unwrap().unwrap();
+        wave.apply_update(BOB, &from_bob).unwrap().unwrap();
+        wave.apply_update(ADA, &from_ada).unwrap().unwrap();
+        ada.import(&from_bob).unwrap();
+        bob.import(&from_ada).unwrap();
+        for document in [&wave.document, &ada, &bob] {
+            assert!(document.blip(third).is_err());
+            assert!(document.blip(late_other).is_err());
+            // Bob removed the thread when he emptied it, so what Ada added
+            // to it at the same moment went with it.
+            assert!(document.blip(continued).is_err());
+            assert!(document.blip(kept).unwrap().deleted);
+        }
+        assert_eq!(ada.content(), bob.content());
+        assert_eq!(bob.content(), wave.content());
+    }
+
+    /// The wavelet's document as it stood at log position 6, after the
+    /// four blips of the test above and before its two updates.
+    fn third_snapshot(store: &Store, wavelet: &Wavelet<'_>) -> Vec<u8> {
+        let mut document = Document::new();
+        for change in store
+            .changes_after(wavelet.wave_id(), ROOT_WAVELET, 0)
+            .unwrap()
+        {
+            if change.kind == KIND_UPDATE && change.seq <= 6 {
+                document.import(change.bytes.as_deref().unwrap()).unwrap();
+            }
+        }
+        document.export_snapshot().unwrap()
     }
 }

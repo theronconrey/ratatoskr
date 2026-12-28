@@ -37,5 +37,16 @@ The owner was shown both options with this one recommended, described as
 keeping other people's replies and leaving a deleted placeholder, and
 answered: "2. Agreed".
 
-Goal G1.3m builds this. Its `owner` check is attested when that goal is
-worked, quoting this decision.
+Goal G1.3m builds this. As built on 2026-12-28, the rule is read this way
+where the specification leaves room:
+
+- An inline thread is one that was given an anchor, whether or not the
+  anchor still points into the text.
+- A deleted placeholder is removed once its last reply is deleted.
+- A deleted placeholder reads as empty whatever its text holds, cannot be
+  edited or replied to, and its remaining threads can still be continued.
+- A reply made to a blip at the same moment as its deletion survives if the
+  blip stays as a placeholder and is lost if the blip is removed. A blip
+  added to a thread at the moment the thread is emptied is lost with it.
+
+The goal's `owner` check is the owner's to give, in their own words.
