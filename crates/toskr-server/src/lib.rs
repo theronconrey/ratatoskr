@@ -22,12 +22,14 @@ use axum::routing::get;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use toskr_store::{Head, Role, Store};
+use toskr_wave::HistoryEvent;
 
 pub use crate::hub::Hub;
 use crate::hub::{CaughtUp, ConnId, MembershipChange, Refusal, Updates, WaveletName};
 use crate::protocol::{
-    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, MAX_MESSAGE_BYTES, MAX_PRESENCE_BYTES,
-    PROTOCOL_VERSION, Participant, Position, RoleName, ServerMessage, WaveEntry, from_hex, to_hex,
+    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, HistoryItem, MAX_HISTORY_ENTRIES,
+    MAX_MESSAGE_BYTES, MAX_PRESENCE_BYTES, PROTOCOL_VERSION, Participant, Position, RoleName,
+    ServerMessage, WaveEntry, from_hex, to_hex,
 };
 
 /// Serves `store` to clients connecting to `listener` until the task is
@@ -201,6 +203,10 @@ impl<'a> About<'a> {
                 ErrorCode::ReadOnly,
                 "you may read this wavelet but not change it",
             ),
+            Refusal::NoSuchPosition => self.refuse(
+                ErrorCode::NoSuchPosition,
+                "this wavelet's history has no such position",
+            ),
             Refusal::UnownedWriter => self.refuse(
                 ErrorCode::UnownedWriter,
                 "the update holds changes under a writer id that was not issued to you",
@@ -262,6 +268,8 @@ impl Session {
             | ClientMessage::AddParticipant { id, .. }
             | ClientMessage::RemoveParticipant { id, .. }
             | ClientMessage::SetRole { id, .. }
+            | ClientMessage::History { id, .. }
+            | ClientMessage::HistoryAt { id, .. }
                 if !self.greeted =>
             {
                 Answer::last(About::request(id).refuse(ErrorCode::HelloRequired, HELLO_FIRST))
@@ -327,6 +335,22 @@ impl Session {
                 };
                 Answer::one(self.membership(id, wave, wavelet, change).await)
             }
+            ClientMessage::History {
+                id,
+                wave,
+                wavelet,
+                after,
+            } => Answer::one(self.history(id, wave, wavelet, after).await),
+            ClientMessage::HistoryAt {
+                id,
+                wave,
+                wavelet,
+                seq,
+                hash,
+            } => Answer {
+                replies: self.history_at(id, wave, wavelet, seq, hash).await,
+                close: false,
+            },
             ClientMessage::Unread { id, wave } => {
                 let about = About::wave(id, &wave);
                 let Some(user) = self.user.clone() else {
@@ -484,6 +508,124 @@ impl Session {
         })];
         replies.extend(frame);
         replies
+    }
+
+    async fn history(&self, id: u32, wave: String, wavelet: String, after: u64) -> Message {
+        let about = About::wavelet(id, &wave, &wavelet);
+        let Some(user) = self.user.clone() else {
+            return about.refuse(ErrorCode::Unauthenticated, "sign in first");
+        };
+        let name = WaveletName {
+            wave: wave.clone(),
+            wavelet: wavelet.clone(),
+        };
+        let history = match self
+            .hub
+            .history(user, name, after, MAX_HISTORY_ENTRIES)
+            .await
+        {
+            Ok(history) => history,
+            Err(refusal) => return about.refused(refusal),
+        };
+        let entries = history
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let (event, address, role) = match entry.event {
+                    HistoryEvent::Update => ("update".to_owned(), None, None),
+                    HistoryEvent::Added(address) => {
+                        ("add-participant".to_owned(), Some(address), None)
+                    }
+                    HistoryEvent::Removed(address) => {
+                        ("remove-participant".to_owned(), Some(address), None)
+                    }
+                    HistoryEvent::RoleSet(address, role) => {
+                        ("set-role".to_owned(), Some(address), Some(role.into()))
+                    }
+                    HistoryEvent::Other(kind) => (kind, None, None),
+                };
+                HistoryItem {
+                    seq: entry.seq,
+                    hash: to_hex(&entry.hash),
+                    event,
+                    author: entry.author,
+                    at: entry.recorded_at,
+                    address,
+                    role,
+                }
+            })
+            .collect();
+        control(&ServerMessage::History {
+            id,
+            wave,
+            wavelet,
+            seq: history.head.seq,
+            hash: to_hex(&history.head.hash),
+            entries,
+        })
+    }
+
+    async fn history_at(
+        &self,
+        id: u32,
+        wave: String,
+        wavelet: String,
+        seq: u64,
+        hash: Option<String>,
+    ) -> Vec<Message> {
+        let about = About::wavelet(id, &wave, &wavelet);
+        let Some(user) = self.user.clone() else {
+            return vec![about.refuse(ErrorCode::Unauthenticated, "sign in first")];
+        };
+        let hash = match hash.as_deref().map(from_hex) {
+            None => None,
+            Some(Some(hash)) => Some(hash),
+            Some(None) => {
+                return vec![about.refuse(ErrorCode::BadRequest, "the hash is not hexadecimal")];
+            }
+        };
+        let name = WaveletName {
+            wave: wave.clone(),
+            wavelet: wavelet.clone(),
+        };
+        let past = match self.hub.history_at(user, name, seq, hash).await {
+            Ok(past) => past,
+            Err(refusal) => return vec![about.refused(refusal)],
+        };
+        let frame = Frame {
+            kind: FrameKind::Snapshot,
+            id,
+            wave: wave.clone(),
+            wavelet: wavelet.clone(),
+            header: Frame::position_header(position(past.head)),
+            payload: past.snapshot,
+        };
+        let Some(frame) = frame.encode() else {
+            return vec![about.refuse(ErrorCode::BadRequest, "an id is too long")];
+        };
+        vec![
+            control(&ServerMessage::HistoryAt {
+                id,
+                wave,
+                wavelet,
+                seq: past.head.seq,
+                hash: to_hex(&past.head.hash),
+                participants: past
+                    .participants
+                    .into_iter()
+                    .map(|(address, role)| Participant {
+                        address,
+                        role: role.into(),
+                    })
+                    .collect(),
+                writers: past
+                    .authors
+                    .into_iter()
+                    .map(|(writer, address)| (writer.to_string(), address))
+                    .collect(),
+            }),
+            Message::Binary(frame.into()),
+        ]
     }
 
     /// Handles a binary frame, which from a client can only be an update.

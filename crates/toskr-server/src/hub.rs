@@ -19,7 +19,7 @@ use std::thread;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use toskr_store::{Head, Role, Store, StoreError, USER_DATA_PREFIX};
-use toskr_wave::{Wave, WaveError, Wavelet};
+use toskr_wave::{HistoryEntry, Wave, WaveError, Wavelet};
 
 use crate::protocol::{Frame, FrameKind, Position};
 
@@ -49,6 +49,8 @@ pub(crate) enum Refusal {
     /// The update builds on changes the wavelet does not have. Carries the
     /// wavelet's version, so the client can send everything since then.
     Missing(Vec<u8>),
+    /// The wavelet's history has no such position.
+    NoSuchPosition,
     /// The store or the hub failed.
     Internal(String),
 }
@@ -62,6 +64,7 @@ impl From<WaveError> for Refusal {
             WaveError::Document(_) | WaveError::Forged(_) => Self::Rejected,
             WaveError::UnownedWriter { .. } => Self::UnownedWriter,
             WaveError::MissingDependencies { have } => Self::Missing(have),
+            WaveError::NoSuchPosition { .. } => Self::NoSuchPosition,
             other => Self::Internal(other.to_string()),
         }
     }
@@ -126,6 +129,20 @@ pub(crate) struct Members {
 
 /// The result of an accepted update: whether it was logged, and the log
 /// position it was logged at, or where the log stands if it was not.
+/// Entries of a wavelet's history and where its log ends.
+pub(crate) struct History {
+    pub head: Head,
+    pub entries: Vec<HistoryEntry>,
+}
+
+/// A wavelet as it stood at one position of its history.
+pub(crate) struct Past {
+    pub head: Head,
+    pub snapshot: Vec<u8>,
+    pub participants: Vec<(String, Role)>,
+    pub authors: Vec<(u64, String)>,
+}
+
 pub(crate) struct Submitted {
     pub logged: bool,
     pub head: Head,
@@ -177,6 +194,20 @@ enum Command {
         name: WaveletName,
         change: MembershipChange,
         reply: oneshot::Sender<Result<Members, Refusal>>,
+    },
+    History {
+        address: String,
+        name: WaveletName,
+        after: u64,
+        limit: usize,
+        reply: oneshot::Sender<Result<History, Refusal>>,
+    },
+    HistoryAt {
+        address: String,
+        name: WaveletName,
+        seq: u64,
+        hash: Option<Vec<u8>>,
+        reply: oneshot::Sender<Result<Past, Refusal>>,
     },
     Close {
         conn: ConnId,
@@ -338,6 +369,46 @@ impl Hub {
         answer.await.unwrap_or_else(|_| Err(stopped()))
     }
 
+    /// Up to `limit` entries of a wavelet's history after position
+    /// `after`, for `address`.
+    pub(crate) async fn history(
+        &self,
+        address: String,
+        name: WaveletName,
+        after: u64,
+        limit: usize,
+    ) -> Result<History, Refusal> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::History {
+            address,
+            name,
+            after,
+            limit,
+            reply,
+        });
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
+    /// A wavelet as it stood at position `seq` of its history, for
+    /// `address`. With `hash`, only if the log's entry there has it.
+    pub(crate) async fn history_at(
+        &self,
+        address: String,
+        name: WaveletName,
+        seq: u64,
+        hash: Option<Vec<u8>>,
+    ) -> Result<Past, Refusal> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::HistoryAt {
+            address,
+            name,
+            seq,
+            hash,
+            reply,
+        });
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
     /// Ends a connection's subscriptions.
     pub(crate) fn close(&self, conn: ConnId) {
         self.send(Command::Close { conn });
@@ -459,6 +530,24 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
                 reply,
             } => {
                 let _ = reply.send(presence(store, &mut open_wavelets, conn, &name, payload));
+            }
+            Command::History {
+                address,
+                name,
+                after,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(history(store, &address, &name, after, limit));
+            }
+            Command::HistoryAt {
+                address,
+                name,
+                seq,
+                hash,
+                reply,
+            } => {
+                let _ = reply.send(history_at(store, &address, &name, seq, hash.as_deref()));
             }
             Command::Close { conn } => {
                 open_wavelets.retain(|name, open| {
@@ -670,6 +759,87 @@ fn may_open(store: &Store, address: &str, name: &WaveletName) -> Result<bool, Re
     store
         .is_participant(&name.wave, &name.wavelet, address)
         .map_err(internal)
+}
+
+/// Whether the wavelet has been made. A participant's own wavelet is made
+/// the first time they open it, so until then it has no history.
+fn exists(store: &Store, name: &WaveletName) -> Result<bool, Refusal> {
+    Ok(store
+        .wavelets(&name.wave)
+        .map_err(internal)?
+        .contains(&name.wavelet))
+}
+
+/// Entries of a wavelet's history, for someone who may open it now. The
+/// rule is the one for opening, asked of the store each time, so a removed
+/// participant is refused what they could read before, and a wavelet that
+/// does not exist is refused like one that is someone else's.
+fn history(
+    store: &Store,
+    address: &str,
+    name: &WaveletName,
+    after: u64,
+    limit: usize,
+) -> Result<History, Refusal> {
+    if !may_open(store, address, name)? {
+        return Err(Refusal::Forbidden);
+    }
+    if !exists(store, name)? {
+        return Ok(History {
+            head: Head {
+                seq: 0,
+                hash: toskr_store::chain_start(&name.wave, &name.wavelet),
+            },
+            entries: Vec::new(),
+        });
+    }
+    let mut entries = Wavelet::history(store, &name.wave, &name.wavelet)?;
+    entries.retain(|entry| entry.seq > after);
+    entries.truncate(limit);
+    Ok(History {
+        head: store.head(&name.wave, &name.wavelet).map_err(internal)?,
+        entries,
+    })
+}
+
+/// A wavelet as it stood at one position, for someone who may open it now.
+/// It is read from the log into a document of its own: the open wavelet
+/// that subscribers share is not touched.
+fn history_at(
+    store: &Store,
+    address: &str,
+    name: &WaveletName,
+    seq: u64,
+    hash: Option<&[u8]>,
+) -> Result<Past, Refusal> {
+    if !may_open(store, address, name)? {
+        return Err(Refusal::Forbidden);
+    }
+    if !exists(store, name)? {
+        let start = toskr_store::chain_start(&name.wave, &name.wavelet);
+        if seq != 0 || hash.is_some_and(|hash| hash != start) {
+            return Err(Refusal::NoSuchPosition);
+        }
+        return Ok(Past {
+            head: Head {
+                seq: 0,
+                hash: start,
+            },
+            snapshot: toskr_wave::Document::new().export_snapshot()?,
+            participants: Vec::new(),
+            authors: Vec::new(),
+        });
+    }
+    let past = Wavelet::at(store, &name.wave, &name.wavelet, seq)?;
+    if hash.is_some_and(|hash| hash != past.head().hash) {
+        return Err(Refusal::NoSuchPosition);
+    }
+    Ok(Past {
+        head: past.head(),
+        snapshot: past.export_snapshot()?,
+        participants: past.roles().to_vec(),
+        authors: past.authors()?,
+    })
 }
 
 fn open<'s>(

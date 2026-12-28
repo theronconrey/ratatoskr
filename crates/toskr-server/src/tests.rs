@@ -14,8 +14,8 @@ use toskr_store::{ROOT_WAVELET, Store};
 use toskr_wave::{BlipId, Document, Wave, Wavelet};
 
 use crate::protocol::{
-    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
-    Participant, RoleName, ServerMessage, from_hex, to_hex,
+    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, HistoryItem, MAX_MESSAGE_BYTES,
+    PROTOCOL_VERSION, Participant, RoleName, ServerMessage, from_hex, to_hex,
 };
 
 const ADA: &str = "ada@example.org";
@@ -297,6 +297,104 @@ impl Client {
         self.next_answer().await
     }
 
+    /// Asks for a wavelet's history after a position.
+    async fn request_history(&mut self, wave: &str, wavelet: &str, after: u64) -> ServerMessage {
+        let id = self.next_id();
+        self.send(&ClientMessage::History {
+            id,
+            wave: wave.to_owned(),
+            wavelet: wavelet.to_owned(),
+            after,
+        })
+        .await;
+        self.next_answer().await
+    }
+
+    /// A wavelet's history after a position, which must be served.
+    async fn history(&mut self, wave: &str, wavelet: &str, after: u64) -> (u64, Vec<HistoryItem>) {
+        match self.request_history(wave, wavelet, after).await {
+            ServerMessage::History {
+                id,
+                wave: w,
+                wavelet: l,
+                seq,
+                entries,
+                ..
+            } if id == self.last_id && w == wave && l == wavelet => (seq, entries),
+            other => panic!("expected history, got {other:?}"),
+        }
+    }
+
+    /// Asks for a wavelet at a position of its history. Served, the answer
+    /// comes with the frame that follows it; refused, with nothing.
+    async fn request_history_at(
+        &mut self,
+        wave: &str,
+        wavelet: &str,
+        seq: u64,
+        hash: Option<String>,
+    ) -> (ServerMessage, Option<Frame>) {
+        let id = self.next_id();
+        self.send(&ClientMessage::HistoryAt {
+            id,
+            wave: wave.to_owned(),
+            wavelet: wavelet.to_owned(),
+            seq,
+            hash,
+        })
+        .await;
+        let answer = self.next_answer().await;
+        if !matches!(answer, ServerMessage::HistoryAt { .. }) {
+            return (answer, None);
+        }
+        let frame = loop {
+            match self.next().await {
+                Incoming::Frame(frame) if frame.id == 0 => {}
+                Incoming::Frame(frame) => break frame,
+                other => panic!("expected the frame for history-at, got {other:?}"),
+            }
+        };
+        (answer, Some(frame))
+    }
+
+    /// A wavelet at a position of its history, which must be served: who
+    /// took part there, the position and hash the answer and its frame
+    /// both give, and the document.
+    async fn history_at(&mut self, wave: &str, wavelet: &str, seq: u64) -> Past {
+        let (answer, frame) = self.request_history_at(wave, wavelet, seq, None).await;
+        let frame = frame.unwrap_or_else(|| panic!("expected history-at, got {answer:?}"));
+        match answer {
+            ServerMessage::HistoryAt {
+                id,
+                wave: w,
+                wavelet: l,
+                seq: at,
+                hash,
+                participants,
+                writers,
+            } if id == self.last_id && w == wave && l == wavelet => {
+                assert_eq!(at, seq);
+                assert_eq!(frame.kind, FrameKind::Snapshot);
+                assert_eq!((frame.id, &frame.wave, &frame.wavelet), (id, &w, &l));
+                let position = frame.position().unwrap();
+                assert_eq!((position.seq, to_hex(&position.hash)), (seq, hash.clone()));
+                let mut document = Document::from_snapshot(&frame.payload).unwrap();
+                for (writer, address) in &writers {
+                    document.learn_writer(writer.parse().unwrap(), address);
+                }
+                Past {
+                    hash,
+                    participants: participants
+                        .into_iter()
+                        .map(|participant| (participant.address, participant.role))
+                        .collect(),
+                    document,
+                }
+            }
+            other => panic!("expected history-at, got {other:?}"),
+        }
+    }
+
     /// The number of unread blips the server reports for a wave.
     async fn unread(&mut self, wave: &str) -> u64 {
         match self.request_unread(wave).await {
@@ -495,6 +593,27 @@ impl Client {
 
 /// What an error says, apart from the request's own id and the wavelet the
 /// request itself named.
+/// A wavelet at a position of its history, as a client was served it.
+struct Past {
+    hash: String,
+    participants: Vec<(String, RoleName)>,
+    document: Document,
+}
+
+impl Past {
+    /// The text of each blip, in reading order, with its author.
+    fn texts(&self) -> Vec<(String, Option<String>)> {
+        self.document
+            .all_blips()
+            .into_iter()
+            .map(|id| {
+                let blip = self.document.blip(id).unwrap();
+                (blip.text, blip.author)
+            })
+            .collect()
+    }
+}
+
 fn refusal(message: &ServerMessage) -> (ErrorCode, String) {
     match message {
         ServerMessage::Error { code, message, .. } => (*code, message.clone()),
@@ -2632,4 +2751,292 @@ async fn web_client_model_agrees_with_the_server() {
         .unwrap();
     assert_eq!(to_hex(&logged[0].hash), said["hash"].as_str().unwrap());
     assert_eq!(logged[1].kind, toskr_store::KIND_SET_PARTICIPANT_ROLE);
+}
+
+/// The whole of a wavelet's log as the store holds it.
+fn whole_log(server: &TestServer, wavelet: &str) -> Vec<toskr_store::Change> {
+    server
+        .store()
+        .changes_after(&server.wave, wavelet, 0)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn playback_respects_access_and_serves_history_only_to_participants() {
+    let server = TestServer::start().await;
+    let wave = server.wave.clone();
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut eve = Client::signed_in(&server, EVE).await;
+    let mut ada_doc = ada.open(&wave).await;
+
+    // The wave starts with three entries: Ada added, Bob added, the first
+    // blip. Ada makes two more changes.
+    ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
+    assert_eq!(ada.submit(&wave, &mut ada_doc).await, Some(4));
+    ada_doc.add_blip("Second").unwrap();
+    assert_eq!(ada.submit(&wave, &mut ada_doc).await, Some(5));
+    let log = whole_log(&server, ROOT_WAVELET);
+    assert_eq!(log.len(), 5);
+
+    // A participant is served the history: one entry for each position,
+    // with the hashes of the store's chain, saying what happened and who
+    // did it. Bob never opened the wave: reading history does not need it.
+    let (end, entries) = bob.history(&wave, ROOT_WAVELET, 0).await;
+    assert_eq!(end, 5);
+    assert_eq!(entries.len(), 5);
+    for (entry, logged) in entries.iter().zip(&log) {
+        assert_eq!(
+            (entry.seq, &entry.hash),
+            (logged.seq, &to_hex(&logged.hash))
+        );
+        assert_eq!(entry.at, logged.recorded_at);
+        assert_eq!(entry.author.as_deref(), Some(ADA));
+    }
+    let events: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.event.as_str(), entry.address.as_deref()))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("add-participant", Some(ADA)),
+            ("add-participant", Some(BOB)),
+            ("update", None),
+            ("update", None),
+            ("update", None),
+        ]
+    );
+    // Asked from a position, only what comes after it.
+    let (end, later) = bob.history(&wave, ROOT_WAVELET, 3).await;
+    assert_eq!((end, later.as_slice()), (5, &entries[3..]));
+    assert_eq!(bob.history(&wave, ROOT_WAVELET, 5).await, (5, Vec::new()));
+
+    // And the wavelet at each position, as it stood then.
+    let full = |address: &str| (address.to_owned(), RoleName::Full);
+    let said = |text: &str| (text.to_owned(), Some(ADA.to_owned()));
+    let start = bob.history_at(&wave, ROOT_WAVELET, 0).await;
+    assert_eq!(
+        start.hash,
+        to_hex(&toskr_store::chain_start(&wave, ROOT_WAVELET))
+    );
+    assert_eq!((start.participants.len(), start.texts().len()), (0, 0));
+    let mut served = Vec::new();
+    for seq in 1..=5 {
+        let past = bob.history_at(&wave, ROOT_WAVELET, seq).await;
+        assert_eq!(past.hash, entries[seq as usize - 1].hash);
+        served.push(past);
+    }
+    assert_eq!(served[0].participants, [full(ADA)]);
+    assert_eq!(served[1].participants, [full(ADA), full(BOB)]);
+    assert_eq!(served[1].texts(), []);
+    assert_eq!(served[2].texts(), [said("Plan")]);
+    assert_eq!(served[3].texts(), [said("Plan A")]);
+    assert_eq!(served[4].texts(), [said("Plan A"), said("Second")]);
+    // The last position is the wavelet as it is now.
+    assert_eq!(served[4].document.content(), ada_doc.content());
+    server.assert_log_matches(&served[4].document);
+
+    // A position the log does not have, or a hash it does not have there,
+    // is refused, and the right hash is not.
+    let no_such = ServerMessage::Error {
+        id: 0,
+        code: ErrorCode::NoSuchPosition,
+        message: "this wavelet's history has no such position".to_owned(),
+        wave: Some(wave.clone()),
+        wavelet: Some(ROOT_WAVELET.to_owned()),
+        supported: None,
+    };
+    let with_id = |message: &ServerMessage, id: u32| match message.clone() {
+        ServerMessage::Error {
+            code,
+            message,
+            wave,
+            wavelet,
+            supported,
+            ..
+        } => ServerMessage::Error {
+            id,
+            code,
+            message,
+            wave,
+            wavelet,
+            supported,
+        },
+        other => other,
+    };
+    for (seq, hash) in [
+        (6, None),
+        (u64::MAX, None),
+        (4, Some(entries[2].hash.clone())),
+        (0, Some(entries[0].hash.clone())),
+    ] {
+        let (answer, frame) = bob.request_history_at(&wave, ROOT_WAVELET, seq, hash).await;
+        assert_eq!(answer, with_id(&no_such, bob.last_id));
+        assert!(frame.is_none());
+    }
+    let (answer, frame) = bob
+        .request_history_at(&wave, ROOT_WAVELET, 4, Some(entries[3].hash.clone()))
+        .await;
+    assert!(matches!(answer, ServerMessage::HistoryAt { seq: 4, .. }));
+    assert!(frame.is_some());
+    let (answer, _) = bob
+        .request_history_at(&wave, ROOT_WAVELET, 4, Some("not hex".to_owned()))
+        .await;
+    assert!(is_error(&answer, ErrorCode::BadRequest));
+
+    // Someone who is not a participant is served none of it: not the list,
+    // not the start, not a position, not the present, with or without the
+    // right hash. The refusal is the one for a wave that does not exist,
+    // so it does not say the wave is there.
+    let forbidden = |wave: &str, wavelet: &str| ServerMessage::Error {
+        id: 0,
+        code: ErrorCode::Forbidden,
+        message: "there is no such wavelet, or you may not do this with it".to_owned(),
+        wave: Some(wave.to_owned()),
+        wavelet: Some(wavelet.to_owned()),
+        supported: None,
+    };
+    let refused_everything = async |client: &mut Client, wave: &str, wavelet: &str| {
+        let expected = forbidden(wave, wavelet);
+        for after in [0, 3] {
+            let answer = client.request_history(wave, wavelet, after).await;
+            assert_eq!(answer, with_id(&expected, client.last_id));
+        }
+        for (seq, hash) in [
+            (0, None),
+            (3, None),
+            (5, None),
+            (3, Some(entries[2].hash.clone())),
+            (99, None),
+        ] {
+            let (answer, frame) = client.request_history_at(wave, wavelet, seq, hash).await;
+            assert_eq!(answer, with_id(&expected, client.last_id));
+            assert!(frame.is_none());
+        }
+        // Nothing else was sent with the refusals.
+        client.expect_silence().await;
+    };
+    refused_everything(&mut eve, &wave, ROOT_WAVELET).await;
+    refused_everything(&mut eve, "w+nothing", ROOT_WAVELET).await;
+    refused_everything(&mut eve, &wave, "conv+nothing").await;
+
+    // A conversation within the wave is its own participants' alone: Bob
+    // takes part in the wave but not in Ada's private conversation.
+    refused_everything(&mut bob, &wave, &server.private).await;
+    let (_, private) = ada.history(&wave, &server.private, 0).await;
+    assert_eq!(private.len(), 2);
+    let surprise = ada.history_at(&wave, &server.private, 2).await;
+    assert_eq!(surprise.texts(), [said("A surprise for Bob")]);
+
+    // A participant's own data is theirs alone, history included.
+    let bobs = format!("user+{BOB}");
+    refused_everything(&mut ada, &wave, &bobs).await;
+    refused_everything(&mut eve, &wave, &bobs).await;
+    // Before he has ever opened it, it has no history yet.
+    assert_eq!(bob.history(&wave, &bobs, 0).await, (0, Vec::new()));
+    assert_eq!(bob.history_at(&wave, &bobs, 0).await.texts(), []);
+    let (answer, _) = bob.request_history_at(&wave, &bobs, 1, None).await;
+    assert!(is_error(&answer, ErrorCode::NoSuchPosition));
+    bob.open_wavelet(&wave, &bobs).await;
+    let (end, own) = bob.history(&wave, &bobs, 0).await;
+    assert_eq!(end, own.len() as u64);
+    refused_everything(&mut ada, &wave, &bobs).await;
+
+    // Without signing in, nothing; and before hello, nothing.
+    let mut stranger = Client::connect(&server).await;
+    let answer = stranger.request_history(&wave, ROOT_WAVELET, 0).await;
+    assert!(is_error(&answer, ErrorCode::Unauthenticated));
+    let (answer, frame) = stranger
+        .request_history_at(&wave, ROOT_WAVELET, 3, None)
+        .await;
+    assert!(is_error(&answer, ErrorCode::Unauthenticated));
+    assert!(frame.is_none());
+    for first in [
+        ClientMessage::History {
+            id: 1,
+            wave: wave.clone(),
+            wavelet: ROOT_WAVELET.to_owned(),
+            after: 0,
+        },
+        ClientMessage::HistoryAt {
+            id: 1,
+            wave: wave.clone(),
+            wavelet: ROOT_WAVELET.to_owned(),
+            seq: 3,
+            hash: None,
+        },
+    ] {
+        let mut unannounced = Client::connect_raw(&server).await;
+        unannounced.send(&first).await;
+        assert!(is_error(
+            &unannounced.next_control().await,
+            ErrorCode::HelloRequired
+        ));
+        unannounced.expect_closed().await;
+    }
+
+    // Someone added later reads the whole history, including what happened
+    // before they were added, as in Wave: the owner's choice of 2026-12-28.
+    // A read-only participant reads it like any other.
+    ada.add_participant(&wave, EVE, RoleName::ReadOnly).await;
+    let (end, eves) = eve.history(&wave, ROOT_WAVELET, 0).await;
+    // (Adding someone as read-only is two entries: added, then the role.)
+    assert_eq!((end, eves.len()), (7, 7));
+    assert_eq!(
+        (eves[5].event.as_str(), eves[5].address.as_deref()),
+        ("add-participant", Some(EVE))
+    );
+    assert_eq!(
+        (
+            eves[6].event.as_str(),
+            eves[6].address.as_deref(),
+            eves[6].role
+        ),
+        ("set-role", Some(EVE), Some(RoleName::ReadOnly))
+    );
+    assert_eq!(
+        eve.history_at(&wave, ROOT_WAVELET, 6).await.participants,
+        [full(ADA), full(BOB), full(EVE)]
+    );
+    assert_eq!(
+        eve.history_at(&wave, ROOT_WAVELET, 3).await.texts(),
+        [said("Plan")]
+    );
+    let now = eve.history_at(&wave, ROOT_WAVELET, 7).await;
+    assert_eq!(
+        now.participants,
+        [full(ADA), full(BOB), (EVE.to_owned(), RoleName::ReadOnly)]
+    );
+    // She still cannot read the private conversation.
+    refused_everything(&mut eve, &wave, &server.private).await;
+
+    // Reading history subscribed nobody to anything and changed nothing:
+    // the log is as it was but for Eve's joining, and a change Ada makes
+    // now reaches none of the connections that only read history.
+    let log_now = whole_log(&server, ROOT_WAVELET);
+    assert_eq!(log_now[..5], log[..]);
+    assert_eq!(log_now.len(), 7);
+    ada_doc.edit_blip(server.blip, 6, 0, "!").unwrap();
+    assert_eq!(ada.submit(&wave, &mut ada_doc).await, Some(8));
+    bob.expect_silence().await;
+    eve.expect_silence().await;
+    // What was served for an earlier position is still what is served.
+    assert_eq!(
+        bob.history_at(&wave, ROOT_WAVELET, 4).await.texts(),
+        [said("Plan A")]
+    );
+
+    // A removed participant is refused everything they could read before,
+    // on the connection they read it with.
+    ada.remove_participant(&wave, BOB).await;
+    refused_everything(&mut bob, &wave, ROOT_WAVELET).await;
+    // He no longer takes part in the wave at all, so his own data in it is
+    // closed to him as well.
+    refused_everything(&mut bob, &wave, &bobs).await;
+    // The others are not affected.
+    assert_eq!(
+        eve.history_at(&wave, ROOT_WAVELET, 8).await.texts(),
+        [said("Plan A!"), said("Second")]
+    );
 }

@@ -23,8 +23,9 @@ use loro::{
     TreeParentId, VersionVector,
 };
 use toskr_store::{
-    CONVERSATION_PREFIX, Head, ItemChange, KIND_UPDATE, NewChange, ROOT_WAVELET, Role, Store,
-    StoreError, USER_DATA_PREFIX,
+    CONVERSATION_PREFIX, Hash, Head, ItemChange, KIND_ADD_PARTICIPANT, KIND_REMOVE_PARTICIPANT,
+    KIND_SET_PARTICIPANT_ROLE, KIND_UPDATE, NewChange, ROOT_WAVELET, Role, Store, StoreError,
+    USER_DATA_PREFIX, chain_start,
 };
 
 /// The document's root container holding the tree of blips.
@@ -92,6 +93,8 @@ pub enum WaveError {
     /// created it with, which would give it a false author. Nothing from it
     /// was kept.
     Forged(String),
+    /// The wavelet's log has no such position: it ends at `head`.
+    NoSuchPosition { seq: u64, head: u64 },
 }
 
 impl fmt::Display for WaveError {
@@ -123,6 +126,10 @@ impl fmt::Display for WaveError {
                 "the update holds changes under writer id {writer}, which is not the sender's"
             ),
             Self::Forged(reason) => write!(f, "the update is forged: {reason}"),
+            Self::NoSuchPosition { seq, head } => write!(
+                f,
+                "there is no position {seq} in this wavelet's history, which ends at {head}"
+            ),
         }
     }
 }
@@ -1171,6 +1178,135 @@ fn lacks_dependencies(have: &VersionVector, bytes: &[u8]) -> Result<bool> {
     Ok(gap || absent)
 }
 
+/// One entry of a wavelet's history: a change to its document or to who
+/// takes part, at one position of its log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// The position in the wavelet's log, starting at 1.
+    pub seq: u64,
+    /// The hash of the log's entry there, which with `seq` names this
+    /// point in the wavelet's history.
+    pub hash: Hash,
+    /// What happened.
+    pub event: HistoryEvent,
+    /// Who did it, if the log says.
+    pub author: Option<String>,
+    /// When this server logged it, in seconds since 1970.
+    pub recorded_at: i64,
+}
+
+/// What an entry of a wavelet's history did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryEvent {
+    /// The document changed.
+    Update,
+    /// A participant was added.
+    Added(String),
+    /// A participant was removed.
+    Removed(String),
+    /// A participant's role was set.
+    RoleSet(String, Role),
+    /// An entry of a kind this version does not know. It changed nothing
+    /// that is read here.
+    Other(String),
+}
+
+/// A wavelet as it stood at one position of its log, for reading only.
+///
+/// It is built from the log alone, in a document of its own, so reading the
+/// past touches neither the live document nor the log. Nothing here can
+/// change the wavelet: there is no way to write through it.
+pub struct Past<'s> {
+    store: &'s Store,
+    wave: String,
+    id: String,
+    document: Document,
+    head: Head,
+    roles: Vec<(String, Role)>,
+}
+
+impl<'s> Past<'s> {
+    /// The id of the wave this wavelet belongs to.
+    pub fn wave_id(&self) -> &str {
+        &self.wave
+    }
+
+    /// The wavelet's id within its wave.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The log position this is the wavelet at, with the hash there.
+    pub fn head(&self) -> Head {
+        self.head
+    }
+
+    /// The participants at this position with their roles, in the order
+    /// they were added.
+    pub fn roles(&self) -> &[(String, Role)] {
+        &self.roles
+    }
+
+    /// The participants at this position, in the order they were added.
+    pub fn participants(&self) -> Vec<String> {
+        self.roles
+            .iter()
+            .map(|(address, _)| address.clone())
+            .collect()
+    }
+
+    /// The whole document at this position, for a replica to read.
+    pub fn export_snapshot(&self) -> Result<Vec<u8>> {
+        self.document.export_snapshot()
+    }
+
+    /// The whole document at this position as a plain value.
+    pub fn content(&self) -> LoroValue {
+        self.document.content()
+    }
+
+    /// The writer ids that had made changes by this position, each with the
+    /// address it was issued to.
+    pub fn authors(&self) -> Result<Vec<(u64, String)>> {
+        let mut authors = Vec::new();
+        for writer in self.document.writers() {
+            if let Some(address) = self.store.writer_owner(&self.wave, &self.id, writer)? {
+                authors.push((writer, address));
+            }
+        }
+        Ok(authors)
+    }
+
+    /// One blip as it stood at this position.
+    pub fn blip(&self, id: BlipId) -> Result<Blip> {
+        self.with_author(self.document.blip(id)?)
+    }
+
+    /// Every blip there was at this position, in reading order.
+    pub fn all_blips(&self) -> Vec<BlipId> {
+        self.document.all_blips()
+    }
+
+    /// The blips of one thread at this position, or of the root thread.
+    pub fn blips_in(&self, thread: Option<ThreadId>) -> Result<Vec<Blip>> {
+        self.document
+            .blips_in(thread)?
+            .into_iter()
+            .map(|blip| self.with_author(blip))
+            .collect()
+    }
+
+    /// The threads under one blip at this position.
+    pub fn threads(&self, blip: BlipId) -> Result<Vec<Thread>> {
+        self.document.threads(blip)
+    }
+
+    fn with_author(&self, mut blip: Blip) -> Result<Blip> {
+        blip.author = self.store.writer_owner(&self.wave, &self.id, blip.writer)?;
+        Ok(blip)
+    }
+}
+
 /// A wave: a container of wavelets, as in Wave.
 ///
 /// Every wave has a main conversation, its `conv+root` wavelet. It can have
@@ -1381,6 +1517,116 @@ impl<'s> Wavelet<'s> {
         let mut document = Document::new();
         let seq = Self::import_changes(store, wave, id, &mut document, 0)?;
         Ok(Self::from_parts(store, wave, id, document, seq))
+    }
+
+    /// The wavelet as it stood when its log was at position `seq`: the
+    /// document, and who took part. Position 0 is the wavelet before
+    /// anything happened to it, and the log's last position is the wavelet
+    /// as it is now.
+    ///
+    /// This reads the log and nothing else. It builds a separate document,
+    /// so no open handle on the wavelet, and nothing in the store, is
+    /// changed by it. The log is replayed from its start each time; saved
+    /// snapshots are not used, because they are replaced as the wavelet
+    /// grows and so are not there for earlier positions.
+    pub fn at(store: &'s Store, wave: &str, id: &str, seq: u64) -> Result<Past<'s>> {
+        let last = store.head(wave, id)?;
+        if seq > last.seq {
+            return Err(WaveError::NoSuchPosition {
+                seq,
+                head: last.seq,
+            });
+        }
+        let mut document = Document::new();
+        let mut head = Head {
+            seq: 0,
+            hash: chain_start(wave, id),
+        };
+        for change in store.changes_after(wave, id, 0)? {
+            if change.seq > seq {
+                break;
+            }
+            head = Head {
+                seq: change.seq,
+                hash: change.hash,
+            };
+            if change.kind != KIND_UPDATE {
+                continue;
+            }
+            let Some(bytes) = &change.bytes else {
+                return Err(StoreError::Inconsistent(format!(
+                    "the content of change {} of {wave} {id} is gone",
+                    change.seq
+                ))
+                .into());
+            };
+            document.import(bytes)?;
+        }
+        if head.seq != seq {
+            // The log has a gap where this position should be.
+            return Err(StoreError::Inconsistent(format!(
+                "the log of {wave} {id} has no entry at position {seq}"
+            ))
+            .into());
+        }
+        Ok(Past {
+            store,
+            wave: wave.to_owned(),
+            id: id.to_owned(),
+            document,
+            head,
+            roles: store.participant_roles_at(wave, id, seq)?,
+        })
+    }
+
+    /// The wavelet's history: one entry for each position of its log,
+    /// oldest first, saying what happened there, who did it and when. It
+    /// does not carry the changes themselves: [`Wavelet::at`] reads the
+    /// wavelet at any of these positions.
+    pub fn history(store: &Store, wave: &str, id: &str) -> Result<Vec<HistoryEntry>> {
+        let mut entries = Vec::new();
+        for change in store.changes_after(wave, id, 0)? {
+            let text = || {
+                change
+                    .bytes
+                    .as_deref()
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .map(str::to_owned)
+            };
+            let event = if change.kind == KIND_UPDATE {
+                HistoryEvent::Update
+            } else if change.kind == KIND_ADD_PARTICIPANT {
+                text().map_or(
+                    HistoryEvent::Other(change.kind.clone()),
+                    HistoryEvent::Added,
+                )
+            } else if change.kind == KIND_REMOVE_PARTICIPANT {
+                text().map_or(
+                    HistoryEvent::Other(change.kind.clone()),
+                    HistoryEvent::Removed,
+                )
+            } else if change.kind == KIND_SET_PARTICIPANT_ROLE {
+                text()
+                    .and_then(|text| {
+                        let (role, address) = text.split_once(' ')?;
+                        Some(HistoryEvent::RoleSet(
+                            address.to_owned(),
+                            Role::from_name(role)?,
+                        ))
+                    })
+                    .unwrap_or(HistoryEvent::Other(change.kind.clone()))
+            } else {
+                HistoryEvent::Other(change.kind.clone())
+            };
+            entries.push(HistoryEntry {
+                seq: change.seq,
+                hash: change.hash,
+                event,
+                author: change.author,
+                recorded_at: change.recorded_at,
+            });
+        }
+        Ok(entries)
     }
 
     fn from_parts(store: &'s Store, wave: &str, id: &str, document: Document, seq: u64) -> Self {
@@ -4054,5 +4300,232 @@ mod tests {
             Err(WaveError::DeletedBlip(_))
         ));
         assert_eq!(wave.blip(blip).unwrap().spans, []);
+    }
+
+    /// What a wavelet looked like at one moment, as its live handle saw it.
+    struct Seen {
+        head: Head,
+        content: LoroValue,
+        roles: Vec<(String, Role)>,
+        texts: Vec<(BlipId, String, Option<String>, bool)>,
+    }
+
+    fn see(store: &Store, wavelet: &Wavelet<'_>) -> Seen {
+        Seen {
+            head: store.head(wavelet.wave_id(), wavelet.id()).unwrap(),
+            content: wavelet.content(),
+            roles: wavelet.roles().unwrap(),
+            texts: wavelet
+                .all_blips()
+                .into_iter()
+                .map(|id| {
+                    let blip = wavelet.blip(id).unwrap();
+                    (id, blip.text, blip.author, blip.deleted)
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn history_checkout_reads_any_earlier_version_and_leaves_the_live_document_alone() {
+        const EVE: &str = "eve@example.org";
+        let store = store();
+        let wave_id = Wave::create(&store, "Trip plan", ADA)
+            .unwrap()
+            .id()
+            .to_owned();
+        let mut wave = Wavelet::open(&store, &wave_id, ROOT_WAVELET).unwrap();
+
+        // Every kind of change the log can hold, with what the wavelet
+        // looked like after each one.
+        let mut seen = vec![see(&store, &wave)];
+        macro_rules! step {
+            ($change:expr) => {{
+                let made = $change;
+                seen.push(see(&store, &wave));
+                made
+            }};
+        }
+        step!(wave.add_participant(ADA, BOB).unwrap());
+        let first = step!(wave.add_blip(ADA, "Where shall we go?").unwrap());
+        step!(wave.edit_blip(first, BOB, 0, 5, "Where on earth").unwrap());
+        let reply = step!(wave.reply(first, BOB, "Lisbon").unwrap());
+        step!(wave.reply_inline(first, 5, ADA, "all four of us?").unwrap());
+        step!(
+            wave.format_blip(first, ADA, 0, 5, &Format::Bold(true))
+                .unwrap()
+        );
+        // A snapshot is saved part of the way through: positions before it
+        // must still be readable afterwards.
+        let snapshot_at = wave.snapshot().unwrap();
+        step!(wave.add_participant(BOB, EVE).unwrap());
+        step!(wave.set_role(ADA, EVE, Role::ReadOnly).unwrap());
+        let mut bob = replica(&wave, BOB);
+        bob.edit_blip(reply, 6, 0, ", in May").unwrap();
+        let update = bob.take_update().unwrap().unwrap();
+        step!(wave.apply_update(BOB, &update).unwrap().unwrap());
+        step!(wave.delete_blip(reply, ADA).unwrap());
+        step!(wave.remove_participant(ADA, EVE).unwrap());
+        let second = step!(wave.add_blip(ADA, "And when?").unwrap());
+        wave.snapshot().unwrap();
+
+        let last = store.head(&wave_id, ROOT_WAVELET).unwrap();
+        assert!(snapshot_at > 3 && snapshot_at < last.seq);
+        // Each change above was one entry, so every position of the log is
+        // one of the moments recorded.
+        assert_eq!(
+            seen.iter().map(|seen| seen.head.seq).collect::<Vec<_>>(),
+            (1..=last.seq).collect::<Vec<_>>()
+        );
+
+        // What the store and the live handle hold before the past is read.
+        let log_before = store.changes_after(&wave_id, ROOT_WAVELET, 0).unwrap();
+        let snapshot_before = store.latest_snapshot(&wave_id, ROOT_WAVELET).unwrap();
+        let participants_before = store.participant_roles(&wave_id, ROOT_WAVELET).unwrap();
+        let live_before = see(&store, &wave);
+        let version_before = wave.document.version();
+
+        // Every earlier position reads as the wavelet did at the time: the
+        // same document, the same text and authors, the same participants
+        // and roles, under the position's own hash.
+        for then in &seen {
+            let past = Wavelet::at(&store, &wave_id, ROOT_WAVELET, then.head.seq).unwrap();
+            assert_eq!(past.head(), then.head);
+            // (An empty document lists its empty tree of blips only once
+            // something has looked at it, so before the first blip the
+            // comparison is of the blips, below.)
+            if !then.texts.is_empty() {
+                assert_eq!(past.content(), then.content, "position {}", then.head.seq);
+            }
+            assert_eq!(past.roles(), then.roles, "position {}", then.head.seq);
+            let texts: Vec<_> = past
+                .all_blips()
+                .into_iter()
+                .map(|id| {
+                    let blip = past.blip(id).unwrap();
+                    (id, blip.text, blip.author, blip.deleted)
+                })
+                .collect();
+            assert_eq!(texts, then.texts, "position {}", then.head.seq);
+            // A replica started from what is served for that position
+            // reads the same.
+            let replica = Document::from_snapshot(&past.export_snapshot().unwrap()).unwrap();
+            if then.texts.is_empty() {
+                assert!(replica.all_blips().is_empty());
+            } else {
+                assert_eq!(replica.content(), then.content);
+            }
+        }
+        // The positions really do differ: this is not the live document
+        // served again and again.
+        let texts_at = |seq: u64| -> Vec<String> {
+            let past = Wavelet::at(&store, &wave_id, ROOT_WAVELET, seq).unwrap();
+            past.blips_in(None)
+                .unwrap()
+                .into_iter()
+                .map(|blip| blip.text)
+                .collect()
+        };
+        assert_eq!(texts_at(2), Vec::<String>::new());
+        assert_eq!(texts_at(3), ["Where shall we go?"]);
+        assert_eq!(texts_at(4), ["Where on earth shall we go?"]);
+        assert_eq!(
+            texts_at(last.seq),
+            ["Where on earth shall we go?", "And when?"]
+        );
+        let reply_at = |seq: u64| {
+            let past = Wavelet::at(&store, &wave_id, ROOT_WAVELET, seq).unwrap();
+            past.blip(reply).map(|blip| (blip.text, blip.deleted)).ok()
+        };
+        assert_eq!(reply_at(4), None);
+        assert_eq!(reply_at(5), Some(("Lisbon".to_owned(), false)));
+        let deleted_at = seen
+            .iter()
+            .find(|seen| !seen.texts.iter().any(|(id, ..)| *id == reply) && seen.head.seq > 5)
+            .unwrap()
+            .head
+            .seq;
+        assert_eq!(
+            reply_at(deleted_at - 1),
+            Some(("Lisbon, in May".to_owned(), false))
+        );
+        assert_eq!(reply_at(deleted_at), None);
+
+        // The start of history is an empty wavelet with nobody in it, under
+        // the hash the chain starts from.
+        let start = Wavelet::at(&store, &wave_id, ROOT_WAVELET, 0).unwrap();
+        assert_eq!(start.head().seq, 0);
+        assert_eq!(start.head().hash, chain_start(&wave_id, ROOT_WAVELET));
+        assert!(start.all_blips().is_empty());
+        assert!(start.roles().is_empty());
+
+        // There is nothing past the end.
+        assert!(matches!(
+            Wavelet::at(&store, &wave_id, ROOT_WAVELET, last.seq + 1),
+            Err(WaveError::NoSuchPosition { seq, head }) if seq == last.seq + 1 && head == last.seq
+        ));
+        assert!(matches!(
+            Wavelet::at(&store, &wave_id, ROOT_WAVELET, u64::MAX),
+            Err(WaveError::NoSuchPosition { .. })
+        ));
+        assert!(Wavelet::at(&store, &wave_id, "conv+nothing", 0).is_err());
+
+        // The list of history has one entry for each position, saying what
+        // happened there and who did it.
+        let history = Wavelet::history(&store, &wave_id, ROOT_WAVELET).unwrap();
+        assert_eq!(history.len() as u64, last.seq);
+        for (entry, then) in history.iter().zip(&seen) {
+            assert_eq!((entry.seq, entry.hash), (then.head.seq, then.head.hash));
+        }
+        let events: Vec<_> = history
+            .iter()
+            .map(|entry| (entry.event.clone(), entry.author.as_deref()))
+            .collect();
+        assert_eq!(events[0], (HistoryEvent::Added(ADA.to_owned()), Some(ADA)));
+        assert_eq!(events[1], (HistoryEvent::Added(BOB.to_owned()), Some(ADA)));
+        assert_eq!(events[2], (HistoryEvent::Update, Some(ADA)));
+        assert_eq!(events[3], (HistoryEvent::Update, Some(BOB)));
+        assert!(events.contains(&(HistoryEvent::Added(EVE.to_owned()), Some(BOB))));
+        assert!(events.contains(&(
+            HistoryEvent::RoleSet(EVE.to_owned(), Role::ReadOnly),
+            Some(ADA)
+        )));
+        assert!(events.contains(&(HistoryEvent::Removed(EVE.to_owned()), Some(ADA))));
+
+        // Reading the past changed nothing: not the log, the saved
+        // snapshot or the participant list in the store, and not the
+        // document of the handle that was open all along.
+        assert_eq!(
+            store.changes_after(&wave_id, ROOT_WAVELET, 0).unwrap(),
+            log_before
+        );
+        assert_eq!(
+            store.latest_snapshot(&wave_id, ROOT_WAVELET).unwrap(),
+            snapshot_before
+        );
+        assert_eq!(
+            store.participant_roles(&wave_id, ROOT_WAVELET).unwrap(),
+            participants_before
+        );
+        assert_eq!(store.verify_log(&wave_id, ROOT_WAVELET).unwrap().head, last);
+        let live_after = see(&store, &wave);
+        assert_eq!(live_after.head, live_before.head);
+        assert_eq!(live_after.content, live_before.content);
+        assert_eq!(live_after.texts, live_before.texts);
+        assert_eq!(wave.document.version(), version_before);
+
+        // The live wavelet carries on from where it was, and what was the
+        // present is now one more readable position of the past.
+        wave.edit_blip(second, BOB, 9, 0, " Soon.").unwrap();
+        assert_eq!(wave.blip(second).unwrap().text, "And when? Soon.");
+        assert_eq!(
+            store.head(&wave_id, ROOT_WAVELET).unwrap().seq,
+            last.seq + 1
+        );
+        let past = Wavelet::at(&store, &wave_id, ROOT_WAVELET, last.seq).unwrap();
+        assert_eq!(past.content(), live_before.content);
+        assert_eq!(past.blip(second).unwrap().text, "And when?");
+        let now = Wavelet::at(&store, &wave_id, ROOT_WAVELET, last.seq + 1).unwrap();
+        assert_eq!(now.content(), wave.content());
     }
 }

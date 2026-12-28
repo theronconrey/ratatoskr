@@ -88,6 +88,30 @@
 //! since the participant's read position for the blip, or for its whole
 //! conversation, whichever is later.
 //!
+//! # History
+//!
+//! A wavelet's change log is its history, and a participant can read the
+//! wavelet as it stood at any position of it. `history` is answered with
+//! the log's entries after a position, oldest first: for each, its
+//! position and hash, what it did, who did it and when. At most
+//! [`MAX_HISTORY_ENTRIES`] come in one answer; the answer also says where
+//! the log ends, so a client asks again from the last entry it was given
+//! until it has reached the end.
+//!
+//! `history-at` asks for the wavelet at one position, from 0, before
+//! anything happened, to the log's last, which is the wavelet as it is
+//! now. The answer is `history-at`, with who took part at that position,
+//! followed by one snapshot frame under the same id holding the document as
+//! it stood there. A request may give the hash it expects at the position;
+//! if the log holds another, or has no such position, the request is
+//! refused with `no-such-position`.
+//!
+//! History is read-only, and reading it changes nothing and subscribes to
+//! nothing. Whoever may open a wavelet now may read all of its history,
+//! including what happened before they were added, as in Wave; nobody else
+//! may read any of it, and someone who has been removed may not read what
+//! they once could.
+//!
 //! # Frames
 //!
 //! ```text
@@ -109,7 +133,8 @@
 //! The kind's own header is empty in frames from a client. In an update
 //! frame from the server it is the log position as 8 bytes, big-endian,
 //! and then the 32 bytes of the hash there. In a snapshot frame from the
-//! server it is the same, for the position the snapshot stands at.
+//! server it is the same, for the position the snapshot stands at, which
+//! for the frame that follows `history-at` is the position asked for.
 //!
 //! # Presence
 //!
@@ -207,6 +232,54 @@ pub enum ClientMessage {
         address: String,
         role: RoleName,
     },
+    /// Ask for the entries of a wavelet's history after position `after`,
+    /// or from its start.
+    History {
+        id: u32,
+        wave: String,
+        #[serde(default = "root_wavelet")]
+        wavelet: String,
+        #[serde(default)]
+        after: u64,
+    },
+    /// Ask for a wavelet as it stood at position `seq` of its history. With
+    /// `hash`, in hexadecimal, only if the log's entry there has that hash.
+    HistoryAt {
+        id: u32,
+        wave: String,
+        #[serde(default = "root_wavelet")]
+        wavelet: String,
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
+    },
+}
+
+/// The most entries one `history` answer carries.
+pub const MAX_HISTORY_ENTRIES: usize = 500;
+
+/// One entry of a wavelet's history.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HistoryItem {
+    /// The position in the wavelet's change log, from 1.
+    pub seq: u64,
+    /// The hash of the log's entry there, in hexadecimal.
+    pub hash: String,
+    /// What the entry did: `update` for a change to the document,
+    /// `add-participant`, `remove-participant` or `set-role`. A client
+    /// treats a name it does not know as a change it cannot describe.
+    pub event: String,
+    /// Who did it, if the log says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// When the server logged it, in seconds since 1970.
+    pub at: i64,
+    /// The participant added, removed or given a role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// The role given, for `set-role`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RoleName>,
 }
 
 /// What a participant may do in a wavelet.
@@ -336,6 +409,31 @@ pub enum ServerMessage {
         hash: String,
         participants: Vec<Participant>,
     },
+    /// Entries of the wavelet's history, oldest first, starting after the
+    /// position asked for. `seq` and `hash` are where the log ends: if the
+    /// last entry given is before that, there are more to ask for.
+    History {
+        id: u32,
+        wave: String,
+        wavelet: String,
+        seq: u64,
+        hash: String,
+        entries: Vec<HistoryItem>,
+    },
+    /// The wavelet as it stood at position `seq`, whose hash is `hash`. A
+    /// snapshot frame under the same id follows with the document.
+    /// `participants` is who took part at that position, and `writers`
+    /// maps each writer id that had changed the document by then to the
+    /// address it was issued to.
+    HistoryAt {
+        id: u32,
+        wave: String,
+        wavelet: String,
+        seq: u64,
+        hash: String,
+        participants: Vec<Participant>,
+        writers: BTreeMap<String, String>,
+    },
     /// The request with this id was refused. `wave` and `wavelet` are given
     /// when the request was about a wavelet. `supported` lists the protocol
     /// versions the server speaks, when the refusal is about the version.
@@ -407,6 +505,9 @@ pub enum ErrorCode {
     /// The update holds changes made under a writer id that was not issued
     /// to the sender.
     UnownedWriter,
+    /// The wavelet's history has no such position, or the entry there
+    /// does not have the hash the request gave.
+    NoSuchPosition,
     /// The server failed.
     Internal,
 }
