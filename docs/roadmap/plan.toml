@@ -1155,7 +1155,7 @@ note = "From G1.3: server failures are written to stderr with eprintln; replace 
 note = "From the 2026-12-26 reports: playback (G1.6) should address history by the home server's log position and hash (G1.3g), with document versions used only for catching up."
 
 [[backlog]]
-note = "From the 2026-12-26 review: the hub checks access only at open and its subscriber queues are unbounded; re-check on submit in G1.4 and bound the queues before federation."
+note = "From the 2026-12-26 review: the hub's subscriber queues are unbounded; bound them before federation. (Access is re-checked on every change since G1.4.)"
 
 [[backlog]]
 note = "From the 2026-12-26 review: a one-day spike of the npm loro-websocket client against the hub would settle whether to adopt Loro's sync protocol on the wire."
@@ -1198,3 +1198,6 @@ note = "Read state, from G1.3l: (1) the record of which blips each change touche
 
 [[backlog]]
 note = "Deletion, from G1.3m: (1) deleting is not on the wire as a request; a client deletes by changing its replica with the same rule, and since the server does not check structure a client could also clear a placeholder's deleted mark. (2) a reply or continuation made at the same moment as a deletion can be lost, as in Wave's specification; the web client (G1.5) should tell the author when that happens. (3) deleted content stays in the log and in the document's history; erasing it is the separate question already in the backlog."
+
+[[backlog]]
+note = "Access, from G1.4: (1) a removed participant's connection is told nothing: it stops being sent changes and its next request is refused. Other subscribers are not told of additions, removals or role changes either, and see log positions skip. Send these as frames of a new kind. (2) every participant with full access can add, remove and change the role of every other, as in Wave; M2's roles decide whether a wave has owners. (3) a participant's writer ids stay on record after removal and are theirs again if they are added back. (4) the hub asks the store who may read once for each subscriber on each change; measure before waves with many subscribers. (5) a removal in the store that is not made through the hub is noticed at the next change to the wavelet, not before."
