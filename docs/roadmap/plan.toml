@@ -1185,3 +1185,6 @@ note = "From the design reference: version-based read state lags a user's own un
 
 [[backlog]]
 note = "Writer ids, from G1.3f: (1) a client is told who owns each writer id when it opens a wavelet, but not about a writer that first writes afterwards, so a new participant's blips show no author until the wavelet is reopened; announce new writers to subscribers, which fits G1.3i. (2) a writer id is issued and stored on every open, even for a connection that never writes; issue on first write instead. (3) a change's time is the writer's own claim, bounded only by never being earlier than the changes it builds on; decide whether the server refuses times far from its own clock."
+
+[[backlog]]
+note = "Hash chain, from G1.3g: (1) nothing verifies a log yet except the tests; add a `toskr` command that verifies every wavelet, and decide whether the server verifies on open. (2) entries removed from the end of a log cannot be detected from the log alone; clients and peers need to be given the head (position and hash) so that someone holds it, which fits G1.3i. (3) a snapshot records its log position but not the hash there. (4) removing an entry's content is allowed for by the schema and the hash but has no operation yet; the append-only triggers forbid it."
