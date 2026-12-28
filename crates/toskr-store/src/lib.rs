@@ -23,7 +23,11 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
+
+/// The longest name a local account can have, in bytes. This is also the
+/// limit on the part of an email address before the `@`.
+pub const MAX_ACCOUNT_NAME_BYTES: usize = 64;
 
 /// The id of the wavelet holding a wave's main conversation.
 pub const ROOT_WAVELET: &str = "conv+root";
@@ -100,6 +104,25 @@ CREATE TABLE wave_snapshot (
 PRAGMA user_version = 2;
 COMMIT;
 ";
+
+/// Version 5: each account records whether it belongs to this server. An
+/// account made before this is local if its address is on the server's
+/// domain. Names that the rules for new accounts would refuse are left as
+/// they are, since an account cannot be renamed.
+fn migrate_to_v5(conn: &Connection, domain: &str) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE account
+         ADD COLUMN is_local INTEGER NOT NULL DEFAULT 1 CHECK (is_local IN (0, 1));",
+    )?;
+    tx.execute(
+        "UPDATE account SET is_local = (substr(address, instr(address, '@') + 1) = ?1)",
+        params![domain],
+    )?;
+    tx.execute_batch("PRAGMA user_version = 5;")?;
+    tx.commit()?;
+    Ok(())
+}
 
 /// The triggers that make the change log append-only, for steps that have to
 /// lift them briefly.
@@ -226,6 +249,11 @@ pub enum StoreError {
     DomainMismatch { stored: String, given: String },
     /// A migration left the store inconsistent.
     Inconsistent(String),
+    /// The name of a new account, the part of its address before the `@`,
+    /// is not one this server allows.
+    InvalidAccountName(String),
+    /// A new account's address is not on this server's domain.
+    NotThisServer { address: String, domain: String },
     /// An account with this address already exists.
     AccountExists(String),
     /// A wave with this id already exists.
@@ -247,6 +275,14 @@ impl fmt::Display for StoreError {
                 "the store has schema version {found}, but this build supports up to {supported}"
             ),
             Self::InvalidAddress(address) => write!(f, "'{address}' is not a valid address"),
+            Self::InvalidAccountName(name) => write!(
+                f,
+                "'{name}' cannot be an account name: use a-z, 0-9 and . _ = - + only, \
+                 at most {MAX_ACCOUNT_NAME_BYTES} characters"
+            ),
+            Self::NotThisServer { address, domain } => {
+                write!(f, "{address} is not on this server's domain, {domain}")
+            }
             Self::AccountExists(address) => write!(f, "an account for {address} already exists"),
             Self::InvalidDomain(domain) => write!(f, "'{domain}' is not a usable server domain"),
             Self::DomainMismatch { stored, given } => write!(
@@ -288,6 +324,9 @@ pub struct Account {
     /// Lower-case `local@domain`.
     pub address: String,
     pub display_name: String,
+    /// Whether the account belongs to this server. Every account this
+    /// server creates does.
+    pub local: bool,
     /// Seconds since the Unix epoch.
     pub created_at: i64,
 }
@@ -363,6 +402,9 @@ impl Store {
             if found < 4 {
                 conn.execute_batch(SCHEMA_V4)?;
             }
+            if found < 5 {
+                migrate_to_v5(&conn, &domain)?;
+            }
             let broken: Option<String> = conn
                 .query_row(
                     "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
@@ -397,7 +439,10 @@ impl Store {
         read_schema_version(&self.conn)
     }
 
-    /// Creates an account. The password is stored only as an Argon2id hash.
+    /// Creates an account on this server. The address must be on the server's
+    /// domain, and its name must be one that is valid both as a Matrix user
+    /// id and as an XMPP address, so the account can be reached over either
+    /// later. The password is stored only as an Argon2id hash.
     pub fn create_account(
         &self,
         address: &str,
@@ -405,17 +450,28 @@ impl Store {
         password: &str,
     ) -> Result<Account> {
         let address = normalize_address(address)?;
+        let (name, domain) = address
+            .split_once('@')
+            .ok_or_else(|| StoreError::InvalidAddress(address.clone()))?;
+        if domain != self.domain {
+            return Err(StoreError::NotThisServer {
+                address: address.clone(),
+                domain: self.domain.clone(),
+            });
+        }
+        check_account_name(name)?;
         if self.account(&address)?.is_some() {
             return Err(StoreError::AccountExists(address));
         }
         let account = Account {
             address,
             display_name: display_name.trim().to_owned(),
+            local: true,
             created_at: now(),
         };
         self.conn.execute(
-            "INSERT INTO account (address, display_name, password_hash, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO account (address, display_name, password_hash, is_local, created_at)
+             VALUES (?1, ?2, ?3, 1, ?4)",
             params![
                 account.address,
                 account.display_name,
@@ -432,13 +488,15 @@ impl Store {
         let account = self
             .conn
             .query_row(
-                "SELECT address, display_name, created_at FROM account WHERE address = ?1",
+                "SELECT address, display_name, is_local, created_at FROM account
+                 WHERE address = ?1",
                 params![address],
                 |row| {
                     Ok(Account {
                         address: row.get(0)?,
                         display_name: row.get(1)?,
-                        created_at: row.get(2)?,
+                        local: row.get(2)?,
+                        created_at: row.get(3)?,
                     })
                 },
             )
@@ -796,6 +854,22 @@ fn wave_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WaveMeta> {
         created_at: row.get(4)?,
         updated_at: row.get(5)?,
     })
+}
+
+/// Checks the name of a new local account: the part of its address before
+/// the `@`.
+///
+/// The allowed characters are those valid both in the localpart of a Matrix
+/// user id (`a-z 0-9 . _ = - / +`) and in the localpart of an XMPP address,
+/// which forbids `/` among others. Participant addresses are not held to
+/// this: anyone with an email-style address can take part in a wave.
+fn check_account_name(name: &str) -> Result<()> {
+    let allowed =
+        |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._=-+".contains(&byte);
+    if name.is_empty() || name.len() > MAX_ACCOUNT_NAME_BYTES || !name.bytes().all(allowed) {
+        return Err(StoreError::InvalidAccountName(name.to_owned()));
+    }
+    Ok(())
 }
 
 /// The random part of an id, as lower-case hexadecimal.
@@ -1605,5 +1679,158 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.waves_of("zed@example.org").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn account_name_rules_fit_matrix_and_xmpp() {
+        let store = Store::open_in_memory(DOMAIN).unwrap();
+        // Accepted: lower-case letters, digits and . _ = - +
+        for name in [
+            "ada",
+            "a",
+            "ada.lovelace",
+            "ada_lovelace",
+            "ada-l",
+            "ada+waves",
+            "a=b",
+            "42",
+            "x".repeat(MAX_ACCOUNT_NAME_BYTES).as_str(),
+        ] {
+            let address = format!("{name}@{DOMAIN}");
+            assert!(
+                store.create_account(&address, "Someone", "pw").is_ok(),
+                "refused {name:?}"
+            );
+        }
+        // Upper case is folded to lower case, as everywhere else.
+        assert_eq!(
+            store
+                .create_account("Grace@Example.ORG", "Grace", "pw")
+                .unwrap()
+                .address,
+            "grace@example.org"
+        );
+
+        // Refused: characters outside the set. The slash is valid in Matrix
+        // but not in XMPP; the rest are valid in neither or only in email.
+        for name in [
+            "ada/admin",
+            "o'brien",
+            "ada&bob",
+            "ada:1",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "ada!",
+            "ada#1",
+            "ada%20",
+            "ada~",
+            "ada,b",
+            "(ada)",
+            "üser",
+            "ada\u{200b}",
+            "x".repeat(MAX_ACCOUNT_NAME_BYTES + 1).as_str(),
+        ] {
+            let address = format!("{name}@{DOMAIN}");
+            assert!(
+                matches!(
+                    store.create_account(&address, "Someone", "pw"),
+                    Err(StoreError::InvalidAccountName(_))
+                ),
+                "accepted {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_account_is_on_this_servers_domain_and_marked_local() {
+        let store = Store::open_in_memory(DOMAIN).unwrap();
+        let ada = store
+            .create_account("ada@example.org", "Ada", "pw")
+            .unwrap();
+        assert!(ada.local);
+        assert!(store.account("ada@example.org").unwrap().unwrap().local);
+
+        // An account cannot be made for an address on another server.
+        match store.create_account("zed@elsewhere.example", "Zed", "pw") {
+            Err(StoreError::NotThisServer { address, domain }) => {
+                assert_eq!(address, "zed@elsewhere.example");
+                assert_eq!(domain, DOMAIN);
+            }
+            other => panic!("expected NotThisServer, got {:?}", other.map(|a| a.address)),
+        }
+        assert_eq!(store.account("zed@elsewhere.example").unwrap(), None);
+    }
+
+    #[test]
+    fn local_account_flag_is_set_when_an_older_store_migrates() {
+        let file = TempStore::new();
+        {
+            let conn = Connection::open(&file.0).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            migrate_to_v3(&conn, DOMAIN).unwrap();
+            conn.execute_batch(SCHEMA_V4).unwrap();
+            conn.execute_batch(
+                "INSERT INTO account VALUES ('ada@example.org', 'Ada', 'x', 1);
+                 INSERT INTO account VALUES ('zed@elsewhere.example', 'Zed', 'x', 1);
+                 INSERT INTO account VALUES ('o''brien@example.org', 'Pat', 'x', 1);",
+            )
+            .unwrap();
+        }
+        let store = file.open().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert!(store.account("ada@example.org").unwrap().unwrap().local);
+        assert!(
+            !store
+                .account("zed@elsewhere.example")
+                .unwrap()
+                .unwrap()
+                .local
+        );
+        // An older account whose name would now be refused is kept as it is.
+        let kept = store.account("o'brien@example.org").unwrap().unwrap();
+        assert!(kept.local);
+        assert_eq!(kept.display_name, "Pat");
+    }
+
+    #[test]
+    fn participant_address_need_not_be_a_valid_account_name() {
+        let (store, w) = store_with_wave();
+        // Valid as email, not as an account name here: these people can
+        // still take part in a wave.
+        for address in [
+            "o'brien@elsewhere.example",
+            "first/last@elsewhere.example",
+            "sales&support@elsewhere.example",
+            "üser@elsewhere.example",
+            "Mixed.Case+tag@Elsewhere.Example",
+        ] {
+            assert!(
+                store.add_participant(&w, ROOT_WAVELET, address).unwrap(),
+                "refused {address:?}"
+            );
+            assert!(store.is_participant(&w, ROOT_WAVELET, address).unwrap());
+            assert!(store.takes_part(&w, address).unwrap());
+        }
+        assert_eq!(store.participants(&w, ROOT_WAVELET).unwrap().len(), 5);
+        assert!(
+            store
+                .participants(&w, ROOT_WAVELET)
+                .unwrap()
+                .contains(&"mixed.case+tag@elsewhere.example".to_owned())
+        );
+        // Each gets a wavelet of their own under their address as given.
+        assert_eq!(
+            store
+                .user_data_wavelet(&w, "o'brien@elsewhere.example")
+                .unwrap(),
+            "user+o'brien@elsewhere.example"
+        );
+        // What is not an address at all is still refused.
+        assert!(matches!(
+            store.add_participant(&w, ROOT_WAVELET, "not an address"),
+            Err(StoreError::InvalidAddress(_))
+        ));
     }
 }
