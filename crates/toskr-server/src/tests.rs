@@ -17,6 +17,10 @@ use crate::protocol::{ClientMessage, ErrorCode, Frame, FrameKind, ServerMessage,
 
 const ADA: &str = "ada@example.org";
 const BOB: &str = "bob@example.org";
+
+// Log positions in these tests: the main conversation starts with the
+// adding of Ada and of Bob and the first blip, positions 1 to 3. A further
+// conversation and a participant's own wavelet start with one addition.
 const EVE: &str = "eve@example.org";
 const PASSWORD: &str = "correct horse";
 const DOMAIN: &str = "example.org";
@@ -55,7 +59,7 @@ impl TestServer {
         let (wave, blip, private) = {
             let wave = Wave::create(&store, "Trip plan", ADA).unwrap();
             let mut root = wave.root().unwrap();
-            root.add_participant(BOB).unwrap();
+            root.add_participant(ADA, BOB).unwrap();
             let blip = root.add_blip(ADA, "Plan").unwrap();
             let mut private = wave.new_conversation(ADA).unwrap();
             private.add_blip(ADA, "A surprise for Bob").unwrap();
@@ -303,8 +307,8 @@ async fn two_clients_converge() {
     ada_doc.edit_blip(server.blip, 4, 0, " A").unwrap();
     bob_doc.edit_blip(server.blip, 0, 0, "Our ").unwrap();
     bob_doc.reply(server.blip, "Agreed").unwrap();
-    assert_eq!(ada.submit(&server.wave, &mut ada_doc).await, Some(2));
-    assert_eq!(bob.submit(&server.wave, &mut bob_doc).await, Some(3));
+    assert_eq!(ada.submit(&server.wave, &mut ada_doc).await, Some(4));
+    assert_eq!(bob.submit(&server.wave, &mut bob_doc).await, Some(5));
 
     ada.follow_until(&mut ada_doc, server.blip, "Our Plan A")
         .await;
@@ -338,7 +342,7 @@ async fn late_joiner_gets_current_state_and_then_updates() {
     assert!(
         matches!(
             &opened,
-            ServerMessage::Opened { wave, wavelet, seq: 2, .. }
+            ServerMessage::Opened { wave, wavelet, seq: 4, .. }
                 if *wave == server.wave && wavelet == ROOT_WAVELET
         ),
         "{opened:?}"
@@ -394,7 +398,7 @@ async fn unauthenticated_open_is_refused() {
             .changes_after(&server.wave, ROOT_WAVELET, 0)
             .unwrap()
             .len(),
-        1
+        3
     );
 
     // The same connection can still sign in properly and then open the wave.
@@ -436,7 +440,7 @@ async fn open_and_submit_require_participation() {
             .changes_after(&server.wave, ROOT_WAVELET, 0)
             .unwrap()
             .len(),
-        1
+        3
     );
 }
 
@@ -478,7 +482,7 @@ async fn bad_requests_are_refused_and_not_passed_on() {
         ServerMessage::Submitted {
             wave: server.wave.clone(),
             wavelet: ROOT_WAVELET.to_owned(),
-            seq: Some(2)
+            seq: Some(4)
         }
     );
     ada.send_update(&server.wave, update).await;
@@ -522,7 +526,7 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
     // Ada then submits a change of her own. It is logged alone: nothing of
     // Bob's refused update was held to ride along with it.
     ada_doc.edit_blip(server.blip, 0, 0, "The ").unwrap();
-    assert_eq!(ada.submit(&server.wave, &mut ada_doc).await, Some(2));
+    assert_eq!(ada.submit(&server.wave, &mut ada_doc).await, Some(4));
     {
         let store = server.store();
         assert_eq!(
@@ -530,7 +534,7 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
                 .changes_after(&server.wave, ROOT_WAVELET, 0)
                 .unwrap()
                 .len(),
-            2
+            4
         );
         let logged = Wavelet::replay(&store, &server.wave, ROOT_WAVELET).unwrap();
         assert_eq!(logged.blip(server.blip).unwrap().text, "The Plan");
@@ -548,7 +552,7 @@ async fn missing_dependencies_are_asked_for_and_nothing_is_held() {
         ServerMessage::Submitted {
             wave: server.wave.clone(),
             wavelet: ROOT_WAVELET.to_owned(),
-            seq: Some(3)
+            seq: Some(5)
         }
     );
     ada.follow_until(&mut ada_doc, server.blip, "The Plan B")
@@ -588,7 +592,7 @@ async fn wavelet_access_is_decided_wavelet_by_wavelet() {
     assert_eq!(
         ada.submit_to(&server.wave, &server.private, &mut ada_private)
             .await,
-        Some(2)
+        Some(3)
     );
     bob.expect_silence().await;
     let stolen = ada_private
@@ -601,7 +605,7 @@ async fn wavelet_access_is_decided_wavelet_by_wavelet() {
     // What Bob writes in the main conversation does not reach the private one.
     let mut ada_root = ada.open(&server.wave).await;
     bob_root.edit_blip(server.blip, 4, 0, " B").unwrap();
-    assert_eq!(bob.submit(&server.wave, &mut bob_root).await, Some(2));
+    assert_eq!(bob.submit(&server.wave, &mut bob_root).await, Some(4));
     ada.follow_until(&mut ada_root, server.blip, "Plan B").await;
     ada.expect_silence().await;
 
@@ -612,14 +616,14 @@ async fn wavelet_access_is_decided_wavelet_by_wavelet() {
             .changes_after(&server.wave, ROOT_WAVELET, 0)
             .unwrap()
             .len(),
-        2
+        4
     );
     assert_eq!(
         store
             .changes_after(&server.wave, &server.private, 0)
             .unwrap()
             .len(),
-        2
+        3
     );
     let logged = Wavelet::replay(&store, &server.wave, &server.private).unwrap();
     assert_eq!(logged.content(), ada_private.content());
@@ -639,7 +643,7 @@ async fn wavelet_access_to_own_data_is_for_its_owner_alone() {
     ada_own.add_blip("note to self").unwrap();
     assert_eq!(
         ada.submit_to(&server.wave, &adas, &mut ada_own).await,
-        Some(1)
+        Some(2)
     );
 
     // Bob takes part in the wave but may not open Ada's wavelet.

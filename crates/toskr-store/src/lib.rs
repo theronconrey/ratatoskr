@@ -24,7 +24,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// The longest name a local account can have, in bytes. This is also the
 /// limit on the part of an email address before the `@`.
@@ -202,11 +202,139 @@ fn migrate_to_v7(conn: &Connection, domain: &str) -> Result<()> {
     Ok(())
 }
 
+/// Version 8: adding a participant is an entry in the wavelet's log, and the
+/// participant list is kept from those entries, each row with the log
+/// position that made it.
+///
+/// Participants added before this have no entries. Each wavelet's log is
+/// rewritten with one for each of them, placed by the time they were added:
+/// before any change recorded at the same second or later. Who added them
+/// was never recorded, so the entries have no author. The rewrite moves the
+/// existing entries to later positions and changes every hash; nothing
+/// outside a store holds either yet. Snapshots are tied to positions, so
+/// they are dropped and are taken again as the wavelets are used.
+fn migrate_to_v8(conn: &Connection, domain: &str) -> Result<()> {
+    struct Old {
+        kind: String,
+        author: Option<String>,
+        origin: String,
+        engine: String,
+        encoding: u32,
+        recorded_at: i64,
+        bytes: Option<Vec<u8>>,
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE wavelet_participant RENAME TO wavelet_participant_v4;
+         CREATE TABLE wavelet_participant (
+             wave_id    TEXT NOT NULL,
+             wavelet_id TEXT NOT NULL,
+             address    TEXT NOT NULL,
+             seq        INTEGER NOT NULL,
+             added_at   INTEGER NOT NULL,
+             PRIMARY KEY (wave_id, wavelet_id, address),
+             FOREIGN KEY (wave_id, wavelet_id) REFERENCES wavelet (wave_id, id)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX wavelet_participant_by_address
+             ON wavelet_participant (address, wave_id);
+         DROP TRIGGER wavelet_change_no_update;
+         DROP TRIGGER wavelet_change_no_delete;",
+    )?;
+    let wavelets: Vec<(String, String)> = {
+        let mut query = tx.prepare("SELECT wave_id, id FROM wavelet ORDER BY wave_id, id")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (wave, wavelet) in &wavelets {
+        let added: Vec<(String, i64)> = {
+            let mut query = tx.prepare(
+                "SELECT address, added_at FROM wavelet_participant_v4
+                 WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY rowid",
+            )?;
+            let rows =
+                query.query_map(params![wave, wavelet], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let old: Vec<Old> = {
+            let mut query = tx.prepare(
+                "SELECT kind, author, origin, engine, encoding, recorded_at, bytes
+                 FROM wavelet_change WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY seq",
+            )?;
+            let rows = query.query_map(params![wave, wavelet], |row| {
+                Ok(Old {
+                    kind: row.get(0)?,
+                    author: row.get(1)?,
+                    origin: row.get(2)?,
+                    engine: row.get(3)?,
+                    encoding: row.get(4)?,
+                    recorded_at: row.get(5)?,
+                    bytes: row.get(6)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        tx.execute(
+            "DELETE FROM wavelet_change WHERE wave_id = ?1 AND wavelet_id = ?2",
+            params![wave, wavelet],
+        )?;
+        let mut added = added.into_iter().peekable();
+        for entry in old {
+            while let Some((address, at)) = added.next_if(|(_, at)| *at <= entry.recorded_at) {
+                append_participant(&tx, domain, wave, wavelet, &address, None, at)?;
+            }
+            let Some(bytes) = &entry.bytes else {
+                return Err(StoreError::Inconsistent(format!(
+                    "an entry of {wave} {wavelet} has no content to carry over"
+                )));
+            };
+            append_entry(
+                &tx,
+                wave,
+                wavelet,
+                &Entry {
+                    kind: &entry.kind,
+                    author: entry.author.as_deref(),
+                    origin: &entry.origin,
+                    engine: &entry.engine,
+                    encoding: entry.encoding,
+                    recorded_at: entry.recorded_at,
+                    bytes,
+                },
+            )?;
+        }
+        for (address, at) in added {
+            append_participant(&tx, domain, wave, wavelet, &address, None, at)?;
+        }
+    }
+    tx.execute_batch(
+        "DELETE FROM wavelet_snapshot;
+         DROP TABLE wavelet_participant_v4;
+         CREATE TRIGGER wavelet_change_no_update BEFORE UPDATE ON wavelet_change
+         BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
+         CREATE TRIGGER wavelet_change_no_delete BEFORE DELETE ON wavelet_change
+         BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
+         PRAGMA user_version = 8;",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// A SHA-256 hash.
 pub type Hash = [u8; 32];
 
 /// The kind of a log entry that holds an update to the wavelet's document.
 pub const KIND_UPDATE: &str = "update";
+
+/// The kind of a log entry that adds a participant to the wavelet. Its
+/// author is whoever added them, and its bytes are the participant's
+/// address in UTF-8, as [`MEMBERSHIP_ENGINE`] encoding
+/// [`MEMBERSHIP_ENCODING`].
+pub const KIND_ADD_PARTICIPANT: &str = "add-participant";
+
+/// The engine and encoding version recorded for membership entries, which
+/// this server writes itself.
+pub const MEMBERSHIP_ENGINE: &str = "toskr";
+pub const MEMBERSHIP_ENCODING: u32 = 1;
 
 /// The hash a wavelet's chain starts from, before its first entry: the hash
 /// of the wavelet's full name. Two wavelets never share a chain.
@@ -446,6 +574,8 @@ pub enum StoreError {
     DomainMismatch { stored: String, given: String },
     /// A migration left the store inconsistent.
     Inconsistent(String),
+    /// A log entry of this kind cannot be written this way.
+    InvalidKind(String),
     /// A wavelet's change log does not verify: an entry was altered, removed
     /// or moved. `seq` is the first position where it fails.
     BrokenChain {
@@ -495,6 +625,12 @@ impl fmt::Display for StoreError {
                 "the store belongs to the server {stored}, but this server is {given}"
             ),
             Self::Inconsistent(what) => write!(f, "the store is inconsistent: {what}"),
+            Self::InvalidKind(kind) => {
+                write!(
+                    f,
+                    "a log entry of kind {kind:?} cannot be appended directly"
+                )
+            }
             Self::BrokenChain {
                 wave,
                 wavelet,
@@ -679,6 +815,9 @@ impl Store {
             }
             if found < 7 {
                 migrate_to_v7(&conn, &domain)?;
+            }
+            if found < 8 {
+                migrate_to_v8(&conn, &domain)?;
             }
             let broken: Option<String> = conn
                 .query_row(
@@ -913,13 +1052,24 @@ impl Store {
         let address = normalize_address(address)?;
         self.require_wave(wave_id)?;
         let id = format!("{USER_DATA_PREFIX}{address}");
-        if self.insert_wavelet(wave_id, &id)? {
-            self.conn.execute(
-                "INSERT INTO wavelet_participant (wave_id, wavelet_id, address, added_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![wave_id, id, address, now()],
+        let tx = self.conn.unchecked_transaction()?;
+        let added = tx.execute(
+            "INSERT OR IGNORE INTO wavelet (wave_id, id, created_at) VALUES (?1, ?2, ?3)",
+            params![wave_id, id, now()],
+        )?;
+        if added == 1 {
+            // The owner puts themselves on their own wavelet.
+            append_participant(
+                &tx,
+                &self.domain,
+                wave_id,
+                &id,
+                &address,
+                Some(&address),
+                now(),
             )?;
         }
+        tx.commit()?;
         Ok(id)
     }
 
@@ -943,16 +1093,46 @@ impl Store {
         Ok(added == 1)
     }
 
-    /// Adds a participant to a wavelet. Returns whether the address was new.
-    pub fn add_participant(&self, wave_id: &str, wavelet_id: &str, address: &str) -> Result<bool> {
+    /// Adds a participant to a wavelet, on behalf of `by` if someone asked
+    /// for it. Returns whether the address was new.
+    ///
+    /// The addition is an entry in the wavelet's change log, of kind
+    /// [`KIND_ADD_PARTICIPANT`], in the same chain as the document's
+    /// changes. The participant list is kept from those entries: this is
+    /// the only way onto it.
+    pub fn add_participant(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        address: &str,
+        by: Option<&str>,
+    ) -> Result<bool> {
         let address = normalize_address(address)?;
+        let by = by.map(normalize_address).transpose()?;
         self.require_wavelet(wave_id, wavelet_id)?;
-        let added = self.conn.execute(
-            "INSERT OR IGNORE INTO wavelet_participant (wave_id, wavelet_id, address, added_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![wave_id, wavelet_id, address, now()],
+        let tx = self.conn.unchecked_transaction()?;
+        let known: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM wavelet_participant
+                 WHERE wave_id = ?1 AND wavelet_id = ?2 AND address = ?3",
+                params![wave_id, wavelet_id, address],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if known.is_some() {
+            return Ok(false);
+        }
+        append_participant(
+            &tx,
+            &self.domain,
+            wave_id,
+            wavelet_id,
+            &address,
+            by.as_deref(),
+            now(),
         )?;
-        Ok(added == 1)
+        tx.commit()?;
+        Ok(true)
     }
 
     /// A wavelet's participants, in the order they were added.
@@ -960,10 +1140,59 @@ impl Store {
         self.require_wavelet(wave_id, wavelet_id)?;
         let mut query = self.conn.prepare(
             "SELECT address FROM wavelet_participant
-             WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY rowid",
+             WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY seq",
         )?;
         let rows = query.query_map(params![wave_id, wavelet_id], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
+    /// A wavelet's participants as they were when its log stood at position
+    /// `seq`, in the order they were added, worked out from the log alone.
+    pub fn participants_at(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        seq: u64,
+    ) -> Result<Vec<String>> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        Ok(participants_from_log(&self.conn, wave_id, wavelet_id, seq)?
+            .into_iter()
+            .map(|(address, _, _)| address)
+            .collect())
+    }
+
+    /// Rebuilds a wavelet's participant list from its log, replacing what
+    /// was kept. Returns whether the kept list was already right.
+    pub fn rebuild_participants(&self, wave_id: &str, wavelet_id: &str) -> Result<bool> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let from_log = participants_from_log(&tx, wave_id, wavelet_id, u64::MAX >> 1)?;
+        let kept: Vec<(String, u64, i64)> = {
+            let mut query = tx.prepare(
+                "SELECT address, seq, added_at FROM wavelet_participant
+                 WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY seq",
+            )?;
+            let rows = query.query_map(params![wave_id, wavelet_id], |row| {
+                Ok((row.get(0)?, seq_from_sql(row.get(1)?), row.get(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if kept == from_log {
+            return Ok(true);
+        }
+        tx.execute(
+            "DELETE FROM wavelet_participant WHERE wave_id = ?1 AND wavelet_id = ?2",
+            params![wave_id, wavelet_id],
+        )?;
+        for (address, seq, at) in &from_log {
+            tx.execute(
+                "INSERT INTO wavelet_participant (wave_id, wavelet_id, address, seq, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![wave_id, wavelet_id, address, seq_to_sql(*seq), at],
+            )?;
+        }
+        tx.commit()?;
+        Ok(false)
     }
 
     /// Whether `address` is a participant of the wavelet. A wave or wavelet
@@ -1066,54 +1295,29 @@ impl Store {
             Some(origin) => normalize_domain(origin)?,
             None => self.domain.clone(),
         };
-        let recorded_at = now();
-        let bytes_hash = content_hash(change.bytes);
+        if change.kind != KIND_UPDATE {
+            // Other kinds of entry are written by the operations that keep
+            // what they mean in step with the log, such as
+            // [`Store::add_participant`].
+            return Err(StoreError::InvalidKind(change.kind.to_owned()));
+        }
         // Reading the head and adding to it must not be split by another
         // writer.
         let tx = self.conn.unchecked_transaction()?;
-        let head = read_head(&tx, wave_id, wavelet_id)?;
-        let seq = head.seq + 1;
-        let hash = change_hash(
-            &head.hash,
-            &Link {
-                seq,
+        let seq = append_entry(
+            &tx,
+            wave_id,
+            wavelet_id,
+            &Entry {
                 kind: change.kind,
                 author: author.as_deref(),
                 origin: &origin,
                 engine: change.engine,
                 encoding: change.encoding,
-                recorded_at,
-                bytes_hash: &bytes_hash,
+                recorded_at: now(),
+                bytes: change.bytes,
             },
-        );
-        tx.execute(
-            "INSERT INTO wavelet_change
-                 (wave_id, wavelet_id, seq, kind, author, origin, engine, encoding,
-                  recorded_at, bytes, bytes_hash, hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                wave_id,
-                wavelet_id,
-                seq_to_sql(seq),
-                change.kind,
-                author,
-                origin,
-                change.engine,
-                change.encoding,
-                recorded_at,
-                change.bytes,
-                bytes_hash.as_slice(),
-                hash.as_slice(),
-            ],
         )?;
-        // A change to a conversation is activity in the wave. A change to a
-        // participant's own data, such as marking something read, is not.
-        if wavelet_id.starts_with(CONVERSATION_PREFIX) {
-            tx.execute(
-                "UPDATE wave SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
-                params![wave_id, recorded_at],
-            )?;
-        }
         tx.commit()?;
         Ok(seq)
     }
@@ -1373,6 +1577,142 @@ fn normalize_domain(domain: &str) -> Result<String> {
     Ok(normalized)
 }
 
+/// A log entry to write, with everything settled.
+struct Entry<'a> {
+    kind: &'a str,
+    author: Option<&'a str>,
+    origin: &'a str,
+    engine: &'a str,
+    encoding: u32,
+    recorded_at: i64,
+    bytes: &'a [u8],
+}
+
+/// Writes the next entry of a wavelet's log, chained to the one before, and
+/// returns its position. The caller holds the transaction.
+fn append_entry(
+    conn: &Connection,
+    wave_id: &str,
+    wavelet_id: &str,
+    entry: &Entry<'_>,
+) -> Result<u64> {
+    let bytes_hash = content_hash(entry.bytes);
+    let head = read_head(conn, wave_id, wavelet_id)?;
+    let seq = head.seq + 1;
+    let hash = change_hash(
+        &head.hash,
+        &Link {
+            seq,
+            kind: entry.kind,
+            author: entry.author,
+            origin: entry.origin,
+            engine: entry.engine,
+            encoding: entry.encoding,
+            recorded_at: entry.recorded_at,
+            bytes_hash: &bytes_hash,
+        },
+    );
+    conn.execute(
+        "INSERT INTO wavelet_change
+             (wave_id, wavelet_id, seq, kind, author, origin, engine, encoding,
+              recorded_at, bytes, bytes_hash, hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            wave_id,
+            wavelet_id,
+            seq_to_sql(seq),
+            entry.kind,
+            entry.author,
+            entry.origin,
+            entry.engine,
+            entry.encoding,
+            entry.recorded_at,
+            entry.bytes,
+            bytes_hash.as_slice(),
+            hash.as_slice(),
+        ],
+    )?;
+    // A change to a conversation is activity in the wave. A change to a
+    // participant's own data, such as marking something read, is not.
+    if wavelet_id.starts_with(CONVERSATION_PREFIX) {
+        conn.execute(
+            "UPDATE wave SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
+            params![wave_id, entry.recorded_at],
+        )?;
+    }
+    Ok(seq)
+}
+
+/// Writes the log entry that adds `address` to a wavelet, and the row of
+/// the participant list that follows from it. The caller holds the
+/// transaction and has checked that the address is not a participant.
+fn append_participant(
+    conn: &Connection,
+    domain: &str,
+    wave_id: &str,
+    wavelet_id: &str,
+    address: &str,
+    by: Option<&str>,
+    at: i64,
+) -> Result<u64> {
+    let seq = append_entry(
+        conn,
+        wave_id,
+        wavelet_id,
+        &Entry {
+            kind: KIND_ADD_PARTICIPANT,
+            author: by,
+            origin: domain,
+            engine: MEMBERSHIP_ENGINE,
+            encoding: MEMBERSHIP_ENCODING,
+            recorded_at: at,
+            bytes: address.as_bytes(),
+        },
+    )?;
+    conn.execute(
+        "INSERT INTO wavelet_participant (wave_id, wavelet_id, address, seq, added_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![wave_id, wavelet_id, address, seq_to_sql(seq), at],
+    )?;
+    Ok(seq)
+}
+
+/// The participants a wavelet's log gives it up to and including position
+/// `upto`, in the order they were added, read from `conn`.
+fn participants_from_log(
+    conn: &Connection,
+    wave_id: &str,
+    wavelet_id: &str,
+    upto: u64,
+) -> Result<Vec<(String, u64, i64)>> {
+    let mut query = conn.prepare(
+        "SELECT seq, bytes, recorded_at FROM wavelet_change
+         WHERE wave_id = ?1 AND wavelet_id = ?2 AND seq <= ?3 AND kind = ?4 ORDER BY seq",
+    )?;
+    let mut rows = query.query(params![
+        wave_id,
+        wavelet_id,
+        seq_to_sql(upto),
+        KIND_ADD_PARTICIPANT
+    ])?;
+    let mut participants: Vec<(String, u64, i64)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let seq = seq_from_sql(row.get(0)?);
+        let bytes: Option<Vec<u8>> = row.get(1)?;
+        let gone = || {
+            StoreError::Inconsistent(format!(
+                "membership entry {seq} of {wave_id} {wavelet_id} cannot be read"
+            ))
+        };
+        let address = String::from_utf8(bytes.ok_or_else(gone)?).map_err(|_| gone())?;
+        // An address is added once. A second entry for it changes nothing.
+        if !participants.iter().any(|(known, _, _)| *known == address) {
+            participants.push((address, seq, row.get(2)?));
+        }
+    }
+    Ok(participants)
+}
+
 /// The last position of a wavelet's log and its hash, as stored.
 fn read_head(conn: &Connection, wave_id: &str, wavelet_id: &str) -> Result<Head> {
     let last: Option<(i64, Hash)> = conn
@@ -1623,7 +1963,7 @@ mod tests {
         assert_eq!(store.wave("example.org/w+1").unwrap().unwrap().title, "Old");
         assert!(
             store
-                .add_participant("example.org/w+1", ROOT_WAVELET, "ada@example.org")
+                .add_participant("example.org/w+1", ROOT_WAVELET, "ada@example.org", None)
                 .unwrap()
         );
     }
@@ -1661,17 +2001,24 @@ mod tests {
             store.participants(id, ROOT_WAVELET).unwrap(),
             ["ada@example.org", "bob@elsewhere.example"]
         );
+        // The log now also holds the adding of each participant, placed by
+        // when it happened: Ada, the first change, Bob, the second change.
         let changes = store.changes_after(id, ROOT_WAVELET, 0).unwrap();
-        assert_eq!(changes.len(), 2);
-        assert_eq!(changes[1].bytes.as_deref(), Some(b"two".as_slice()));
         assert_eq!(
-            store
-                .latest_snapshot(id, ROOT_WAVELET)
-                .unwrap()
-                .unwrap()
-                .bytes,
-            b"snap"
+            changes
+                .iter()
+                .map(|change| (change.kind.as_str(), change.bytes.as_deref().unwrap()))
+                .collect::<Vec<_>>(),
+            [
+                (KIND_ADD_PARTICIPANT, b"ada@example.org".as_slice()),
+                (KIND_UPDATE, b"one"),
+                (KIND_ADD_PARTICIPANT, b"bob@elsewhere.example"),
+                (KIND_UPDATE, b"two"),
+            ]
         );
+        store.verify_log(id, ROOT_WAVELET).unwrap();
+        // Positions moved, so the old snapshot was dropped.
+        assert_eq!(store.latest_snapshot(id, ROOT_WAVELET).unwrap(), None);
 
         // The log is still append-only and still grows from where it was.
         assert!(
@@ -1684,7 +2031,7 @@ mod tests {
             store
                 .append_change(id, ROOT_WAVELET, &update(b"three", None))
                 .unwrap(),
-            3
+            5
         );
         drop(store);
         assert_eq!(
@@ -1792,13 +2139,13 @@ mod tests {
         let one = store.create_wave("One", "ada@example.org").unwrap();
         let two = store.create_wave("Two", "ada@example.org").unwrap();
         store
-            .add_participant(&one.id, ROOT_WAVELET, "ada@example.org")
+            .add_participant(&one.id, ROOT_WAVELET, "ada@example.org", None)
             .unwrap();
         store
-            .add_participant(&two.id, ROOT_WAVELET, "bob@example.org")
+            .add_participant(&two.id, ROOT_WAVELET, "bob@example.org", None)
             .unwrap();
         store
-            .add_participant(&two.id, ROOT_WAVELET, "ada@example.org")
+            .add_participant(&two.id, ROOT_WAVELET, "ada@example.org", None)
             .unwrap();
 
         let mut mine: Vec<String> = store
@@ -1840,17 +2187,17 @@ mod tests {
         let (store, w) = store_with_wave();
         assert!(
             store
-                .add_participant(&w, ROOT_WAVELET, "Zed@Example.org")
+                .add_participant(&w, ROOT_WAVELET, "Zed@Example.org", None)
                 .unwrap()
         );
         assert!(
             store
-                .add_participant(&w, ROOT_WAVELET, "ada@example.org")
+                .add_participant(&w, ROOT_WAVELET, "ada@example.org", None)
                 .unwrap()
         );
         assert!(
             !store
-                .add_participant(&w, ROOT_WAVELET, "zed@example.org")
+                .add_participant(&w, ROOT_WAVELET, "zed@example.org", None)
                 .unwrap()
         );
         assert_eq!(
@@ -1868,7 +2215,7 @@ mod tests {
                 .unwrap()
         );
         assert!(matches!(
-            store.add_participant("example.org/w+none", ROOT_WAVELET, "ada@example.org"),
+            store.add_participant("example.org/w+none", ROOT_WAVELET, "ada@example.org", None),
             Err(StoreError::UnknownWave(_))
         ));
     }
@@ -1990,13 +2337,13 @@ mod tests {
 
         // Participants.
         store
-            .add_participant(&w, ROOT_WAVELET, "ada@example.org")
+            .add_participant(&w, ROOT_WAVELET, "ada@example.org", None)
             .unwrap();
         store
-            .add_participant(&w, ROOT_WAVELET, "bob@example.org")
+            .add_participant(&w, ROOT_WAVELET, "bob@example.org", None)
             .unwrap();
         store
-            .add_participant(&w, &private, "ada@example.org")
+            .add_participant(&w, &private, "ada@example.org", None)
             .unwrap();
         assert_eq!(
             store.participants(&w, ROOT_WAVELET).unwrap(),
@@ -2017,31 +2364,32 @@ mod tests {
                 .unwrap()
         );
 
-        // Change logs: each wavelet counts its own positions.
+        // Change logs: each wavelet counts its own positions, which start
+        // with the adding of its participants.
         assert_eq!(
             store
                 .append_change(&w, ROOT_WAVELET, &update(b"root one", None))
                 .unwrap(),
-            1
+            3
         );
         assert_eq!(
             store
                 .append_change(&w, ROOT_WAVELET, &update(b"root two", None))
                 .unwrap(),
-            2
+            4
         );
         assert_eq!(
             store
                 .append_change(&w, &private, &update(b"private one", None))
                 .unwrap(),
-            1
+            2
         );
         let root_log = store.changes_after(&w, ROOT_WAVELET, 0).unwrap();
         let private_log = store.changes_after(&w, &private, 0).unwrap();
-        assert_eq!(root_log.len(), 2);
-        assert_eq!(private_log.len(), 1);
+        assert_eq!(root_log.len(), 4);
+        assert_eq!(private_log.len(), 2);
         assert_eq!(
-            private_log[0].bytes.as_deref(),
+            private_log[1].bytes.as_deref(),
             Some(b"private one".as_slice())
         );
 
@@ -2142,19 +2490,18 @@ mod tests {
             store.participants(two, ROOT_WAVELET).unwrap(),
             ["bob@example.org"]
         );
+        // The changes follow the adding of the two participants.
         let log = store.changes_after(one, ROOT_WAVELET, 0).unwrap();
         assert_eq!(
             log.iter()
+                .filter(|change| change.kind == KIND_UPDATE)
                 .map(|change| (change.seq, change.bytes.as_deref().unwrap()))
                 .collect::<Vec<_>>(),
-            [(1, b"one".as_slice()), (2, b"two".as_slice())]
+            [(3, b"one".as_slice()), (4, b"two".as_slice())]
         );
-        assert_eq!(store.changes_after(two, ROOT_WAVELET, 0).unwrap().len(), 1);
-        let snapshot = store.latest_snapshot(one, ROOT_WAVELET).unwrap().unwrap();
-        assert_eq!(
-            (snapshot.seq, snapshot.bytes.as_slice()),
-            (1, b"snap".as_slice())
-        );
+        assert_eq!(store.changes_after(two, ROOT_WAVELET, 0).unwrap().len(), 2);
+        // Positions moved, so the old snapshot was dropped.
+        assert_eq!(store.latest_snapshot(one, ROOT_WAVELET).unwrap(), None);
         assert_eq!(store.latest_snapshot(two, ROOT_WAVELET).unwrap(), None);
 
         // The old tables are gone, the log grows from where it was and is
@@ -2173,7 +2520,7 @@ mod tests {
             store
                 .append_change(one, ROOT_WAVELET, &update(b"three", None))
                 .unwrap(),
-            3
+            5
         );
         assert!(
             store
@@ -2316,7 +2663,9 @@ mod tests {
             "Mixed.Case+tag@Elsewhere.Example",
         ] {
             assert!(
-                store.add_participant(&w, ROOT_WAVELET, address).unwrap(),
+                store
+                    .add_participant(&w, ROOT_WAVELET, address, None)
+                    .unwrap(),
                 "refused {address:?}"
             );
             assert!(store.is_participant(&w, ROOT_WAVELET, address).unwrap());
@@ -2338,7 +2687,7 @@ mod tests {
         );
         // What is not an address at all is still refused.
         assert!(matches!(
-            store.add_participant(&w, ROOT_WAVELET, "not an address"),
+            store.add_participant(&w, ROOT_WAVELET, "not an address", None),
             Err(StoreError::InvalidAddress(_))
         ));
     }
@@ -2834,5 +3183,354 @@ mod tests {
             "UPDATE wavelet_change SET author = 'eve@example.org' WHERE seq = 2",
         );
         assert_eq!(broken_at(&store, &w), Some(2));
+    }
+
+    /// A log's entries as kind, author and bytes read as text.
+    fn entries(
+        store: &Store,
+        wave: &str,
+        wavelet: &str,
+    ) -> Vec<(u64, String, Option<String>, String)> {
+        store
+            .changes_after(wave, wavelet, 0)
+            .unwrap()
+            .into_iter()
+            .map(|change| {
+                (
+                    change.seq,
+                    change.kind,
+                    change.author,
+                    String::from_utf8(change.bytes.unwrap()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn membership_entries_are_typed_ordered_and_chained_with_document_entries() {
+        let store = store_with_account();
+        let w = store.create_wave("Plan", "ada@example.org").unwrap().id;
+        let (ada, bob) = ("ada@example.org", "bob@example.org");
+        assert_eq!(store.participants(&w, ROOT_WAVELET).unwrap(), [""; 0]);
+
+        assert!(
+            store
+                .add_participant(&w, ROOT_WAVELET, " Ada@Example.org ", Some(ada))
+                .unwrap()
+        );
+        store
+            .append_change(&w, ROOT_WAVELET, &update(b"one", Some(ada)))
+            .unwrap();
+        assert!(
+            store
+                .add_participant(&w, ROOT_WAVELET, bob, Some("ADA@example.org"))
+                .unwrap()
+        );
+        store
+            .append_change(&w, ROOT_WAVELET, &update(b"two", Some(bob)))
+            .unwrap();
+        // Adding someone who is already there changes nothing.
+        assert!(
+            !store
+                .add_participant(&w, ROOT_WAVELET, "BOB@example.org", Some(bob))
+                .unwrap()
+        );
+        assert!(
+            store
+                .add_participant(&w, ROOT_WAVELET, "zed@elsewhere.example", None)
+                .unwrap()
+        );
+
+        let some = |address: &str| Some(address.to_owned());
+        assert_eq!(
+            entries(&store, &w, ROOT_WAVELET),
+            [
+                (
+                    1,
+                    KIND_ADD_PARTICIPANT.to_owned(),
+                    some(ada),
+                    ada.to_owned()
+                ),
+                (2, KIND_UPDATE.to_owned(), some(ada), "one".to_owned()),
+                (
+                    3,
+                    KIND_ADD_PARTICIPANT.to_owned(),
+                    some(ada),
+                    bob.to_owned()
+                ),
+                (4, KIND_UPDATE.to_owned(), some(bob), "two".to_owned()),
+                (
+                    5,
+                    KIND_ADD_PARTICIPANT.to_owned(),
+                    None,
+                    "zed@elsewhere.example".to_owned()
+                ),
+            ]
+        );
+        let log = store.changes_after(&w, ROOT_WAVELET, 0).unwrap();
+        for change in log
+            .iter()
+            .filter(|change| change.kind == KIND_ADD_PARTICIPANT)
+        {
+            assert_eq!(
+                (
+                    change.engine.as_str(),
+                    change.encoding,
+                    change.origin.as_str()
+                ),
+                (MEMBERSHIP_ENGINE, MEMBERSHIP_ENCODING, DOMAIN)
+            );
+        }
+        // One chain runs through both kinds of entry.
+        let verified = store.verify_log(&w, ROOT_WAVELET).unwrap();
+        assert_eq!(
+            verified.head,
+            Head {
+                seq: 5,
+                hash: log[4].hash
+            }
+        );
+        let mut previous = chain_start(&w, ROOT_WAVELET);
+        for change in &log {
+            let expected = change_hash(
+                &previous,
+                &Link {
+                    seq: change.seq,
+                    kind: &change.kind,
+                    author: change.author.as_deref(),
+                    origin: &change.origin,
+                    engine: &change.engine,
+                    encoding: change.encoding,
+                    recorded_at: change.recorded_at,
+                    bytes_hash: &change.bytes_hash,
+                },
+            );
+            assert_eq!(change.hash, expected, "entry {}", change.seq);
+            previous = change.hash;
+        }
+
+        // The list that is kept is the list the log gives, and the log
+        // gives the list at every earlier position too.
+        let all = [ada, bob, "zed@elsewhere.example"];
+        assert_eq!(store.participants(&w, ROOT_WAVELET).unwrap(), all);
+        for (seq, expected) in [
+            (0, &all[..0]),
+            (1, &all[..1]),
+            (2, &all[..1]),
+            (3, &all[..2]),
+            (4, &all[..2]),
+            (5, &all[..]),
+            (9, &all[..]),
+        ] {
+            assert_eq!(
+                store.participants_at(&w, ROOT_WAVELET, seq).unwrap(),
+                expected,
+                "at {seq}"
+            );
+        }
+        assert!(store.rebuild_participants(&w, ROOT_WAVELET).unwrap());
+        assert!(store.is_participant(&w, ROOT_WAVELET, bob).unwrap());
+        assert_eq!(store.waves_of("zed@elsewhere.example").unwrap().len(), 1);
+
+        // A participant's own wavelet starts with them adding themselves.
+        let own = store.user_data_wavelet(&w, bob).unwrap();
+        assert_eq!(store.user_data_wavelet(&w, bob).unwrap(), own);
+        assert_eq!(
+            entries(&store, &w, &own),
+            [(
+                1,
+                KIND_ADD_PARTICIPANT.to_owned(),
+                some(bob),
+                bob.to_owned()
+            )]
+        );
+        assert_eq!(store.participants(&w, &own).unwrap(), [bob]);
+    }
+
+    #[test]
+    fn membership_entries_are_append_only_and_the_only_way_onto_the_list() {
+        let store = store_with_account();
+        let w = store.create_wave("Plan", "ada@example.org").unwrap().id;
+        let (ada, bob) = ("ada@example.org", "bob@example.org");
+        store
+            .add_participant(&w, ROOT_WAVELET, ada, Some(ada))
+            .unwrap();
+        store
+            .add_participant(&w, ROOT_WAVELET, bob, Some(ada))
+            .unwrap();
+        let head = store.head(&w, ROOT_WAVELET).unwrap();
+
+        // A membership entry cannot be written as if it were an update, and
+        // an entry cannot be changed or removed.
+        for kind in [KIND_ADD_PARTICIPANT, "remove-participant", ""] {
+            assert!(matches!(
+                store.append_change(
+                    &w,
+                    ROOT_WAVELET,
+                    &NewChange {
+                        kind,
+                        ..update(b"eve@example.org", Some(ada))
+                    }
+                ),
+                Err(StoreError::InvalidKind(_))
+            ));
+        }
+        for sql in [
+            "UPDATE wavelet_change SET bytes = CAST('eve@example.org' AS BLOB) WHERE seq = 2",
+            "UPDATE wavelet_change SET kind = 'update' WHERE seq = 2",
+            "DELETE FROM wavelet_change WHERE seq = 2",
+        ] {
+            assert!(store.conn.execute(sql, []).is_err(), "{sql}");
+        }
+        assert_eq!(store.head(&w, ROOT_WAVELET).unwrap(), head);
+        assert_eq!(store.participants(&w, ROOT_WAVELET).unwrap(), [ada, bob]);
+
+        // The kept list is only a copy. If it is lost or altered, the log
+        // puts it back.
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM wavelet_participant WHERE address = 'bob@example.org';
+                 INSERT INTO wavelet_participant
+                     SELECT wave_id, id, 'eve@example.org', 9, 9 FROM wavelet;",
+            )
+            .unwrap();
+        assert_eq!(
+            store.participants(&w, ROOT_WAVELET).unwrap(),
+            [ada, "eve@example.org"]
+        );
+        assert!(!store.rebuild_participants(&w, ROOT_WAVELET).unwrap());
+        assert_eq!(store.participants(&w, ROOT_WAVELET).unwrap(), [ada, bob]);
+        assert!(
+            !store
+                .is_participant(&w, ROOT_WAVELET, "eve@example.org")
+                .unwrap()
+        );
+        assert!(store.rebuild_participants(&w, ROOT_WAVELET).unwrap());
+
+        // Someone with the file who rewrites a membership entry breaks the
+        // chain like any other.
+        tamper(
+            &store,
+            "UPDATE wavelet_change SET bytes = CAST('eve@example.org' AS BLOB) WHERE seq = 2",
+        );
+        assert_eq!(store.verify_chain(&w, ROOT_WAVELET).unwrap(), head);
+        assert!(matches!(
+            store.verify_log(&w, ROOT_WAVELET),
+            Err(StoreError::BrokenChain { seq: 2, .. })
+        ));
+        tamper(
+            &store,
+            "UPDATE wavelet_change SET kind = 'update' WHERE seq = 2",
+        );
+        assert_eq!(broken_at(&store, &w), Some(2));
+    }
+
+    #[test]
+    fn membership_entries_are_written_for_the_participants_of_an_older_store() {
+        let file = TempStore::new();
+        let w = "example.org/w+old";
+        {
+            let conn = Connection::open(&file.0).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            migrate_to_v3(&conn, DOMAIN).unwrap();
+            conn.execute_batch(SCHEMA_V4).unwrap();
+            migrate_to_v5(&conn, DOMAIN).unwrap();
+            conn.execute_batch(SCHEMA_V6).unwrap();
+            migrate_to_v7(&conn, DOMAIN).unwrap();
+            conn.execute_batch(
+                "INSERT INTO wave (id, title, creator, home, created_at, updated_at)
+                     VALUES ('example.org/w+old', 'Old', 'ada@example.org', 'example.org', 5, 5);
+                 INSERT INTO wavelet VALUES ('example.org/w+old', 'conv+root', 5);
+                 INSERT INTO wavelet VALUES ('example.org/w+old', 'conv+empty', 6);
+                 INSERT INTO wavelet_participant VALUES
+                     ('example.org/w+old', 'conv+root', 'ada@example.org', 10),
+                     ('example.org/w+old', 'conv+root', 'bob@example.org', 25),
+                     ('example.org/w+old', 'conv+root', 'zed@example.org', 40),
+                     ('example.org/w+old', 'conv+empty', 'bob@example.org', 7);
+                 INSERT INTO wavelet_snapshot VALUES
+                     ('example.org/w+old', 'conv+root', 2, x'00', 26);",
+            )
+            .unwrap();
+            for (at, bytes, author) in [
+                (20, b"one".as_slice(), Some("ada@example.org")),
+                (25, b"two", Some("bob@example.org")),
+                (30, b"three", None),
+            ] {
+                append_entry(
+                    &conn,
+                    w,
+                    ROOT_WAVELET,
+                    &Entry {
+                        kind: KIND_UPDATE,
+                        author,
+                        origin: DOMAIN,
+                        engine: "loro",
+                        encoding: 1,
+                        recorded_at: at,
+                        bytes,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let store = file.open().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+
+        // Each participant is added just before the first change made at
+        // or after the time they were added, by nobody on record.
+        let some = |address: &str| Some(address.to_owned());
+        let add = KIND_ADD_PARTICIPANT.to_owned();
+        let change = KIND_UPDATE.to_owned();
+        assert_eq!(
+            entries(&store, w, ROOT_WAVELET),
+            [
+                (1, add.clone(), None, "ada@example.org".to_owned()),
+                (2, change.clone(), some("ada@example.org"), "one".to_owned()),
+                (3, add.clone(), None, "bob@example.org".to_owned()),
+                (4, change.clone(), some("bob@example.org"), "two".to_owned()),
+                (5, change, None, "three".to_owned()),
+                (6, add.clone(), None, "zed@example.org".to_owned()),
+            ]
+        );
+        assert_eq!(
+            entries(&store, w, "conv+empty"),
+            [(1, add, None, "bob@example.org".to_owned())]
+        );
+        let times: Vec<i64> = store
+            .changes_after(w, ROOT_WAVELET, 0)
+            .unwrap()
+            .iter()
+            .map(|change| change.recorded_at)
+            .collect();
+        assert_eq!(times, [10, 20, 25, 25, 30, 40]);
+
+        // The rewritten logs verify, and the lists come out as they were.
+        assert_eq!(store.verify_log(w, ROOT_WAVELET).unwrap().head.seq, 6);
+        assert_eq!(store.verify_log(w, "conv+empty").unwrap().head.seq, 1);
+        let all = ["ada@example.org", "bob@example.org", "zed@example.org"];
+        assert_eq!(store.participants(w, ROOT_WAVELET).unwrap(), all);
+        assert_eq!(store.participants_at(w, ROOT_WAVELET, 2).unwrap(), all[..1]);
+        assert_eq!(store.participants_at(w, ROOT_WAVELET, 5).unwrap(), all[..2]);
+        assert!(store.rebuild_participants(w, ROOT_WAVELET).unwrap());
+        assert!(store.rebuild_participants(w, "conv+empty").unwrap());
+        assert_eq!(store.waves_of("zed@example.org").unwrap().len(), 1);
+        // Snapshots were tied to the old positions.
+        assert_eq!(store.latest_snapshot(w, ROOT_WAVELET).unwrap(), None);
+
+        // The store carries on: still append-only, and new entries follow.
+        assert!(
+            store
+                .conn
+                .execute("DELETE FROM wavelet_change", [])
+                .is_err()
+        );
+        assert!(
+            store
+                .add_participant(w, ROOT_WAVELET, "eve@example.org", Some("ada@example.org"))
+                .unwrap()
+        );
+        assert_eq!(store.head(w, ROOT_WAVELET).unwrap().seq, 7);
     }
 }
