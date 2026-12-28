@@ -1145,7 +1145,7 @@ note = "Locate the original Hula and Bongo C source; confirm whether Wave in a B
 note = "From G1.3: password checks run on the hub thread and hold up every wave while Argon2 works; move them off it, and add rate limiting for failed sign-ins."
 
 [[backlog]]
-note = "From G1.3: sign-in is per connection with the password; the web client (G1.5) needs sessions that survive a reconnect."
+note = "From G1.3: sign-in is per connection with the password. The web client (G1.5) keeps the password in the page's memory to sign in again after a dropped connection, and asks for it again after a reload. Replace both with sessions: a token the server issues and can revoke."
 
 [[backlog]]
 note = "From G1.3: server failures are written to stderr with eprintln; replace with structured logging to the journal."
@@ -1201,3 +1201,6 @@ note = "Deletion, from G1.3m: (1) deleting is not on the wire as a request; a cl
 
 [[backlog]]
 note = "Access, from G1.4: (1) a removed participant's connection is told nothing: it stops being sent changes and its next request is refused. Other subscribers are not told of additions, removals or role changes either, and see log positions skip. Send these as frames of a new kind. (2) every participant with full access can add, remove and change the role of every other, as in Wave; M2's roles decide whether a wave has owners. (3) a participant's writer ids stay on record after removal and are theirs again if they are added back. (4) the hub asks the store who may read once for each subscriber on each change; measure before waves with many subscribers. (5) a removal in the store that is not made through the hub is noticed at the next change to the wavelet, not before."
+
+[[backlog]]
+note = "Web client, from G1.5: (1) two implementations of the conversation's rules now exist, `toskr-wave` and `web/model.js`; one test runs the second against the first under Node, and it is skipped where Node is missing. (2) the vendored Loro WebAssembly build is prebuilt, which Fedora's packaging rules do not like; settle at release readiness. (3) the editor has bold, italic and links only, takes pasted content as plain text, has no undo, and shows inline replies as a dot at their anchor with the thread below the message, not in the text. (4) only a wave's main conversation is shown; further conversations and private replies are M2. (5) a wave's title cannot be changed from the client. (6) the client learns the author of a writer that first wrote after it opened, and refreshes the participant list, by opening the wavelet again; a pushed notice would replace that. (7) the wave list is asked for again every fifteen seconds and after reading; counts for waves that are not open can lag by that long. (8) presence is not rate-limited. (9) the client has had no accessibility review and no test in Firefox or Safari."
