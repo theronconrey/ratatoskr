@@ -21,9 +21,10 @@ use argon2::Argon2;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// The longest name a local account can have, in bytes. This is also the
 /// limit on the part of an email address before the `@`.
@@ -104,6 +105,182 @@ CREATE TABLE wave_snapshot (
 PRAGMA user_version = 2;
 COMMIT;
 ";
+
+/// Version 7: the change log says where each entry came from and chains
+/// its entries by hash. See [`change_hash`].
+///
+/// Entries logged before this were all made on this server with the Loro
+/// engine, and are recorded as such. Their hashes are computed here, from
+/// the times they were recorded with.
+fn migrate_to_v7(conn: &Connection, domain: &str) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE wavelet_change_v7 (
+             wave_id     TEXT NOT NULL,
+             wavelet_id  TEXT NOT NULL,
+             seq         INTEGER NOT NULL,
+             kind        TEXT NOT NULL,
+             author      TEXT,
+             origin      TEXT NOT NULL,
+             engine      TEXT NOT NULL,
+             encoding    INTEGER NOT NULL,
+             recorded_at INTEGER NOT NULL,
+             bytes       BLOB,
+             bytes_hash  BLOB NOT NULL CHECK (length(bytes_hash) = 32),
+             hash        BLOB NOT NULL CHECK (length(hash) = 32),
+             signature   BLOB,
+             PRIMARY KEY (wave_id, wavelet_id, seq),
+             FOREIGN KEY (wave_id, wavelet_id) REFERENCES wavelet (wave_id, id)
+         ) STRICT, WITHOUT ROWID;",
+    )?;
+    {
+        let mut old = tx.prepare(
+            "SELECT wave_id, wavelet_id, seq, bytes, author, recorded_at FROM wavelet_change
+             ORDER BY wave_id, wavelet_id, seq",
+        )?;
+        let mut rows = old.query([])?;
+        let mut insert = tx.prepare(
+            "INSERT INTO wavelet_change_v7
+                 (wave_id, wavelet_id, seq, kind, author, origin, engine, encoding,
+                  recorded_at, bytes, bytes_hash, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        // The wavelet the previous row belonged to, and the chain so far.
+        let mut chain: Option<(String, String, Hash)> = None;
+        while let Some(row) = rows.next()? {
+            let wave: String = row.get(0)?;
+            let wavelet: String = row.get(1)?;
+            let seq: i64 = row.get(2)?;
+            let bytes: Vec<u8> = row.get(3)?;
+            let author: Option<String> = row.get(4)?;
+            let recorded_at: i64 = row.get(5)?;
+            let previous = match &chain {
+                Some((w, l, hash)) if *w == wave && *l == wavelet => *hash,
+                _ => chain_start(&wave, &wavelet),
+            };
+            let bytes_hash = content_hash(&bytes);
+            let hash = change_hash(
+                &previous,
+                &Link {
+                    seq: seq_from_sql(seq),
+                    kind: KIND_UPDATE,
+                    author: author.as_deref(),
+                    origin: domain,
+                    engine: "loro",
+                    encoding: 1,
+                    recorded_at,
+                    bytes_hash: &bytes_hash,
+                },
+            );
+            insert.execute(params![
+                wave,
+                wavelet,
+                seq,
+                KIND_UPDATE,
+                author,
+                domain,
+                "loro",
+                1,
+                recorded_at,
+                bytes,
+                bytes_hash.as_slice(),
+                hash.as_slice(),
+            ])?;
+            chain = Some((wave, wavelet, hash));
+        }
+    }
+    tx.execute_batch(
+        "DROP TABLE wavelet_change;
+         ALTER TABLE wavelet_change_v7 RENAME TO wavelet_change;
+         CREATE TRIGGER wavelet_change_no_update BEFORE UPDATE ON wavelet_change
+         BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
+         CREATE TRIGGER wavelet_change_no_delete BEFORE DELETE ON wavelet_change
+         BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
+         PRAGMA user_version = 7;",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// A SHA-256 hash.
+pub type Hash = [u8; 32];
+
+/// The kind of a log entry that holds an update to the wavelet's document.
+pub const KIND_UPDATE: &str = "update";
+
+/// The hash a wavelet's chain starts from, before its first entry: the hash
+/// of the wavelet's full name. Two wavelets never share a chain.
+///
+/// It is SHA-256 over the ASCII text `toskr-wavelet-v1`, then the wave id
+/// and the wavelet id, each as a four-byte big-endian length and its bytes.
+pub fn chain_start(wave_id: &str, wavelet_id: &str) -> Hash {
+    let mut hasher = Sha256::new();
+    hasher.update(b"toskr-wavelet-v1");
+    hash_text(&mut hasher, wave_id);
+    hash_text(&mut hasher, wavelet_id);
+    hasher.finalize().into()
+}
+
+/// The hash of an update's bytes, which is what a log entry's own hash
+/// commits to: SHA-256 over the bytes.
+pub fn content_hash(bytes: &[u8]) -> Hash {
+    Sha256::digest(bytes).into()
+}
+
+/// What a log entry's hash covers, besides the hash of the entry before.
+#[derive(Debug, Clone, Copy)]
+pub struct Link<'a> {
+    pub seq: u64,
+    pub kind: &'a str,
+    pub author: Option<&'a str>,
+    pub origin: &'a str,
+    pub engine: &'a str,
+    pub encoding: u32,
+    pub recorded_at: i64,
+    pub bytes_hash: &'a Hash,
+}
+
+/// The hash of a log entry, chained from the entry before it.
+///
+/// It is SHA-256 over, in order: the ASCII text `toskr-change-v1`; the
+/// previous entry's hash, or [`chain_start`] for the first; the position as
+/// eight bytes; the kind; one byte 0 for no author or 1 followed by the
+/// author; the origin domain; the engine; the encoding version as four
+/// bytes; the time as eight bytes; and the hash of the update's bytes.
+/// Numbers are big-endian and every text is a four-byte length and its
+/// bytes.
+///
+/// The update's bytes enter only through their own hash. An entry's content
+/// can therefore be removed later and the chain still verified, as long as
+/// that hash is kept. A signature is not covered: it signs the hash.
+pub fn change_hash(previous: &Hash, link: &Link<'_>) -> Hash {
+    let mut hasher = Sha256::new();
+    hasher.update(b"toskr-change-v1");
+    hasher.update(previous);
+    hasher.update(link.seq.to_be_bytes());
+    hash_text(&mut hasher, link.kind);
+    match link.author {
+        None => hasher.update([0]),
+        Some(author) => {
+            hasher.update([1]);
+            hash_text(&mut hasher, author);
+        }
+    }
+    hash_text(&mut hasher, link.origin);
+    hash_text(&mut hasher, link.engine);
+    hasher.update(link.encoding.to_be_bytes());
+    hasher.update(link.recorded_at.to_be_bytes());
+    hasher.update(link.bytes_hash);
+    hasher.finalize().into()
+}
+
+fn hash_text(hasher: &mut Sha256, text: &str) {
+    // Lengths in the store are far below four gigabytes; saturate anyway so
+    // that a longer text cannot wrap round to a short length.
+    let length = u32::try_from(text.len()).unwrap_or(u32::MAX);
+    hasher.update(length.to_be_bytes());
+    hasher.update(text.as_bytes());
+}
 
 /// Version 6: writer ids. Every change to a wavelet's document is made under
 /// a writer id, and this table records which participant each one was issued
@@ -269,6 +446,14 @@ pub enum StoreError {
     DomainMismatch { stored: String, given: String },
     /// A migration left the store inconsistent.
     Inconsistent(String),
+    /// A wavelet's change log does not verify: an entry was altered, removed
+    /// or moved. `seq` is the first position where it fails.
+    BrokenChain {
+        wave: String,
+        wavelet: String,
+        seq: u64,
+        reason: &'static str,
+    },
     /// The name of a new account, the part of its address before the `@`,
     /// is not one this server allows.
     InvalidAccountName(String),
@@ -310,6 +495,15 @@ impl fmt::Display for StoreError {
                 "the store belongs to the server {stored}, but this server is {given}"
             ),
             Self::Inconsistent(what) => write!(f, "the store is inconsistent: {what}"),
+            Self::BrokenChain {
+                wave,
+                wavelet,
+                seq,
+                reason,
+            } => write!(
+                f,
+                "the change log of {wave} {wavelet} does not verify at entry {seq}: {reason}"
+            ),
             Self::WaveExists(id) => write!(f, "a wave with id {id} already exists"),
             Self::UnknownWave(id) => write!(f, "there is no wave with id {id}"),
             Self::UnknownWavelet { wave, wavelet } => {
@@ -367,13 +561,68 @@ pub struct WaveMeta {
     pub updated_at: i64,
 }
 
-/// One entry of a wave's change log: an opaque update produced by the
-/// document engine, with its position in the log.
+/// One entry of a wavelet's change log: an update produced by a document
+/// engine, kept byte for byte as it was received, with where it came from
+/// and its place in the log's hash chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
-    /// Position in the wave's log, starting at 1.
+    /// Position in the wavelet's log, starting at 1.
+    pub seq: u64,
+    /// What the entry is. Only [`KIND_UPDATE`] so far.
+    pub kind: String,
+    /// Address of the participant who made the change.
+    pub author: Option<String>,
+    /// Domain of the server the change was made on.
+    pub origin: String,
+    /// The document engine that produced `bytes`, and the version of its
+    /// encoding.
+    pub engine: String,
+    pub encoding: u32,
+    /// When this server logged it, in seconds since 1970.
+    pub recorded_at: i64,
+    /// The update. `None` if the content has been removed from the log.
+    pub bytes: Option<Vec<u8>>,
+    /// The hash of the update's bytes, kept even without them.
+    pub bytes_hash: Hash,
+    /// The entry's hash: see [`change_hash`].
+    pub hash: Hash,
+}
+
+/// A snapshot of a wavelet's document as it stood at a log position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
     pub seq: u64,
     pub bytes: Vec<u8>,
+}
+
+/// A change to add to a wavelet's log.
+#[derive(Debug, Clone, Copy)]
+pub struct NewChange<'a> {
+    pub kind: &'a str,
+    pub author: Option<&'a str>,
+    /// Domain of the server the change was made on, or `None` for this one.
+    pub origin: Option<&'a str>,
+    pub engine: &'a str,
+    pub encoding: u32,
+    pub bytes: &'a [u8],
+}
+
+/// A position in a wavelet's change log with the hash of the entry there.
+/// Together they name a point in the wavelet's history: whoever holds a
+/// head can tell whether a log still leads to it. Position 0 is the empty
+/// log, with [`chain_start`] as its hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Head {
+    pub seq: u64,
+    pub hash: Hash,
+}
+
+/// The result of checking a wavelet's change log with its content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verified {
+    pub head: Head,
+    /// How many entries have had their content removed.
+    pub without_content: u64,
 }
 
 /// An open store.
@@ -427,6 +676,9 @@ impl Store {
             }
             if found < 6 {
                 conn.execute_batch(SCHEMA_V6)?;
+            }
+            if found < 7 {
+                migrate_to_v7(&conn, &domain)?;
             }
             let broken: Option<String> = conn
                 .query_row(
@@ -798,35 +1050,72 @@ impl Store {
         Ok(found.is_some())
     }
 
-    /// Appends one update to a wavelet's change log and returns its position.
-    /// The log can only grow: entries are never changed or removed.
+    /// Appends one change to a wavelet's log and returns its position. The
+    /// bytes are stored exactly as given. The log can only grow: entries are
+    /// never changed or removed, and each is chained by hash to the one
+    /// before it.
     pub fn append_change(
         &self,
         wave_id: &str,
         wavelet_id: &str,
-        bytes: &[u8],
-        author: Option<&str>,
+        change: &NewChange<'_>,
     ) -> Result<u64> {
         self.require_wavelet(wave_id, wavelet_id)?;
-        let author = author.map(normalize_address).transpose()?;
+        let author = change.author.map(normalize_address).transpose()?;
+        let origin = match change.origin {
+            Some(origin) => normalize_domain(origin)?,
+            None => self.domain.clone(),
+        };
         let recorded_at = now();
-        let seq: i64 = self.conn.query_row(
-            "INSERT INTO wavelet_change (wave_id, wavelet_id, seq, bytes, author, recorded_at)
-             SELECT ?1, ?2, COALESCE(MAX(seq), 0) + 1, ?3, ?4, ?5 FROM wavelet_change
-             WHERE wave_id = ?1 AND wavelet_id = ?2
-             RETURNING seq",
-            params![wave_id, wavelet_id, bytes, author, recorded_at],
-            |row| row.get(0),
+        let bytes_hash = content_hash(change.bytes);
+        // Reading the head and adding to it must not be split by another
+        // writer.
+        let tx = self.conn.unchecked_transaction()?;
+        let head = read_head(&tx, wave_id, wavelet_id)?;
+        let seq = head.seq + 1;
+        let hash = change_hash(
+            &head.hash,
+            &Link {
+                seq,
+                kind: change.kind,
+                author: author.as_deref(),
+                origin: &origin,
+                engine: change.engine,
+                encoding: change.encoding,
+                recorded_at,
+                bytes_hash: &bytes_hash,
+            },
+        );
+        tx.execute(
+            "INSERT INTO wavelet_change
+                 (wave_id, wavelet_id, seq, kind, author, origin, engine, encoding,
+                  recorded_at, bytes, bytes_hash, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                wave_id,
+                wavelet_id,
+                seq_to_sql(seq),
+                change.kind,
+                author,
+                origin,
+                change.engine,
+                change.encoding,
+                recorded_at,
+                change.bytes,
+                bytes_hash.as_slice(),
+                hash.as_slice(),
+            ],
         )?;
         // A change to a conversation is activity in the wave. A change to a
         // participant's own data, such as marking something read, is not.
         if wavelet_id.starts_with(CONVERSATION_PREFIX) {
-            self.conn.execute(
+            tx.execute(
                 "UPDATE wave SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
                 params![wave_id, recorded_at],
             )?;
         }
-        Ok(seq_from_sql(seq))
+        tx.commit()?;
+        Ok(seq)
     }
 
     /// The entries of a wavelet's change log after position `seq`, oldest
@@ -834,16 +1123,119 @@ impl Store {
     pub fn changes_after(&self, wave_id: &str, wavelet_id: &str, seq: u64) -> Result<Vec<Change>> {
         self.require_wavelet(wave_id, wavelet_id)?;
         let mut query = self.conn.prepare(
-            "SELECT seq, bytes FROM wavelet_change
+            "SELECT seq, kind, author, origin, engine, encoding, recorded_at, bytes,
+                    bytes_hash, hash
+             FROM wavelet_change
              WHERE wave_id = ?1 AND wavelet_id = ?2 AND seq > ?3 ORDER BY seq",
         )?;
         let rows = query.query_map(params![wave_id, wavelet_id, seq_to_sql(seq)], |row| {
             Ok(Change {
                 seq: seq_from_sql(row.get(0)?),
-                bytes: row.get(1)?,
+                kind: row.get(1)?,
+                author: row.get(2)?,
+                origin: row.get(3)?,
+                engine: row.get(4)?,
+                encoding: row.get(5)?,
+                recorded_at: row.get(6)?,
+                bytes: row.get(7)?,
+                bytes_hash: row.get(8)?,
+                hash: row.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<Change>>>()?)
+    }
+
+    /// The last position of a wavelet's change log and the hash there.
+    pub fn head(&self, wave_id: &str, wavelet_id: &str) -> Result<Head> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        read_head(&self.conn, wave_id, wavelet_id)
+    }
+
+    /// Checks a wavelet's hash chain from its start, using only what each
+    /// entry records about itself and the stored hashes, not the updates'
+    /// bytes. Returns the head the chain leads to.
+    ///
+    /// This finds an entry whose recorded kind, author, origin, engine,
+    /// encoding, time or content hash was altered, an entry removed from the
+    /// middle, and entries reordered. It cannot find entries removed from
+    /// the end: that shows only as a head earlier than one somebody
+    /// remembers. It does not read the content: see [`Store::verify_log`].
+    pub fn verify_chain(&self, wave_id: &str, wavelet_id: &str) -> Result<Head> {
+        Ok(self.verify(wave_id, wavelet_id, false)?.head)
+    }
+
+    /// Checks a wavelet's hash chain as [`Store::verify_chain`] does, and
+    /// also that each entry's content still matches the hash recorded for
+    /// it. Entries whose content has been removed are counted, not failed.
+    pub fn verify_log(&self, wave_id: &str, wavelet_id: &str) -> Result<Verified> {
+        self.verify(wave_id, wavelet_id, true)
+    }
+
+    fn verify(&self, wave_id: &str, wavelet_id: &str, content: bool) -> Result<Verified> {
+        self.require_wavelet(wave_id, wavelet_id)?;
+        let broken = |seq: u64, reason: &'static str| StoreError::BrokenChain {
+            wave: wave_id.to_owned(),
+            wavelet: wavelet_id.to_owned(),
+            seq,
+            reason,
+        };
+        let columns = if content { "bytes" } else { "NULL" };
+        let mut query = self.conn.prepare(&format!(
+            "SELECT seq, kind, author, origin, engine, encoding, recorded_at,
+                    bytes_hash, hash, bytes IS NULL, {columns}
+             FROM wavelet_change
+             WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY seq"
+        ))?;
+        let mut rows = query.query(params![wave_id, wavelet_id])?;
+        let mut head = Head {
+            seq: 0,
+            hash: chain_start(wave_id, wavelet_id),
+        };
+        let mut without_content = 0;
+        while let Some(row) = rows.next()? {
+            let seq = seq_from_sql(row.get(0)?);
+            if seq != head.seq + 1 {
+                return Err(broken(head.seq + 1, "the entry is missing"));
+            }
+            let kind: String = row.get(1)?;
+            let author: Option<String> = row.get(2)?;
+            let origin: String = row.get(3)?;
+            let engine: String = row.get(4)?;
+            let bytes_hash: Hash = row.get(7)?;
+            let stored: Hash = row.get(8)?;
+            let expected = change_hash(
+                &head.hash,
+                &Link {
+                    seq,
+                    kind: &kind,
+                    author: author.as_deref(),
+                    origin: &origin,
+                    engine: &engine,
+                    encoding: row.get(5)?,
+                    recorded_at: row.get(6)?,
+                    bytes_hash: &bytes_hash,
+                },
+            );
+            if stored != expected {
+                return Err(broken(
+                    seq,
+                    "its hash does not follow from the entry and the one before",
+                ));
+            }
+            if row.get::<_, bool>(9)? {
+                without_content += 1;
+            } else if content {
+                let bytes: Vec<u8> = row.get(10)?;
+                if content_hash(&bytes) != bytes_hash {
+                    return Err(broken(seq, "its content does not match its content hash"));
+                }
+            }
+            head = Head { seq, hash: stored };
+        }
+        Ok(Verified {
+            head,
+            without_content,
+        })
     }
 
     /// Saves a snapshot of a wavelet's document as it stood at log position
@@ -866,7 +1258,7 @@ impl Store {
 
     /// The newest snapshot of a wavelet, with the log position it was taken
     /// at.
-    pub fn latest_snapshot(&self, wave_id: &str, wavelet_id: &str) -> Result<Option<Change>> {
+    pub fn latest_snapshot(&self, wave_id: &str, wavelet_id: &str) -> Result<Option<Snapshot>> {
         self.require_wavelet(wave_id, wavelet_id)?;
         let snapshot = self
             .conn
@@ -875,7 +1267,7 @@ impl Store {
                  WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY seq DESC LIMIT 1",
                 params![wave_id, wavelet_id],
                 |row| {
-                    Ok(Change {
+                    Ok(Snapshot {
                         seq: seq_from_sql(row.get(0)?),
                         bytes: row.get(1)?,
                     })
@@ -979,6 +1371,28 @@ fn normalize_domain(domain: &str) -> Result<String> {
         return Err(StoreError::InvalidDomain(domain.to_owned()));
     }
     Ok(normalized)
+}
+
+/// The last position of a wavelet's log and its hash, as stored.
+fn read_head(conn: &Connection, wave_id: &str, wavelet_id: &str) -> Result<Head> {
+    let last: Option<(i64, Hash)> = conn
+        .query_row(
+            "SELECT seq, hash FROM wavelet_change
+             WHERE wave_id = ?1 AND wavelet_id = ?2 ORDER BY seq DESC LIMIT 1",
+            params![wave_id, wavelet_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match last {
+        Some((seq, hash)) => Head {
+            seq: seq_from_sql(seq),
+            hash,
+        },
+        None => Head {
+            seq: 0,
+            hash: chain_start(wave_id, wavelet_id),
+        },
+    })
 }
 
 fn read_schema_version(conn: &Connection) -> Result<u32> {
@@ -1249,7 +1663,7 @@ mod tests {
         );
         let changes = store.changes_after(id, ROOT_WAVELET, 0).unwrap();
         assert_eq!(changes.len(), 2);
-        assert_eq!(changes[1].bytes, b"two");
+        assert_eq!(changes[1].bytes.as_deref(), Some(b"two".as_slice()));
         assert_eq!(
             store
                 .latest_snapshot(id, ROOT_WAVELET)
@@ -1268,7 +1682,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .append_change(id, ROOT_WAVELET, b"three", None)
+                .append_change(id, ROOT_WAVELET, &update(b"three", None))
                 .unwrap(),
             3
         );
@@ -1403,6 +1817,18 @@ mod tests {
         assert!(store.waves_of("eve@example.org").unwrap().is_empty());
     }
 
+    /// An update to log, made on this server by a made-up engine.
+    fn update<'a>(bytes: &'a [u8], author: Option<&'a str>) -> NewChange<'a> {
+        NewChange {
+            kind: KIND_UPDATE,
+            author,
+            origin: None,
+            engine: "test",
+            encoding: 3,
+            bytes,
+        }
+    }
+
     fn store_with_wave() -> (Store, String) {
         let store = store_with_account();
         let wave = store.create_wave("Trip plan", "ada@example.org").unwrap();
@@ -1451,19 +1877,21 @@ mod tests {
     fn change_log_is_ordered_and_append_only() {
         let (store, w) = store_with_wave();
         assert_eq!(
-            store.append_change(&w, ROOT_WAVELET, b"one", None).unwrap(),
+            store
+                .append_change(&w, ROOT_WAVELET, &update(b"one", None))
+                .unwrap(),
             1
         );
         assert_eq!(
             store
-                .append_change(&w, ROOT_WAVELET, b"two", Some("Ada@example.org"))
+                .append_change(&w, ROOT_WAVELET, &update(b"two", Some("Ada@example.org")))
                 .unwrap(),
             2
         );
         let all = store.changes_after(&w, ROOT_WAVELET, 0).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(
-            (all[0].seq, all[0].bytes.as_slice()),
+            (all[0].seq, all[0].bytes.as_deref().unwrap()),
             (1, b"one".as_slice())
         );
         assert_eq!(
@@ -1487,7 +1915,7 @@ mod tests {
         );
         assert_eq!(store.changes_after(&w, ROOT_WAVELET, 0).unwrap(), all);
         assert!(matches!(
-            store.append_change("example.org/w+none", ROOT_WAVELET, b"x", None),
+            store.append_change("example.org/w+none", ROOT_WAVELET, &update(b"x", None)),
             Err(StoreError::UnknownWave(_))
         ));
     }
@@ -1592,19 +2020,19 @@ mod tests {
         // Change logs: each wavelet counts its own positions.
         assert_eq!(
             store
-                .append_change(&w, ROOT_WAVELET, b"root one", None)
+                .append_change(&w, ROOT_WAVELET, &update(b"root one", None))
                 .unwrap(),
             1
         );
         assert_eq!(
             store
-                .append_change(&w, ROOT_WAVELET, b"root two", None)
+                .append_change(&w, ROOT_WAVELET, &update(b"root two", None))
                 .unwrap(),
             2
         );
         assert_eq!(
             store
-                .append_change(&w, &private, b"private one", None)
+                .append_change(&w, &private, &update(b"private one", None))
                 .unwrap(),
             1
         );
@@ -1612,7 +2040,10 @@ mod tests {
         let private_log = store.changes_after(&w, &private, 0).unwrap();
         assert_eq!(root_log.len(), 2);
         assert_eq!(private_log.len(), 1);
-        assert_eq!(private_log[0].bytes, b"private one");
+        assert_eq!(
+            private_log[0].bytes.as_deref(),
+            Some(b"private one".as_slice())
+        );
 
         // Snapshots.
         store
@@ -1627,7 +2058,7 @@ mod tests {
         // A wavelet that does not exist is an error to write to and has no
         // participants.
         assert!(matches!(
-            store.append_change(&w, "conv+none", b"x", None),
+            store.append_change(&w, "conv+none", &update(b"x", None)),
             Err(StoreError::UnknownWavelet { .. })
         ));
         assert!(matches!(
@@ -1660,14 +2091,16 @@ mod tests {
             .execute("UPDATE wave SET updated_at = 0", [])
             .unwrap();
 
-        store.append_change(&w, &own, b"read state", None).unwrap();
+        store
+            .append_change(&w, &own, &update(b"read state", None))
+            .unwrap();
         assert_eq!(store.wave(&w).unwrap().unwrap().updated_at, 0);
         // Having only a wavelet of one's own does not put a wave in one's list.
         assert!(store.waves_of("ada@example.org").unwrap().is_empty());
         assert!(!store.takes_part(&w, "ada@example.org").unwrap());
 
         store
-            .append_change(&w, ROOT_WAVELET, b"a blip", None)
+            .append_change(&w, ROOT_WAVELET, &update(b"a blip", None))
             .unwrap();
         assert!(store.wave(&w).unwrap().unwrap().updated_at > 0);
     }
@@ -1712,7 +2145,7 @@ mod tests {
         let log = store.changes_after(one, ROOT_WAVELET, 0).unwrap();
         assert_eq!(
             log.iter()
-                .map(|change| (change.seq, change.bytes.as_slice()))
+                .map(|change| (change.seq, change.bytes.as_deref().unwrap()))
                 .collect::<Vec<_>>(),
             [(1, b"one".as_slice()), (2, b"two".as_slice())]
         );
@@ -1738,7 +2171,7 @@ mod tests {
         assert_eq!(old_tables, 0);
         assert_eq!(
             store
-                .append_change(one, ROOT_WAVELET, b"three", None)
+                .append_change(one, ROOT_WAVELET, &update(b"three", None))
                 .unwrap(),
             3
         );
@@ -1947,5 +2380,459 @@ mod tests {
             store.issue_writer(&w, "conv+none", "ada@example.org"),
             Err(StoreError::UnknownWavelet { .. })
         ));
+    }
+
+    #[test]
+    fn change_origin_is_recorded_with_engine_and_encoding() {
+        let (store, w) = store_with_wave();
+        let before = now();
+        store
+            .append_change(&w, ROOT_WAVELET, &update(b"one", Some(" Ada@Example.org ")))
+            .unwrap();
+        store
+            .append_change(
+                &w,
+                ROOT_WAVELET,
+                &NewChange {
+                    kind: KIND_UPDATE,
+                    author: Some("zed@elsewhere.example"),
+                    origin: Some("Elsewhere.Example"),
+                    engine: "loro",
+                    encoding: 1,
+                    bytes: b"two",
+                },
+            )
+            .unwrap();
+        store
+            .append_change(&w, ROOT_WAVELET, &update(b"three", None))
+            .unwrap();
+
+        let log = store.changes_after(&w, ROOT_WAVELET, 0).unwrap();
+        let facts: Vec<_> = log
+            .iter()
+            .map(|change| {
+                (
+                    change.seq,
+                    change.kind.as_str(),
+                    change.author.as_deref(),
+                    change.origin.as_str(),
+                    change.engine.as_str(),
+                    change.encoding,
+                    change.bytes.as_deref().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                (
+                    1,
+                    "update",
+                    Some("ada@example.org"),
+                    DOMAIN,
+                    "test",
+                    3,
+                    b"one".as_slice()
+                ),
+                (
+                    2,
+                    "update",
+                    Some("zed@elsewhere.example"),
+                    "elsewhere.example",
+                    "loro",
+                    1,
+                    b"two".as_slice()
+                ),
+                (3, "update", None, DOMAIN, "test", 3, b"three".as_slice()),
+            ]
+        );
+        for change in &log {
+            assert!((before..=now()).contains(&change.recorded_at));
+            assert_eq!(
+                change.bytes_hash,
+                content_hash(change.bytes.as_deref().unwrap())
+            );
+        }
+        // A place is kept for the origin's signature, empty for now.
+        let signatures: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM wavelet_change WHERE signature IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(signatures, 3);
+        // An origin that is not a domain is refused.
+        assert!(matches!(
+            store.append_change(
+                &w,
+                ROOT_WAVELET,
+                &NewChange {
+                    origin: Some("not a domain"),
+                    ..update(b"four", None)
+                }
+            ),
+            Err(StoreError::InvalidDomain(_))
+        ));
+    }
+
+    #[test]
+    fn change_origin_survives_migration_from_an_older_store() {
+        let file = TempStore::new();
+        {
+            let conn = Connection::open(&file.0).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            migrate_to_v3(&conn, DOMAIN).unwrap();
+            conn.execute_batch(SCHEMA_V4).unwrap();
+            migrate_to_v5(&conn, DOMAIN).unwrap();
+            conn.execute_batch(SCHEMA_V6).unwrap();
+            conn.execute_batch(
+                "INSERT INTO wave (id, title, creator, home, created_at, updated_at)
+                     VALUES ('example.org/w+old', 'Old', 'ada@example.org', 'example.org', 5, 5);
+                 INSERT INTO wavelet VALUES ('example.org/w+old', 'conv+root', 5);
+                 INSERT INTO wavelet VALUES ('example.org/w+old', 'conv+side', 6);
+                 INSERT INTO wavelet_change VALUES
+                     ('example.org/w+old', 'conv+root', 1, x'01', 'ada@example.org', 10),
+                     ('example.org/w+old', 'conv+root', 2, x'0202', NULL, 20),
+                     ('example.org/w+old', 'conv+side', 1, x'03', 'bob@example.org', 30);",
+            )
+            .unwrap();
+        }
+        let store = file.open().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        let w = "example.org/w+old";
+
+        let root = store.changes_after(w, ROOT_WAVELET, 0).unwrap();
+        let side = store.changes_after(w, "conv+side", 0).unwrap();
+        let facts = |change: &Change| {
+            (
+                change.seq,
+                change.kind.clone(),
+                change.author.clone(),
+                change.origin.clone(),
+                change.engine.clone(),
+                change.encoding,
+                change.recorded_at,
+                change.bytes.clone().unwrap(),
+            )
+        };
+        let expect = |seq, author: Option<&str>, at, bytes: &[u8]| {
+            (
+                seq,
+                "update".to_owned(),
+                author.map(str::to_owned),
+                DOMAIN.to_owned(),
+                "loro".to_owned(),
+                1,
+                at,
+                bytes.to_vec(),
+            )
+        };
+        assert_eq!(
+            root.iter().map(facts).collect::<Vec<_>>(),
+            [
+                expect(1, Some("ada@example.org"), 10, &[1]),
+                expect(2, None, 20, &[2, 2])
+            ]
+        );
+        assert_eq!(
+            side.iter().map(facts).collect::<Vec<_>>(),
+            [expect(1, Some("bob@example.org"), 30, &[3])]
+        );
+
+        // Each wavelet's old entries are chained from its own start.
+        let verified = store.verify_log(w, ROOT_WAVELET).unwrap();
+        assert_eq!(
+            verified.head,
+            Head {
+                seq: 2,
+                hash: root[1].hash
+            }
+        );
+        assert_eq!(verified.without_content, 0);
+        assert_eq!(store.verify_log(w, "conv+side").unwrap().head.seq, 1);
+        assert_ne!(root[0].hash, side[0].hash);
+
+        // The log is still append-only, and still takes new entries.
+        assert!(
+            store
+                .conn
+                .execute("UPDATE wavelet_change SET author = 'eve@example.org'", [])
+                .is_err()
+        );
+        assert!(
+            store
+                .conn
+                .execute("DELETE FROM wavelet_change", [])
+                .is_err()
+        );
+        store
+            .append_change(w, ROOT_WAVELET, &update(b"new", Some("ada@example.org")))
+            .unwrap();
+        assert_eq!(store.verify_log(w, ROOT_WAVELET).unwrap().head.seq, 3);
+    }
+
+    /// Changes the log behind the store's back, as someone with the file
+    /// could: lifts the triggers that keep it append-only, runs `sql`, and
+    /// puts them back.
+    fn tamper(store: &Store, sql: &str) {
+        store
+            .conn
+            .execute_batch(&format!(
+                "DROP TRIGGER wavelet_change_no_update;
+                 DROP TRIGGER wavelet_change_no_delete;
+                 {sql};
+                 CREATE TRIGGER wavelet_change_no_update BEFORE UPDATE ON wavelet_change
+                 BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
+                 CREATE TRIGGER wavelet_change_no_delete BEFORE DELETE ON wavelet_change
+                 BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;"
+            ))
+            .unwrap();
+    }
+
+    /// A wave whose main conversation has three log entries, and its head.
+    fn chain_of_three() -> (Store, String, Head) {
+        let (store, w) = store_with_wave();
+        for (bytes, author) in [
+            (b"one".as_slice(), Some("ada@example.org")),
+            (b"two", Some("bob@example.org")),
+            (b"three", None),
+        ] {
+            store
+                .append_change(&w, ROOT_WAVELET, &update(bytes, author))
+                .unwrap();
+        }
+        let head = store.head(&w, ROOT_WAVELET).unwrap();
+        (store, w, head)
+    }
+
+    /// The first position at which the chain fails to verify.
+    fn broken_at(store: &Store, wave: &str) -> Option<u64> {
+        match store.verify_chain(wave, ROOT_WAVELET) {
+            Ok(_) => None,
+            Err(StoreError::BrokenChain { seq, .. }) => Some(seq),
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn hash_chain_starts_from_the_wavelet_id_and_covers_each_entry() {
+        let (store, w, head) = chain_of_three();
+        let other = store.create_conversation_wavelet(&w).unwrap();
+
+        // An empty log's head is the hash of the wavelet's full name, worked
+        // out here by hand to pin the format down.
+        let mut hasher = Sha256::new();
+        hasher.update(b"toskr-wavelet-v1");
+        hasher.update(u32::try_from(w.len()).unwrap().to_be_bytes());
+        hasher.update(w.as_bytes());
+        hasher.update(u32::try_from(other.len()).unwrap().to_be_bytes());
+        hasher.update(other.as_bytes());
+        let start: Hash = hasher.finalize().into();
+        assert_eq!(
+            store.head(&w, &other).unwrap(),
+            Head {
+                seq: 0,
+                hash: start
+            }
+        );
+        assert_eq!(
+            store.verify_chain(&w, &other).unwrap(),
+            Head {
+                seq: 0,
+                hash: start
+            }
+        );
+        assert_ne!(start, chain_start(&w, ROOT_WAVELET));
+
+        // Each entry's hash follows from the one before and the entry's own
+        // facts. The second entry's, by hand.
+        let log = store.changes_after(&w, ROOT_WAVELET, 0).unwrap();
+        let second = &log[1];
+        let mut hasher = Sha256::new();
+        hasher.update(b"toskr-change-v1");
+        hasher.update(log[0].hash);
+        hasher.update(2_u64.to_be_bytes());
+        hasher.update(6_u32.to_be_bytes());
+        hasher.update(b"update");
+        hasher.update([1]);
+        hasher.update(15_u32.to_be_bytes());
+        hasher.update(b"bob@example.org");
+        hasher.update(11_u32.to_be_bytes());
+        hasher.update(b"example.org");
+        hasher.update(4_u32.to_be_bytes());
+        hasher.update(b"test");
+        hasher.update(3_u32.to_be_bytes());
+        hasher.update(second.recorded_at.to_be_bytes());
+        hasher.update(Sha256::digest(b"two"));
+        let by_hand: Hash = hasher.finalize().into();
+        assert_eq!(second.hash, by_hand);
+
+        // The first is chained from the wavelet's start, and the last is
+        // the head.
+        let mut previous = chain_start(&w, ROOT_WAVELET);
+        for change in &log {
+            let expected = change_hash(
+                &previous,
+                &Link {
+                    seq: change.seq,
+                    kind: &change.kind,
+                    author: change.author.as_deref(),
+                    origin: &change.origin,
+                    engine: &change.engine,
+                    encoding: change.encoding,
+                    recorded_at: change.recorded_at,
+                    bytes_hash: &change.bytes_hash,
+                },
+            );
+            assert_eq!(change.hash, expected, "entry {}", change.seq);
+            previous = change.hash;
+        }
+        assert_eq!(
+            head,
+            Head {
+                seq: 3,
+                hash: previous
+            }
+        );
+
+        // An untouched log verifies, to that head.
+        assert_eq!(store.verify_chain(&w, ROOT_WAVELET).unwrap(), head);
+        assert_eq!(
+            store.verify_log(&w, ROOT_WAVELET).unwrap(),
+            Verified {
+                head,
+                without_content: 0
+            }
+        );
+    }
+
+    #[test]
+    fn hash_chain_fails_when_an_entry_is_altered_removed_or_reordered() {
+        // Anything the hash covers, altered in the second entry.
+        for alteration in [
+            "kind = 'other'",
+            "author = 'ada@example.org'",
+            "author = NULL",
+            "origin = 'elsewhere.example'",
+            "engine = 'other'",
+            "encoding = 4",
+            "recorded_at = recorded_at + 1",
+            "bytes_hash = zeroblob(32)",
+            "hash = zeroblob(32)",
+        ] {
+            let (store, w, _) = chain_of_three();
+            tamper(
+                &store,
+                &format!("UPDATE wavelet_change SET {alteration} WHERE seq = 2"),
+            );
+            assert_eq!(broken_at(&store, &w), Some(2), "{alteration}");
+            assert!(store.verify_log(&w, ROOT_WAVELET).is_err(), "{alteration}");
+        }
+
+        // The content altered: the chain of hashes still holds, since it
+        // does not read content, and the check with content fails.
+        let (store, w, head) = chain_of_three();
+        tamper(
+            &store,
+            "UPDATE wavelet_change SET bytes = x'00' WHERE seq = 2",
+        );
+        assert_eq!(store.verify_chain(&w, ROOT_WAVELET).unwrap(), head);
+        assert!(matches!(
+            store.verify_log(&w, ROOT_WAVELET),
+            Err(StoreError::BrokenChain { seq: 2, .. })
+        ));
+        // Altered together with its content hash, the chain fails too.
+        tamper(
+            &store,
+            "UPDATE wavelet_change SET bytes_hash = (SELECT bytes_hash FROM wavelet_change WHERE seq = 1), bytes = CAST('one' AS BLOB) WHERE seq = 2",
+        );
+        assert_eq!(broken_at(&store, &w), Some(2));
+
+        // An entry removed from the middle, leaving a gap.
+        let (store, w, _) = chain_of_three();
+        tamper(&store, "DELETE FROM wavelet_change WHERE seq = 2");
+        assert_eq!(broken_at(&store, &w), Some(2));
+        // Removed, and the gap closed up.
+        tamper(&store, "UPDATE wavelet_change SET seq = 2 WHERE seq = 3");
+        assert_eq!(broken_at(&store, &w), Some(2));
+
+        // The first entry removed and the rest moved up.
+        let (store, w, _) = chain_of_three();
+        tamper(
+            &store,
+            "DELETE FROM wavelet_change WHERE seq = 1; UPDATE wavelet_change SET seq = seq - 1",
+        );
+        assert_eq!(broken_at(&store, &w), Some(1));
+
+        // Two entries swapped.
+        let (store, w, _) = chain_of_three();
+        tamper(
+            &store,
+            "UPDATE wavelet_change SET seq = 9 WHERE seq = 2;
+             UPDATE wavelet_change SET seq = 2 WHERE seq = 3;
+             UPDATE wavelet_change SET seq = 3 WHERE seq = 9",
+        );
+        assert_eq!(broken_at(&store, &w), Some(2));
+
+        // An entry moved to another wavelet's log.
+        let (store, w, _) = chain_of_three();
+        let other = store.create_conversation_wavelet(&w).unwrap();
+        tamper(
+            &store,
+            &format!("UPDATE wavelet_change SET wavelet_id = '{other}' WHERE seq = 1"),
+        );
+        assert!(matches!(
+            store.verify_chain(&w, &other),
+            Err(StoreError::BrokenChain { seq: 1, .. })
+        ));
+
+        // The last entry removed. What is left is a true, shorter history,
+        // so it verifies; it no longer leads to the head someone holds.
+        let (store, w, head) = chain_of_three();
+        tamper(&store, "DELETE FROM wavelet_change WHERE seq = 3");
+        let shorter = store.verify_chain(&w, ROOT_WAVELET).unwrap();
+        assert_eq!(shorter.seq, 2);
+        assert_ne!(shorter, head);
+        // And a different third entry does not lead to it either.
+        store
+            .append_change(&w, ROOT_WAVELET, &update(b"three, rewritten", None))
+            .unwrap();
+        let rewritten = store.verify_chain(&w, ROOT_WAVELET).unwrap();
+        assert_eq!(rewritten.seq, 3);
+        assert_ne!(rewritten.hash, head.hash);
+    }
+
+    #[test]
+    fn chain_verifies_without_content_from_the_stored_hashes_alone() {
+        let (store, w, head) = chain_of_three();
+        // Every entry's content is taken out of the log.
+        tamper(&store, "UPDATE wavelet_change SET bytes = NULL");
+        assert_eq!(store.verify_chain(&w, ROOT_WAVELET).unwrap(), head);
+        assert_eq!(
+            store.verify_log(&w, ROOT_WAVELET).unwrap(),
+            Verified {
+                head,
+                without_content: 3
+            }
+        );
+        let log = store.changes_after(&w, ROOT_WAVELET, 0).unwrap();
+        assert!(log.iter().all(|change| change.bytes.is_none()));
+        assert_eq!(log[1].bytes_hash, content_hash(b"two"));
+
+        // The log goes on from there, and what is recorded about an entry
+        // without content is still protected.
+        store
+            .append_change(&w, ROOT_WAVELET, &update(b"four", None))
+            .unwrap();
+        let verified = store.verify_log(&w, ROOT_WAVELET).unwrap();
+        assert_eq!((verified.head.seq, verified.without_content), (4, 3));
+        tamper(
+            &store,
+            "UPDATE wavelet_change SET author = 'eve@example.org' WHERE seq = 2",
+        );
+        assert_eq!(broken_at(&store, &w), Some(2));
     }
 }

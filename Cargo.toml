@@ -28,6 +28,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 loro = "1"
 # Password hashing. MIT OR Apache-2.0.
 argon2 = { version = "0.5", features = ["std"] }
+sha2 = "0.10"
 # SQLite, compiled in so the server needs no external database. MIT.
 rusqlite = { version = "0.44", features = ["bundled"] }
 # Control messages on the wire. MIT OR Apache-2.0.

@@ -21,9 +21,16 @@ use loro::{
     ContainerID, ExportMode, ID, JsonOpContent, JsonTreeOp, LoroDoc, LoroMap, LoroText, LoroTree,
     LoroValue, TreeID, TreeParentId, VersionVector,
 };
-use toskr_store::{ROOT_WAVELET, Store, StoreError};
+use toskr_store::{KIND_UPDATE, NewChange, ROOT_WAVELET, Store, StoreError};
 
 /// The document's root container holding the tree of blips.
+/// The document engine whose updates this crate logs, and the version of
+/// its update encoding: the binary format of Loro 1.x. A change of engine,
+/// or of its encoding, is a new value here, so that every entry of every
+/// log says how to read its bytes.
+pub const ENGINE: &str = "loro";
+pub const ENCODING: u32 = 1;
+
 const BLIPS: &str = "blips";
 const TEXT: &str = "text";
 const ANCHOR: &str = "anchor";
@@ -752,7 +759,16 @@ impl<'s> Wavelet<'s> {
     ) -> Result<u64> {
         let mut seq = after;
         for change in store.changes_after(wave, id, after)? {
-            document.import(&change.bytes)?;
+            let Some(bytes) = &change.bytes else {
+                // Removing content from the log is not built yet, so
+                // nothing should have done it.
+                return Err(StoreError::Inconsistent(format!(
+                    "the content of change {} of {wave} {id} is gone",
+                    change.seq
+                ))
+                .into());
+            };
+            document.import(bytes)?;
             seq = change.seq;
         }
         Ok(seq)
@@ -878,9 +894,10 @@ impl<'s> Wavelet<'s> {
     }
 
     /// Applies an update made on a participant's own replica and appends it
-    /// to the change log. Returns the log position and the changes that were
-    /// new, for passing on to other replicas, or `None` if the update held
-    /// nothing this wave did not already have.
+    /// to the change log, exactly as received. Returns the log position and
+    /// the update, for passing on to other replicas, or `None` if the update
+    /// held nothing this wave did not already have, in which case nothing is
+    /// logged.
     ///
     /// Every new change in the update must have been made under a writer id
     /// issued to `author` for this wavelet, and the update must not forge a
@@ -892,10 +909,8 @@ impl<'s> Wavelet<'s> {
         let mut owns = |writer: u64| -> Result<bool> {
             Ok(store.writer_owner(wave, id, writer)?.as_deref() == Some(author.as_str()))
         };
-        // The log records what was actually applied, not the bytes received,
-        // so a replay of the log always equals this document.
-        let applied = match self.document.import_from(bytes, &mut owns) {
-            Ok(Some(applied)) => applied,
+        match self.document.import_from(bytes, &mut owns) {
+            Ok(Some(_)) => {}
             Ok(None) => return Ok(None),
             Err(err) => {
                 if self.document.tainted {
@@ -907,9 +922,14 @@ impl<'s> Wavelet<'s> {
                 }
                 return Err(err);
             }
-        };
-        let seq = self.append(&applied, &author)?;
-        Ok(Some((seq, applied)))
+        }
+        // The log keeps the update byte for byte as it was received, so
+        // that what the sender made, and may one day sign, is what is kept
+        // and passed on. An accepted update was applied whole: one that
+        // could not be is refused above. It may repeat changes the log
+        // already has, which do no harm when the log is replayed.
+        let seq = self.append(bytes, &author)?;
+        Ok(Some((seq, bytes.to_vec())))
     }
 
     /// The whole document, for a replica to start from.
@@ -976,9 +996,18 @@ impl<'s> Wavelet<'s> {
     }
 
     fn append(&mut self, bytes: &[u8], author: &str) -> Result<u64> {
-        let seq = self
-            .store
-            .append_change(&self.wave, &self.id, bytes, Some(author))?;
+        let seq = self.store.append_change(
+            &self.wave,
+            &self.id,
+            &NewChange {
+                kind: KIND_UPDATE,
+                author: Some(author),
+                origin: None,
+                engine: ENGINE,
+                encoding: ENCODING,
+                bytes,
+            },
+        )?;
         // If nobody else wrote in between, this wave is now level with the
         // log. Otherwise `refresh` picks up the entries it has not seen.
         if seq == self.seq + 1 {
@@ -1809,5 +1838,68 @@ mod tests {
         assert_eq!(times(first), [early; 5]);
         assert_eq!(times(second), [late_time; 5]);
         assert_eq!(times(blip), [made; 5]);
+    }
+
+    #[test]
+    fn log_keeps_received_bytes_and_replay_equals_the_live_document() {
+        let store = store();
+        let mut wave = wave(&store);
+        let blip = wave.add_blip(ADA, "Plan").unwrap();
+
+        // Bob sends a plain update, then one that repeats everything the
+        // wavelet already has along with something new.
+        let mut bob = replica(&wave, BOB);
+        bob.reply(blip, "Agreed").unwrap();
+        let first = bob.take_update().unwrap().unwrap();
+        let (seq, passed_on) = wave.apply_update(BOB, &first).unwrap().unwrap();
+        assert_eq!(seq, 2);
+        assert_eq!(passed_on, first);
+
+        bob.edit_blip(blip, 4, 0, " B").unwrap();
+        let second = bob.updates_since(&Document::new().version()).unwrap();
+        assert!(second.len() > first.len());
+        let (seq, passed_on) = wave.apply_update(BOB, &second).unwrap().unwrap();
+        assert_eq!(seq, 3);
+        assert_eq!(passed_on, second);
+
+        // The log holds exactly the bytes that were sent, and says who sent
+        // them, from where, and how to read them.
+        let log = store
+            .changes_after(wave.wave_id(), ROOT_WAVELET, 0)
+            .unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[1].bytes.as_deref(), Some(first.as_slice()));
+        assert_eq!(log[2].bytes.as_deref(), Some(second.as_slice()));
+        for (change, author) in log.iter().zip([ADA, BOB, BOB]) {
+            assert_eq!(change.kind, KIND_UPDATE);
+            assert_eq!(change.author.as_deref(), Some(author));
+            assert_eq!(change.origin, store.domain());
+            assert_eq!(
+                (change.engine.as_str(), change.encoding),
+                (ENGINE, ENCODING)
+            );
+        }
+        let verified = store.verify_log(wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert_eq!(verified.head.seq, 3);
+        assert_eq!(verified.head.hash, log[2].hash);
+
+        // An update that brings nothing new is not logged.
+        assert!(wave.apply_update(BOB, &second).unwrap().is_none());
+        assert_eq!(
+            store.head(wave.wave_id(), ROOT_WAVELET).unwrap(),
+            verified.head
+        );
+
+        // Replaying the log gives the live document, and so does a replica
+        // fed the logged bytes in order.
+        let replayed = Wavelet::replay(&store, wave.wave_id(), ROOT_WAVELET).unwrap();
+        assert_eq!(replayed.content(), wave.content());
+        assert_eq!(replayed.blip(blip).unwrap().text, "Plan B");
+        let mut fed = Document::new();
+        for change in &log {
+            fed.import(change.bytes.as_deref().unwrap()).unwrap();
+        }
+        assert_eq!(fed.content(), wave.content());
+        assert_eq!(fed.content(), bob.content());
     }
 }
