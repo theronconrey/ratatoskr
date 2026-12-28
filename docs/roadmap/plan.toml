@@ -1183,3 +1183,5 @@ note = "From the design reference: Wave's inbox counted unread blips by loading 
 [[backlog]]
 note = "From the design reference: version-based read state lags a user's own unacknowledged edits; Wave's client worked around it with a timed re-mark. Expect the same in the web client."
 
+[[backlog]]
+note = "Writer ids, from G1.3f: (1) a client is told who owns each writer id when it opens a wavelet, but not about a writer that first writes afterwards, so a new participant's blips show no author until the wavelet is reopened; announce new writers to subscribers, which fits G1.3i. (2) a writer id is issued and stored on every open, even for a connection that never writes; issue on first write instead. (3) a change's time is the writer's own claim, bounded only by never being earlier than the changes it builds on; decide whether the server refuses times far from its own clock."
