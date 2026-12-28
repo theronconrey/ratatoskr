@@ -287,9 +287,54 @@ try {
 }
 check(readOnly instanceof ServerError && readOnly.code === "read-only", "read-only is refused");
 
+// Playback: the wave's history, and the conversation as the client reads
+// it at every position, from before anything happened to now.
+const history = await bob.connection.history(wave, ROOT);
+// (The change of Bob's role just above is in the log after the last update
+// the sessions saw.)
+check(history.seq >= ada.root.seq, "history reaches the head");
+check(history.entries.length === history.seq, "one entry for each position");
+check(
+  history.entries.every((entry, at) => entry.seq === at + 1),
+  "the entries are in order with none missing",
+);
+const inParts = await bob.connection.history(wave, ROOT, 3);
+check(same(inParts.entries, history.entries.slice(3)), "history from a position");
+const past = [];
+for (let seq = 0; seq <= history.seq; seq += 1) {
+  const expected = seq === 0 ? null : history.entries[seq - 1].hash;
+  const { at, snapshot } = await bob.connection.historyAt(wave, ROOT, seq, expected);
+  check(at.seq === seq && (expected === null || at.hash === expected), `position ${seq}`);
+  const then = Conversation.fromSnapshot(snapshot);
+  for (const [writer, owner] of Object.entries(at.writers)) then.learnWriter(writer, owner);
+  past.push({ seq, hash: at.hash, participants: at.participants, conversation: describe(then) });
+}
+check(same(past[middle.seq].conversation.root, middle.conversation.root), "half way, again");
+check(
+  same(
+    past[middle.seq].conversation.blips.map((blip) => [blip.id, blip.text, blip.spans]),
+    middle.conversation.blips.map((blip) => [blip.id, blip.text, blip.spans]),
+  ),
+  "the half-way state read from history is the one seen at the time",
+);
+check(
+  same(past[history.seq].conversation.root, describe(ada.doc).root),
+  "the last position is the wave as it is now",
+);
+let wrongHash = null;
+try {
+  await bob.connection.historyAt(wave, ROOT, 2, history.entries[0].hash);
+} catch (error) {
+  wrongHash = error;
+}
+check(wrongHash instanceof ServerError && wrongHash.code === "no-such-position", "a wrong hash");
+// The live replicas were not disturbed by any of that.
+check(bob.root.seq <= history.seq, "the live session is where it was");
+
 process.stdout.write(
   `${JSON.stringify({
     wave,
+    history: { seq: history.seq, entries: history.entries, past },
     writers: { [ADA]: ada.doc.writer, [BOB]: bob.doc.writer },
     middle,
     conversation: describe(ada.doc),

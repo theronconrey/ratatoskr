@@ -2712,6 +2712,78 @@ async fn web_client_model_agrees_with_the_server() {
         "the half-way state should hold one inline thread"
     );
 
+    // Playback: at every position of the history, from before anything
+    // happened to now, the client read what the server's model reads there:
+    // the same blips, text, formatting, threads and anchors, the same
+    // authors, the same participants, under the same hash.
+    let end = store.head(wave, ROOT_WAVELET).unwrap();
+    assert_eq!(said["history"]["seq"].as_u64(), Some(end.seq));
+    let past = said["history"]["past"].as_array().unwrap();
+    assert_eq!(past.len() as u64, end.seq + 1);
+    assert!(
+        end.seq >= 10,
+        "the history should be long enough to mean something"
+    );
+    let mut differing = std::collections::HashSet::new();
+    for (seq, read) in past.iter().enumerate() {
+        let then = Wavelet::at(&store, wave, ROOT_WAVELET, seq as u64).unwrap();
+        assert_eq!(read["seq"].as_u64(), Some(seq as u64));
+        assert_eq!(read["hash"].as_str().unwrap(), to_hex(&then.head().hash));
+        let participants: Vec<serde_json::Value> = then
+            .roles()
+            .iter()
+            .map(|(address, role)| {
+                serde_json::json!({
+                    "address": address,
+                    "role": if *role == toskr_store::Role::Full { "full" } else { "read-only" },
+                })
+            })
+            .collect();
+        assert_eq!(read["participants"], serde_json::json!(participants));
+        let blips: Vec<_> = then
+            .all_blips()
+            .into_iter()
+            .map(|id| (then.blip(id).unwrap(), then.threads(id).unwrap()))
+            .collect();
+        let authors: Vec<serde_json::Value> = blips
+            .iter()
+            .map(|(blip, _)| serde_json::json!(blip.author))
+            .collect();
+        let read_authors: Vec<serde_json::Value> = read["conversation"]["blips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|blip| blip["author"].clone())
+            .collect();
+        assert_eq!(read_authors, authors, "authors at position {seq}");
+        assert_eq!(
+            describe(blips),
+            without_authors(&read["conversation"]),
+            "position {seq}"
+        );
+        let root: Vec<String> = then
+            .blips_in(None)
+            .unwrap()
+            .iter()
+            .map(|blip| blip.id.to_string())
+            .collect();
+        assert_eq!(serde_json::json!(root), read["conversation"]["root"]);
+        differing.insert(read["conversation"].to_string());
+    }
+    assert!(
+        differing.len() >= 8,
+        "the positions should not all read the same"
+    );
+    let entries = said["history"]["entries"].as_array().unwrap();
+    for (entry, logged) in entries
+        .iter()
+        .zip(store.changes_after(wave, ROOT_WAVELET, 0).unwrap())
+    {
+        assert_eq!(entry["seq"].as_u64(), Some(logged.seq));
+        assert_eq!(entry["hash"].as_str().unwrap(), to_hex(&logged.hash));
+        assert_eq!(entry["author"].as_str(), logged.author.as_deref());
+    }
+
     // Who wrote what: the writer ids the clients were issued are theirs,
     // and the blips made under them are theirs in the server's eyes.
     for (address, writer) in said["writers"].as_object().unwrap() {

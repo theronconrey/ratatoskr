@@ -257,3 +257,22 @@ input[type="text"], input[type="email"], input[type="password"], textarea {
 .add-blip textarea { flex: 1; resize: vertical; }
 .reply-box { display: flex; gap: 0.4rem; margin-top: 0.4rem; }
 .reply-box textarea { flex: 1; }
+
+/* Playback: stepping through a wave's history. */
+#history-toggle { margin-top: 0.4rem; }
+.playback {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card);
+}
+.playback[hidden] { display: none; }
+.playback input[type="range"] { flex: 1 1 12rem; min-width: 8rem; accent-color: var(--accent); }
+.playback-where { flex: 1 1 100%; margin: 0; color: var(--soft); font-size: 0.9rem; }
+.past { border-left: 3px solid var(--unread-line); padding-left: 0.6rem; }
+.past .blip-text { white-space: pre-wrap; }

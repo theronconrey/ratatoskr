@@ -37,8 +37,12 @@ other to it. The web client is inside the binary: there is nothing else to
 install. The server speaks plain HTTP and listens on this machine only
 unless told otherwise.
 
+The History button on an open wave steps back and forward through
+everything that has happened to it, and returns to the wave as it is now.
+
 `crates/toskr-server/web-test/two-browsers.mjs` drives the same check with
-two headless Chrome instances, if you have Node 22 or later and Chrome.
+two headless Chrome instances, if you have Node 22 or later and Chrome, and
+`playback.mjs` beside it drives the history.
 
 ## How work is done
 

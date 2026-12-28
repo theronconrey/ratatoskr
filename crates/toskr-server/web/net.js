@@ -173,8 +173,13 @@ export class Connection {
       if (message.type === "error") {
         this.pending.delete(message.id);
         waiting.reject(new ServerError(message));
-      } else if (waiting.wantsFrame && message.type === "opened" && message.catch_up !== "none") {
-        // The frame that brings this replica level follows.
+      } else if (
+        waiting.wantsFrame &&
+        (message.type === "history-at" ||
+          (message.type === "opened" && message.catch_up !== "none"))
+      ) {
+        // A frame follows: the one that brings this replica level, or the
+        // document at the position of history asked for.
         waiting.answer = message;
       } else {
         this.pending.delete(message.id);
@@ -252,6 +257,35 @@ export class Connection {
 
   setRole(wave, wavelet, address, role) {
     return this.request({ type: "set-role", wave, wavelet, address, role });
+  }
+
+  // Every entry of a wavelet's history, oldest first, and where its log
+  // ends. `after` skips the entries up to a position already held. The
+  // server answers in parts, which are asked for until the end is reached.
+  async history(wave, wavelet, after = 0) {
+    const entries = [];
+    let end = { seq: after, hash: null };
+    for (;;) {
+      const answer = await this.request({ type: "history", wave, wavelet, after });
+      end = { seq: answer.seq, hash: answer.hash };
+      entries.push(...answer.entries);
+      if (answer.entries.length === 0) break;
+      after = answer.entries[answer.entries.length - 1].seq;
+      if (after >= answer.seq) break;
+    }
+    return { entries, seq: end.seq, hash: end.hash };
+  }
+
+  // A wavelet as it stood at a position of its history. With `hash`, only
+  // if the log's entry there has it. Resolves with the `history-at`
+  // message, as `at`, and the snapshot of the document there.
+  historyAt(wave, wavelet, seq, hash = null) {
+    const message = { type: "history-at", wave, wavelet, seq };
+    if (hash) message.hash = hash;
+    return this.request(message, true).then(({ opened, frame }) => ({
+      at: opened,
+      snapshot: frame.payload,
+    }));
   }
 
   // Opens a wavelet. With `version`, the server sends only what a replica

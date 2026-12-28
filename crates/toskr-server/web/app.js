@@ -235,6 +235,7 @@ async function route() {
 }
 
 function leaveWave() {
+  closePlayback();
   if (state.open && state.connection) {
     state.connection.presence(state.open.wave, ROOT, null);
   }
@@ -284,7 +285,10 @@ async function openWave(wave, previous) {
     // Blip id to { element, text, editor, since }.
     blips: new Map(),
     replying: null,
+    // Set while the history bar is open: see the playback section.
+    playback: null,
   };
+  closePlayback();
   $("no-wave").hidden = true;
   $("open-wave").hidden = false;
   const known = state.waves.find((entry) => entry.wave === wave);
@@ -304,11 +308,14 @@ function canWrite() {
 
 function drawParticipants() {
   const open = state.open;
-  const writable = canWrite();
-  $("read-only").hidden = writable;
+  // While an earlier position is shown, so is who took part then, and
+  // nothing can be changed.
+  const past = open.playback?.past ?? null;
+  const writable = canWrite() && !past;
+  $("read-only").hidden = canWrite();
   $("add-participant").hidden = !writable;
   $("add-blip").hidden = !writable;
-  const items = open.root.participants.map((participant) => {
+  const items = (past ? past.participants : open.root.participants).map((participant) => {
     const item = el("li");
     item.style.setProperty("--who", colourOf(participant.address));
     item.append(el("span", "name", participant.address));
@@ -351,6 +358,7 @@ async function changeParticipants(change) {
     open.root.role = mine.role;
     drawParticipants();
     drawConversation();
+    extendPlayback();
   } catch (error) {
     $("wave-problem").textContent = error.message;
   }
@@ -363,7 +371,10 @@ function pushRoot() {
   const open = state.open;
   if (!open) return;
   open.root.push().then(
-    () => {},
+    () => {
+      // The history bar, if open, takes in what was just logged.
+      if (state.open === open) extendPlayback();
+    },
     (error) => {
       if (state.open !== open) return;
       if (error instanceof ServerError) {
@@ -405,6 +416,7 @@ function receiveUpdate(update) {
   drawConversation(new Set(touched));
   refreshWavesSoon();
   learnAuthors();
+  extendPlayback();
 }
 
 let learning = false;
@@ -702,6 +714,244 @@ function continueBox(thread) {
   return form;
 }
 
+// --------------------------------------------------------------- playback
+
+// The history bar steps through the positions of the open conversation's
+// change log. The last position is the wave as it is now, and there the
+// live conversation is shown and can be edited as usual. At any earlier
+// position the wave as it stood then is fetched from the server and shown
+// instead, read-only. The live conversation stays connected underneath, so
+// nothing is missed while looking back.
+
+function whatHappened(entry) {
+  const who = shortName(entry.author);
+  const whom = entry.address === entry.author ? "themselves" : shortName(entry.address);
+  switch (entry.event) {
+    case "update":
+      return `${who} changed the conversation`;
+    case "add-participant":
+      return entry.address === entry.author ? `${who} started the wave` : `${who} added ${whom}`;
+    case "remove-participant":
+      return `${who} removed ${whom}`;
+    case "set-role":
+      return entry.role === "read-only"
+        ? `${who} made ${whom} read-only`
+        : `${who} let ${whom} make changes`;
+    default:
+      return `${who} made a change`;
+  }
+}
+
+function closePlayback() {
+  const open = state.open;
+  if (open?.playback) {
+    open.playback.past?.conversation.doc.free?.();
+    open.playback = null;
+  }
+  $("playback").hidden = true;
+  $("history-toggle").setAttribute("aria-expanded", "false");
+  $("past").hidden = true;
+  $("past").replaceChildren();
+  $("conversation").hidden = false;
+  delete $("playback-where").dataset.seq;
+  if (open) drawParticipants();
+}
+
+async function openPlayback() {
+  const open = state.open;
+  if (!open || open.playback) return;
+  $("wave-problem").textContent = "";
+  let history;
+  try {
+    history = await state.connection.history(open.wave, ROOT);
+  } catch (error) {
+    $("wave-problem").textContent = `The history could not be read: ${error.message}`;
+    return;
+  }
+  if (state.open !== open || open.playback) return;
+  open.playback = {
+    entries: history.entries,
+    end: history.seq,
+    // The position shown. At the end, it follows the wave as it grows.
+    at: history.seq,
+    // The earlier position on screen: { seq, conversation, participants }.
+    past: null,
+    // The position being fetched, and the one wanted after it.
+    fetching: false,
+    wanted: null,
+    extending: false,
+  };
+  $("playback").hidden = false;
+  $("history-toggle").setAttribute("aria-expanded", "true");
+  drawPlayback();
+}
+
+// Takes in the entries logged since the history was read, when the wave
+// changes while the bar is open. Someone at the end stays at the end.
+async function extendPlayback() {
+  const open = state.open;
+  const playback = open?.playback;
+  if (!playback || playback.extending) return;
+  playback.extending = true;
+  try {
+    const more = await state.connection.history(open.wave, ROOT, playback.end);
+    if (state.open !== open || open.playback !== playback) return;
+    const atEnd = playback.at === playback.end;
+    playback.entries.push(...more.entries.filter((entry) => entry.seq > playback.end));
+    playback.end = Math.max(playback.end, more.seq);
+    if (atEnd) playback.at = playback.end;
+    drawPlayback();
+  } catch {
+    // Tried again the next time the wave changes.
+  } finally {
+    playback.extending = false;
+  }
+}
+
+function drawPlayback() {
+  const open = state.open;
+  const playback = open?.playback;
+  if (!playback) return;
+  const slider = $("playback-slider");
+  slider.max = String(playback.end);
+  slider.value = String(playback.at);
+  $("playback-back").disabled = playback.at <= 0;
+  $("playback-forward").disabled = playback.at >= playback.end;
+  $("playback-now").disabled = playback.at >= playback.end;
+  const entry = playback.entries.find((candidate) => candidate.seq === playback.at);
+  const where = $("playback-where");
+  let said = `Step ${playback.at} of ${playback.end}`;
+  if (playback.at === 0) said += " · before anything happened";
+  else if (entry) {
+    said += ` · ${whatHappened(entry)} · ${new Date(entry.at * 1000).toLocaleString()}`;
+  }
+  if (playback.at === playback.end) said += " · this is the wave as it is now";
+  else said += " · an earlier state, shown read-only";
+  where.textContent = said;
+  slider.setAttribute("aria-valuetext", said);
+  // What is on screen: the live conversation at the end, otherwise the
+  // earlier state once it has arrived.
+  const showingPast = playback.at < playback.end && playback.past?.seq === playback.at;
+  if (playback.at === playback.end) {
+    if (playback.past) {
+      playback.past.conversation.doc.free?.();
+      playback.past = null;
+    }
+    $("past").hidden = true;
+    $("past").replaceChildren();
+    $("conversation").hidden = false;
+    where.dataset.seq = String(playback.at);
+    where.dataset.showing = "now";
+  } else if (showingPast) {
+    $("conversation").hidden = true;
+    $("past").hidden = false;
+    where.dataset.seq = String(playback.at);
+    where.dataset.showing = "past";
+  } else {
+    where.dataset.showing = "loading";
+  }
+  drawParticipants();
+}
+
+// Moves playback to a position, fetching the wave as it stood there. While
+// one position is being fetched, only the latest one asked for is fetched
+// next, so dragging the slider does not queue a request for every step.
+function playTo(seq) {
+  const open = state.open;
+  const playback = open?.playback;
+  if (!playback) return;
+  playback.at = Math.max(0, Math.min(playback.end, Math.round(seq)));
+  drawPlayback();
+  if (playback.at === playback.end || playback.past?.seq === playback.at) return;
+  if (playback.fetching) {
+    playback.wanted = playback.at;
+    return;
+  }
+  fetchPast(open, playback, playback.at);
+}
+
+async function fetchPast(open, playback, seq) {
+  playback.fetching = true;
+  try {
+    const entry = playback.entries.find((candidate) => candidate.seq === seq);
+    const { at, snapshot } = await state.connection.historyAt(
+      open.wave,
+      ROOT,
+      seq,
+      entry ? entry.hash : null,
+    );
+    if (state.open !== open || open.playback !== playback) return;
+    const conversation = Conversation.fromSnapshot(snapshot);
+    for (const [writer, owner] of Object.entries(at.writers)) {
+      conversation.learnWriter(writer, owner);
+    }
+    if (playback.at === seq) {
+      playback.past?.conversation.doc.free?.();
+      playback.past = { seq, conversation, participants: at.participants };
+      drawPast(conversation);
+    } else {
+      conversation.doc.free?.();
+    }
+  } catch (error) {
+    if (state.open === open && open.playback === playback) {
+      $("wave-problem").textContent = `That step could not be read: ${error.message}`;
+      if (error instanceof ServerError && error.code === "forbidden") closePlayback();
+    }
+  } finally {
+    playback.fetching = false;
+  }
+  if (state.open !== open || open.playback !== playback) return;
+  drawPlayback();
+  const next = playback.wanted;
+  playback.wanted = null;
+  if (next !== null && next === playback.at && playback.past?.seq !== next && next < playback.end) {
+    fetchPast(open, playback, next);
+  }
+}
+
+// Draws a conversation as it stood, for reading only.
+function drawPast(conversation) {
+  const thread = (id) => {
+    const nodes = [];
+    for (const blip of conversation.blipsIn(id)) {
+      const element = el("article", blip.deleted ? "blip deleted" : "blip");
+      element.dataset.blip = blip.id;
+      element.style.setProperty("--who", colourOf(blip.author));
+      const main = el("div", "blip-main");
+      const head = el("div", "blip-head");
+      const author = el("span", "author", shortName(blip.author));
+      author.title = blip.author ?? "The author is not known";
+      const time = el("span", "time");
+      if (blip.createdAt > 0) time.textContent = new Date(blip.createdAt * 1000).toLocaleString();
+      head.append(author, time);
+      const text = el("div", "blip-text");
+      if (blip.deleted) {
+        text.textContent = "This message was deleted.";
+      } else {
+        const anchors = conversation
+          .threads(blip.id)
+          .map((under) => under.anchor)
+          .filter((anchor) => anchor !== null);
+        draw(text, blip.spans, [], anchors);
+      }
+      main.append(head, text);
+      const below = el("div", "below");
+      for (const under of conversation.threads(blip.id)) {
+        const container = el("div", "thread");
+        container.append(...thread(under.id));
+        below.append(container);
+      }
+      element.append(main, below);
+      nodes.push(element);
+    }
+    return nodes;
+  };
+  const nodes = thread(null);
+  $("past").replaceChildren(
+    ...(nodes.length > 0 ? nodes : [el("p", "empty", "Nothing had been written yet.")]),
+  );
+}
+
 // --------------------------------------------------------------- presence
 
 let presenceTimer = null;
@@ -854,6 +1104,17 @@ $("add-blip").addEventListener("submit", (event) => {
   drawConversation();
   pushRoot();
 });
+
+$("history-toggle").addEventListener("click", () => {
+  if (state.open?.playback) closePlayback();
+  else openPlayback();
+});
+$("playback-slider").addEventListener("input", () => playTo(Number($("playback-slider").value)));
+$("playback-back").addEventListener("click", () => playTo((state.open?.playback?.at ?? 0) - 1));
+$("playback-forward").addEventListener("click", () =>
+  playTo((state.open?.playback?.at ?? 0) + 1),
+);
+$("playback-now").addEventListener("click", () => playTo(state.open?.playback?.end ?? 0));
 
 window.addEventListener("hashchange", () => route().catch(() => {}));
 document.addEventListener("selectionchange", selectionMoved);

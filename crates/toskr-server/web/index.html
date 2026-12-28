@@ -56,8 +56,19 @@
               <label class="check"><input id="participant-read-only" type="checkbox"> read-only</label>
               <button type="submit">Add</button>
             </form>
+            <button type="button" id="history-toggle" aria-expanded="false"
+                    aria-controls="playback">History</button>
+            <div id="playback" class="playback" role="group" aria-label="Playback" hidden>
+              <button type="button" id="playback-back" title="One step earlier">Step back</button>
+              <input id="playback-slider" type="range" min="0" max="0" step="1" value="0"
+                     aria-label="Position in this wave's history">
+              <button type="button" id="playback-forward" title="One step later">Step forward</button>
+              <button type="button" id="playback-now">Back to now</button>
+              <p id="playback-where" class="playback-where" role="status" aria-live="polite"></p>
+            </div>
             <p class="problem" id="wave-problem" role="alert"></p>
           </header>
+          <div id="past" class="conversation past" aria-label="The wave as it was" hidden></div>
           <div id="conversation" class="conversation"></div>
           <form id="add-blip" class="add-blip">
             <textarea id="add-blip-text" rows="2" placeholder="Add a message to this wave"
