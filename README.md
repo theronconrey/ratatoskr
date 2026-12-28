@@ -10,12 +10,35 @@ In Norse myth, Ratatoskr is the squirrel that runs the length of the world tree 
 
 ## Status
 
-Milestone zero. The workspace, the plan and the process exist; the server does not yet. The `toskr` binary only reports its version.
+Milestone one, in progress. The server stores waves in one SQLite file, syncs them live over WebSocket and serves a web client from its own binary: two people can edit one wave together, with threads, read state and formatting. Playback, search, email and packaging for Fedora are still to come. `docs/roadmap/plan.toml` has the goals, and `python3 scripts/gate.py status` says which are done.
 
 Two owner decisions shape everything that follows. Both are provisional: work proceeds on Apache-2.0 and Loro, and the owner confirms or changes them before the first release. Independent reviews are deferred to the same point. Until then nothing is published.
 
 1. **Licence.** AGPL allows building on the Stalwart mail server. A permissive licence means writing the mail session logic in this project on top of permissively licensed crates. See [docs/roadmap/decisions/licence.md](docs/roadmap/decisions/licence.md).
 2. **Editing engine.** A CRDT (Loro is the current recommendation) or a port of Wave's operational transformation. See [docs/roadmap/decisions/editing-engine.md](docs/roadmap/decisions/editing-engine.md).
+
+## Trying it
+
+Nothing is released and nothing here is ready to be opened to a network. To
+try the server on your own machine, with Rust 1.97 or later:
+
+```bash
+cargo build --release -p toskr
+TOSKR_PASSWORD='a password' target/release/toskr account add \
+    --store toskr.sqlite --domain example.org ada@example.org Ada
+TOSKR_PASSWORD='another' target/release/toskr account add \
+    --store toskr.sqlite --domain example.org bob@example.org Bob
+target/release/toskr serve --store toskr.sqlite --domain example.org
+```
+
+Then open <http://127.0.0.1:8080/> in two browsers, or one browser and a
+private window, sign in as each account, start a wave as one and add the
+other to it. The web client is inside the binary: there is nothing else to
+install. The server speaks plain HTTP and listens on this machine only
+unless told otherwise.
+
+`crates/toskr-server/web-test/two-browsers.mjs` drives the same check with
+two headless Chrome instances, if you have Node 22 or later and Chrome.
 
 ## How work is done
 

@@ -14,7 +14,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  TOOLS: git-core gcc rust cargo clippy rustfmt python3
+  # nodejs is for one test: it runs the web client's own model code against
+  # the server. The server itself neither needs it nor is built with it.
+  TOOLS: git-core gcc rust cargo clippy rustfmt python3 nodejs
+  # Here that test must run; elsewhere it is skipped when node is missing.
+  TOSKR_REQUIRE_NODE: "1"
 
 jobs:
   # Cargo.lock can only be written where crates can be downloaded. When it is

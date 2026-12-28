@@ -18,5 +18,6 @@ toskr-store = { path = "../toskr-store" }
 toskr-wave = { path = "../toskr-wave" }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "process"] }
 futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }

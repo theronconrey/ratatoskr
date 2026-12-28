@@ -40,6 +40,8 @@ pub(crate) enum Refusal {
     BadVersion,
     /// The address given is not an address.
     BadAddress,
+    /// The title given for a wave is empty or too long.
+    BadTitle,
     /// The participant may read the wavelet but not change it.
     ReadOnly,
     /// The update holds changes under a writer id that is not the sender's.
@@ -78,6 +80,8 @@ pub(crate) struct WaveletName {
 pub(crate) struct Opened {
     /// What the participant may do in the wavelet.
     pub role: Role,
+    /// Who takes part in the wavelet, and what each may do.
+    pub participants: Vec<(String, Role)>,
     pub head: Head,
     pub catch_up: CaughtUp,
     pub writer: u64,
@@ -92,6 +96,19 @@ pub(crate) enum CaughtUp {
     Update(Vec<u8>),
     /// The client's copy lacks nothing.
     Nothing,
+}
+
+/// The ids of a wave's unread blips, by the id of the conversation they are
+/// in.
+pub(crate) type UnreadBlips = Vec<(String, Vec<String>)>;
+
+/// A wave as the wave list shows it to one participant.
+pub(crate) struct WaveSummary {
+    pub id: String,
+    pub title: String,
+    pub updated_at: i64,
+    /// How many of its blips are unread for the participant.
+    pub unread: u64,
 }
 
 /// A change to who takes part in a wavelet.
@@ -118,7 +135,7 @@ enum Command {
     Authenticate {
         address: String,
         password: String,
-        reply: oneshot::Sender<Option<String>>,
+        reply: oneshot::Sender<Option<(String, String)>>,
     },
     Open {
         conn: ConnId,
@@ -138,7 +155,22 @@ enum Command {
     Unread {
         address: String,
         wave: String,
-        reply: oneshot::Sender<Result<u64, Refusal>>,
+        reply: oneshot::Sender<Result<UnreadBlips, Refusal>>,
+    },
+    Waves {
+        address: String,
+        reply: oneshot::Sender<Result<Vec<WaveSummary>, Refusal>>,
+    },
+    CreateWave {
+        address: String,
+        title: String,
+        reply: oneshot::Sender<Result<WaveSummary, Refusal>>,
+    },
+    Presence {
+        conn: ConnId,
+        name: WaveletName,
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<(), Refusal>>,
     },
     Membership {
         address: String,
@@ -179,7 +211,11 @@ impl Hub {
 
     /// Checks a password. Returns the account's address as stored, or `None`
     /// if the address or password is wrong.
-    pub(crate) async fn authenticate(&self, address: String, password: String) -> Option<String> {
+    pub(crate) async fn authenticate(
+        &self,
+        address: String,
+        password: String,
+    ) -> Option<(String, String)> {
         let (reply, answer) = oneshot::channel();
         self.send(Command::Authenticate {
             address,
@@ -230,8 +266,52 @@ impl Hub {
         answer.await.unwrap_or_else(|_| Err(stopped()))
     }
 
-    /// How many blips of a wave are unread for `address`.
-    pub(crate) async fn unread(&self, address: String, wave: String) -> Result<u64, Refusal> {
+    /// The waves `address` takes part in, most recently changed first.
+    pub(crate) async fn waves(&self, address: String) -> Result<Vec<WaveSummary>, Refusal> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Waves { address, reply });
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
+    /// Creates a wave with `address` as its first participant.
+    pub(crate) async fn create_wave(
+        &self,
+        address: String,
+        title: String,
+    ) -> Result<WaveSummary, Refusal> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::CreateWave {
+            address,
+            title,
+            reply,
+        });
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
+    /// Passes a connection's presence in a wavelet on to the others who
+    /// have it open. Nothing is kept.
+    pub(crate) async fn presence(
+        &self,
+        conn: ConnId,
+        name: WaveletName,
+        payload: Vec<u8>,
+    ) -> Result<(), Refusal> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Presence {
+            conn,
+            name,
+            payload,
+            reply,
+        });
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
+    /// The blips of a wave that are unread for `address`, by conversation.
+    pub(crate) async fn unread(
+        &self,
+        address: String,
+        wave: String,
+    ) -> Result<UnreadBlips, Refusal> {
         let (reply, answer) = oneshot::channel();
         self.send(Command::Unread {
             address,
@@ -362,10 +442,42 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
                     change,
                 ));
             }
+            Command::Waves { address, reply } => {
+                let _ = reply.send(waves(store, &address));
+            }
+            Command::CreateWave {
+                address,
+                title,
+                reply,
+            } => {
+                let _ = reply.send(create_wave(store, &address, &title));
+            }
+            Command::Presence {
+                conn,
+                name,
+                payload,
+                reply,
+            } => {
+                let _ = reply.send(presence(store, &mut open_wavelets, conn, &name, payload));
+            }
             Command::Close { conn } => {
-                open_wavelets.retain(|_, open| {
+                open_wavelets.retain(|name, open| {
+                    let had = open.subscribers.len();
+                    let address = open
+                        .subscribers
+                        .iter()
+                        .find(|subscriber| subscriber.conn == conn)
+                        .map(|subscriber| subscriber.address.clone());
                     open.subscribers
                         .retain(|subscriber| subscriber.conn != conn);
+                    // The others are told the connection is no longer
+                    // there, by a presence with nothing in it.
+                    if let Some(address) = address.filter(|_| open.subscribers.len() < had) {
+                        let gone = presence_frame(name, conn, &address, Vec::new());
+                        open.subscribers.retain(|subscriber| {
+                            subscriber.updates.send(Arc::clone(&gone)).is_ok()
+                        });
+                    }
                     !open.subscribers.is_empty()
                 });
             }
@@ -373,7 +485,9 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
     }
 }
 
-fn authenticate(store: &Store, address: &str, password: &str) -> Option<String> {
+/// Checks a password and returns the account's address as stored and its
+/// display name.
+fn authenticate(store: &Store, address: &str, password: &str) -> Option<(String, String)> {
     if !store.verify_password(address, password).unwrap_or(false) {
         return None;
     }
@@ -381,7 +495,7 @@ fn authenticate(store: &Store, address: &str, password: &str) -> Option<String> 
         .account(address)
         .ok()
         .flatten()
-        .map(|account| account.address)
+        .map(|account| (account.address, account.display_name))
 }
 
 /// Whether `address`, a signed-in account's address as stored, may open the
@@ -390,11 +504,90 @@ fn authenticate(store: &Store, address: &str, password: &str) -> Option<String> 
 /// Counts a participant's unread blips in a wave, from the store: the
 /// conversations' logs and the participant's own read positions. A wave
 /// that does not exist and one the participant is not in are refused alike.
-fn unread(store: &Store, address: &str, wave: &str) -> Result<u64, Refusal> {
+fn unread(store: &Store, address: &str, wave: &str) -> Result<UnreadBlips, Refusal> {
     if !store.takes_part(wave, address).map_err(internal)? {
         return Err(Refusal::Forbidden);
     }
-    Ok(Wave::open(store, wave)?.unread_count(address)?)
+    Ok(Wave::open(store, wave)?
+        .unread(address)?
+        .into_iter()
+        .map(|(wavelet, blips)| (wavelet, blips.iter().map(ToString::to_string).collect()))
+        .collect())
+}
+
+/// The waves a participant takes part in, each with its unread count.
+fn waves(store: &Store, address: &str) -> Result<Vec<WaveSummary>, Refusal> {
+    store
+        .waves_of(address)
+        .map_err(internal)?
+        .into_iter()
+        .map(|wave| {
+            Ok(WaveSummary {
+                unread: Wave::open(store, &wave.id)?.unread_count(address)?,
+                id: wave.id,
+                title: wave.title,
+                updated_at: wave.updated_at,
+            })
+        })
+        .collect()
+}
+
+/// The longest title a wave can be given, in bytes.
+const MAX_TITLE_BYTES: usize = 200;
+
+fn create_wave(store: &Store, address: &str, title: &str) -> Result<WaveSummary, Refusal> {
+    let title = title.trim();
+    if title.is_empty() || title.len() > MAX_TITLE_BYTES {
+        return Err(Refusal::BadTitle);
+    }
+    let wave = Wave::create(store, title, address)?;
+    let meta = store
+        .wave(wave.id())
+        .map_err(internal)?
+        .ok_or_else(|| internal("the wave just created is not there"))?;
+    Ok(WaveSummary {
+        id: meta.id,
+        title: meta.title,
+        updated_at: meta.updated_at,
+        unread: 0,
+    })
+}
+
+/// A presence frame as the server passes it on: the header names the
+/// connection and the participant it is signed in as, which the server
+/// knows and the sender cannot choose.
+fn presence_frame(name: &WaveletName, conn: ConnId, address: &str, payload: Vec<u8>) -> Arc<Frame> {
+    Arc::new(Frame {
+        kind: FrameKind::Presence,
+        id: 0,
+        wave: name.wave.clone(),
+        wavelet: name.wavelet.clone(),
+        header: format!("{conn}\n{address}").into_bytes(),
+        payload,
+    })
+}
+
+/// Passes a connection's presence on to the others with the wavelet open.
+fn presence(
+    store: &Store,
+    open_wavelets: &mut OpenWavelets<'_>,
+    conn: ConnId,
+    name: &WaveletName,
+    payload: Vec<u8>,
+) -> Result<(), Refusal> {
+    let open = open_wavelets.get_mut(name).ok_or(Refusal::Forbidden)?;
+    prune(store, name, open);
+    let address = open
+        .subscribers
+        .iter()
+        .find(|subscriber| subscriber.conn == conn)
+        .map(|subscriber| subscriber.address.clone())
+        .ok_or(Refusal::Forbidden)?;
+    let frame = presence_frame(name, conn, &address, payload);
+    open.subscribers.retain(|subscriber| {
+        subscriber.conn == conn || subscriber.updates.send(Arc::clone(&frame)).is_ok()
+    });
+    Ok(())
 }
 
 /// Drops the subscribers of an open wavelet who may no longer read it:
@@ -532,6 +725,7 @@ fn open<'s>(
         Ok(Opened {
             // A participant's own wavelet is theirs to change.
             role: open.wavelet.role(address)?.unwrap_or(Role::ReadOnly),
+            participants: open.wavelet.roles()?,
             head: open.wavelet.head()?,
             catch_up,
             writer,

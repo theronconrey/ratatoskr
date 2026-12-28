@@ -91,7 +91,7 @@
 //! # Frames
 //!
 //! ```text
-//! 1 byte        kind: 1 = snapshot, 2 = update
+//! 1 byte        kind: 1 = snapshot, 2 = update, 3 = presence
 //! 4 bytes       request id, big-endian; 0 when nobody asked
 //! 2 bytes       length of the wave id in bytes, big-endian
 //! then          the wave id, UTF-8
@@ -111,6 +111,25 @@
 //! and then the 32 bytes of the hash there. In a snapshot frame from the
 //! server it is the same, for the position the snapshot stands at.
 //!
+//! # Presence
+//!
+//! A client says where its user is in a wavelet it has open, for author
+//! indicators, with a presence frame. The payload is the client's own and
+//! at most [`MAX_PRESENCE_BYTES`] long; the web client sends JSON naming
+//! the blip and a position in its text. The server keeps nothing. It
+//! passes the frame on to the others who have the wavelet open, with a
+//! header it writes itself: the sender's connection number in decimal, a
+//! line feed, and the address the sender is signed in as. A presence with
+//! an empty payload means the connection is no longer there; the server
+//! sends one when a connection closes. A presence frame gets no answer
+//! unless it is refused.
+//!
+//! # The wave list
+//!
+//! `waves` is answered with the waves the participant takes part in, each
+//! with its title and its count of unread blips. `create-wave` makes a new
+//! wave. The client then opens a wave's wavelets as above.
+//!
 //! # Limits
 //!
 //! A message from a client longer than [`MAX_MESSAGE_BYTES`] is refused
@@ -125,6 +144,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// The longest message the server accepts from a client, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// The longest payload of a presence frame, in bytes.
+pub const MAX_PRESENCE_BYTES: usize = 4096;
 
 /// A control message from a client.
 // No `Debug`: it would put passwords in logs.
@@ -150,9 +172,13 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
     },
-    /// Ask how many blips of a wave are unread for the signed-in
-    /// participant.
+    /// Ask which blips of a wave are unread for the signed-in participant.
     Unread { id: u32, wave: String },
+    /// Ask for the waves the signed-in participant takes part in.
+    Waves { id: u32 },
+    /// Create a wave with the signed-in participant as its first
+    /// participant.
+    CreateWave { id: u32, title: String },
     /// Add a participant to a wavelet. Without `role`, with full access.
     /// Someone who is already a participant keeps the role they have.
     AddParticipant {
@@ -194,6 +220,17 @@ pub enum RoleName {
     ReadOnly,
 }
 
+/// A wave as the wave list shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WaveEntry {
+    pub wave: String,
+    pub title: String,
+    /// When the wave last changed, in seconds since 1970.
+    pub updated_at: i64,
+    /// How many of its blips are unread for the participant asking.
+    pub unread: u64,
+}
+
 /// A participant of a wavelet and what they may do.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Participant {
@@ -219,8 +256,13 @@ pub enum CatchUp {
 pub enum ServerMessage {
     /// The session is open and will speak `version`.
     Welcome { id: u32, version: u32 },
-    /// The connection is signed in as `address`.
-    Authenticated { id: u32, address: String },
+    /// The connection is signed in as `address`, whose display name is
+    /// `name`.
+    Authenticated {
+        id: u32,
+        address: String,
+        name: String,
+    },
     /// The wavelet is open. `seq` is the position in the wavelet's change
     /// log that the server's copy stands at and `hash` the hash of the log
     /// entry there, in hexadecimal. `catch_up` says what frame follows.
@@ -230,12 +272,15 @@ pub enum ServerMessage {
     /// reader's exact integers. `writers` maps each writer id that has
     /// changed the document so far to the address it was issued to.
     ///
-    /// `role` is what this participant may do in the wavelet.
+    /// `role` is what this participant may do in the wavelet, and
+    /// `participants` is everyone who takes part in it, in the order they
+    /// were added.
     Opened {
         id: u32,
         wave: String,
         wavelet: String,
         role: RoleName,
+        participants: Vec<Participant>,
         seq: u64,
         hash: String,
         catch_up: CatchUp,
@@ -264,9 +309,21 @@ pub enum ServerMessage {
         wavelet: String,
         have: String,
     },
-    /// How many blips of the wave are unread for the signed-in participant,
-    /// over the conversations they take part in.
-    Unread { id: u32, wave: String, count: u64 },
+    /// The blips of the wave that are unread for the signed-in participant:
+    /// how many, and which, by the id of the conversation they are in, over
+    /// the conversations the participant takes part in.
+    Unread {
+        id: u32,
+        wave: String,
+        count: u64,
+        blips: BTreeMap<String, Vec<String>>,
+    },
+    /// The waves the signed-in participant takes part in, the most recently
+    /// changed first.
+    Waves { id: u32, waves: Vec<WaveEntry> },
+    /// The wave that `create-wave` made. Its main conversation is
+    /// `conv+root`, with the creator as its only participant so far.
+    WaveCreated { id: u32, wave: WaveEntry },
     /// The answer to `add-participant`, `remove-participant` and
     /// `set-role`: the wavelet's participants as they now stand, in the
     /// order they were added, and the log position and hash after the
@@ -361,6 +418,9 @@ pub enum FrameKind {
     Snapshot,
     /// Changes to a document.
     Update,
+    /// Where a participant is in a wavelet right now. Passed on and not
+    /// kept.
+    Presence,
     /// A kind this version does not know, with its number.
     Unknown(u8),
 }
@@ -370,6 +430,7 @@ impl FrameKind {
         match self {
             Self::Snapshot => 1,
             Self::Update => 2,
+            Self::Presence => 3,
             Self::Unknown(number) => number,
         }
     }
@@ -378,6 +439,7 @@ impl FrameKind {
         match number {
             1 => Self::Snapshot,
             2 => Self::Update,
+            3 => Self::Presence,
             other => Self::Unknown(other),
         }
     }

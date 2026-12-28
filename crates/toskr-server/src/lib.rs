@@ -10,6 +10,7 @@
 
 mod hub;
 pub mod protocol;
+pub mod web;
 
 use std::sync::Arc;
 
@@ -25,8 +26,8 @@ use toskr_store::{Head, Role, Store};
 pub use crate::hub::Hub;
 use crate::hub::{CaughtUp, ConnId, MembershipChange, Refusal, Updates, WaveletName};
 use crate::protocol::{
-    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
-    Participant, Position, RoleName, ServerMessage, from_hex, to_hex,
+    CatchUp, ClientMessage, ErrorCode, Frame, FrameKind, MAX_MESSAGE_BYTES, MAX_PRESENCE_BYTES,
+    PROTOCOL_VERSION, Participant, Position, RoleName, ServerMessage, WaveEntry, from_hex, to_hex,
 };
 
 /// Serves `store` to clients connecting to `listener` until the task is
@@ -37,7 +38,10 @@ pub async fn serve(listener: TcpListener, store: Store) -> std::io::Result<()> {
 
 /// The server's routes, bound to a hub.
 pub fn router(hub: Hub) -> Router {
-    Router::new().route("/ws", get(upgrade)).with_state(hub)
+    Router::new()
+        .route("/ws", get(upgrade))
+        .with_state(hub)
+        .merge(web::routes())
 }
 
 async fn upgrade(upgrade: WebSocketUpgrade, State(hub): State<Hub>) -> Response {
@@ -189,6 +193,10 @@ impl<'a> About<'a> {
                 "the version is not a document version",
             ),
             Refusal::BadAddress => self.refuse(ErrorCode::BadRequest, "that is not an address"),
+            Refusal::BadTitle => self.refuse(
+                ErrorCode::BadRequest,
+                "a wave needs a title of at most 200 bytes",
+            ),
             Refusal::ReadOnly => self.refuse(
                 ErrorCode::ReadOnly,
                 "you may read this wavelet but not change it",
@@ -249,6 +257,8 @@ impl Session {
             ClientMessage::Authenticate { id, .. }
             | ClientMessage::Open { id, .. }
             | ClientMessage::Unread { id, .. }
+            | ClientMessage::Waves { id }
+            | ClientMessage::CreateWave { id, .. }
             | ClientMessage::AddParticipant { id, .. }
             | ClientMessage::RemoveParticipant { id, .. }
             | ClientMessage::SetRole { id, .. }
@@ -261,9 +271,9 @@ impl Session {
                 address,
                 password,
             } => match self.hub.authenticate(address, password).await {
-                Some(address) => {
+                Some((address, name)) => {
                     self.user = Some(address.clone());
-                    Answer::one(control(&ServerMessage::Authenticated { id, address }))
+                    Answer::one(control(&ServerMessage::Authenticated { id, address, name }))
                 }
                 None => {
                     self.user = None;
@@ -323,7 +333,38 @@ impl Session {
                     return Answer::one(about.refuse(ErrorCode::Unauthenticated, "sign in first"));
                 };
                 Answer::one(match self.hub.unread(user, wave.clone()).await {
-                    Ok(count) => control(&ServerMessage::Unread { id, wave, count }),
+                    Ok(unread) => control(&ServerMessage::Unread {
+                        id,
+                        wave,
+                        count: unread.iter().map(|(_, blips)| blips.len() as u64).sum(),
+                        blips: unread.into_iter().collect(),
+                    }),
+                    Err(refusal) => about.refused(refusal),
+                })
+            }
+            ClientMessage::Waves { id } => {
+                let about = About::request(id);
+                let Some(user) = self.user.clone() else {
+                    return Answer::one(about.refuse(ErrorCode::Unauthenticated, "sign in first"));
+                };
+                Answer::one(match self.hub.waves(user).await {
+                    Ok(waves) => control(&ServerMessage::Waves {
+                        id,
+                        waves: waves.into_iter().map(wave_entry).collect(),
+                    }),
+                    Err(refusal) => about.refused(refusal),
+                })
+            }
+            ClientMessage::CreateWave { id, title } => {
+                let about = About::request(id);
+                let Some(user) = self.user.clone() else {
+                    return Answer::one(about.refuse(ErrorCode::Unauthenticated, "sign in first"));
+                };
+                Answer::one(match self.hub.create_wave(user, title).await {
+                    Ok(wave) => control(&ServerMessage::WaveCreated {
+                        id,
+                        wave: wave_entry(wave),
+                    }),
                     Err(refusal) => about.refused(refusal),
                 })
             }
@@ -423,6 +464,14 @@ impl Session {
             wave,
             wavelet,
             role: opened.role.into(),
+            participants: opened
+                .participants
+                .into_iter()
+                .map(|(address, role)| Participant {
+                    address,
+                    role: role.into(),
+                })
+                .collect(),
             seq: opened.head.seq,
             hash: to_hex(&opened.head.hash),
             catch_up,
@@ -456,6 +505,24 @@ impl Session {
         let Some(user) = self.user.clone() else {
             return Answer::one(about.refuse(ErrorCode::Unauthenticated, "sign in first"));
         };
+        if frame.kind == FrameKind::Presence {
+            if frame.payload.len() > MAX_PRESENCE_BYTES {
+                return Answer::one(about.refuse(ErrorCode::TooLarge, "the presence is too long"));
+            }
+            let name = WaveletName {
+                wave: frame.wave.clone(),
+                wavelet: frame.wavelet.clone(),
+            };
+            // Presence is passed on without an answer; only a refusal is
+            // sent back.
+            return match self.hub.presence(self.conn, name, frame.payload).await {
+                Ok(()) => Answer {
+                    replies: Vec::new(),
+                    close: false,
+                },
+                Err(refusal) => Answer::one(about.refused(refusal)),
+            };
+        }
         if frame.kind != FrameKind::Update {
             // A kind this server does not take, perhaps from a later
             // version of the protocol. It is passed over and the connection
@@ -505,6 +572,15 @@ impl From<Role> for RoleName {
             Role::Full => Self::Full,
             Role::ReadOnly => Self::ReadOnly,
         }
+    }
+}
+
+fn wave_entry(wave: hub::WaveSummary) -> WaveEntry {
+    WaveEntry {
+        wave: wave.id,
+        title: wave.title,
+        updated_at: wave.updated_at,
+        unread: wave.unread,
     }
 }
 

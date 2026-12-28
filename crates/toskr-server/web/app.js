@@ -1,0 +1,866 @@
+// The web client's page: sign-in, the wave list, and one open wave.
+
+import { Editor, draw, selectionIn } from "./editor.js";
+import { Conversation, loadEngine } from "./model.js";
+import { Connection, ServerError, Session } from "./net.js";
+
+const ROOT = "conv+root";
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  connection: null,
+  // Kept in memory only, to sign in again if the connection drops. A
+  // reload of the page asks for them again.
+  credentials: null,
+  user: null,
+  waves: [],
+  open: null,
+  reconnecting: false,
+};
+
+// ---------------------------------------------------------------- helpers
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function button(label, action, title) {
+  const node = el("button", null, label);
+  node.type = "button";
+  if (title) node.title = title;
+  node.addEventListener("click", action);
+  return node;
+}
+
+// Makes `nodes` the children of `container`, in order, touching only what
+// has to move. An element that is taken out of the page and put back loses
+// the focus, so what is already in place is left alone.
+function setChildren(container, nodes) {
+  let at = container.firstChild;
+  for (const node of nodes) {
+    if (node === at) at = at.nextSibling;
+    else container.insertBefore(node, at);
+  }
+  while (at) {
+    const next = at.nextSibling;
+    at.remove();
+    at = next;
+  }
+}
+
+function shortName(address) {
+  if (!address) return "someone";
+  const at = address.indexOf("@");
+  return at > 0 ? address.slice(0, at) : address;
+}
+
+// A colour for a participant, the same everywhere for the same address.
+function colourOf(address) {
+  let hash = 0;
+  for (const unit of address ?? "") hash = (hash * 31 + unit.codePointAt(0)) % 360;
+  return `hsl(${hash} 62% 40%)`;
+}
+
+function status(text, problem = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("problem", problem);
+}
+
+function toBase64(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function fromBase64(text) {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let at = 0; at < binary.length; at += 1) bytes[at] = binary.charCodeAt(at);
+  return bytes;
+}
+
+function waveRoute(wave) {
+  return `#/w/${encodeURIComponent(wave)}`;
+}
+
+function routedWave() {
+  const match = /^#\/w\/(.+)$/.exec(location.hash);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- sign-in
+
+async function connect() {
+  const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+  const connection = new Connection(`${scheme}//${location.host}/ws`);
+  await connection.connect();
+  connection.onUpdate = receiveUpdate;
+  connection.onPresence = receivePresence;
+  connection.onClose = () => {
+    if (state.connection === connection) lostConnection();
+  };
+  return connection;
+}
+
+async function signIn(address, password) {
+  await loadEngine();
+  const connection = await connect();
+  let answer;
+  try {
+    answer = await connection.authenticate(address, password);
+  } catch (error) {
+    connection.onClose = () => {};
+    connection.close();
+    throw error;
+  }
+  state.connection = connection;
+  state.credentials = { address, password };
+  state.user = { address: answer.address, name: answer.name };
+  $("who").textContent = `${answer.name} (${answer.address})`;
+  $("sign-out").hidden = false;
+  $("sign-in").hidden = true;
+  $("app").hidden = false;
+  status("");
+  await refreshWaves();
+  await route();
+}
+
+function signOut() {
+  const connection = state.connection;
+  state.connection = null;
+  state.credentials = null;
+  state.user = null;
+  state.open = null;
+  state.waves = [];
+  if (connection) {
+    connection.onClose = () => {};
+    connection.close();
+  }
+  $("who").textContent = "";
+  $("sign-out").hidden = true;
+  $("app").hidden = true;
+  $("sign-in").hidden = false;
+  $("password").value = "";
+  $("conversation").replaceChildren();
+  status("");
+}
+
+async function lostConnection() {
+  if (state.reconnecting || !state.credentials) return;
+  state.reconnecting = true;
+  let wait = 500;
+  while (state.credentials) {
+    status("The connection was lost. Trying again…", true);
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    wait = Math.min(wait * 2, 8000);
+    if (!state.credentials) break;
+    try {
+      const connection = await connect();
+      await connection.authenticate(state.credentials.address, state.credentials.password);
+      state.connection = connection;
+      status("");
+      const open = state.open;
+      if (open) await openWave(open.wave, open);
+      await refreshWaves();
+      break;
+    } catch (error) {
+      if (error instanceof ServerError && error.code === "bad-credentials") {
+        signOut();
+        $("sign-in-problem").textContent = "Please sign in again.";
+        break;
+      }
+    }
+  }
+  state.reconnecting = false;
+}
+
+// -------------------------------------------------------------- wave list
+
+let refreshTimer = null;
+
+function refreshWavesSoon() {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => refreshWaves().catch(() => {}), 400);
+}
+
+async function refreshWaves() {
+  if (!state.connection) return;
+  state.waves = await state.connection.waves();
+  drawWaves();
+}
+
+function drawWaves() {
+  const current = state.open?.wave ?? null;
+  const items = state.waves.map((wave) => {
+    const item = el("li", wave.unread > 0 ? "has-unread" : null);
+    const link = el("a");
+    link.href = waveRoute(wave.wave);
+    if (wave.wave === current) link.setAttribute("aria-current", "page");
+    link.append(el("span", "title", wave.title));
+    if (wave.unread > 0) {
+      const count = el("span", "count", String(wave.unread));
+      count.title = `${wave.unread} unread`;
+      link.append(count);
+    }
+    item.append(link);
+    return item;
+  });
+  $("wave-list").replaceChildren(...items);
+  $("no-waves").hidden = state.waves.length > 0;
+  if (state.open) {
+    const known = state.waves.find((wave) => wave.wave === state.open.wave);
+    if (known) $("wave-title").textContent = known.title;
+  }
+}
+
+// --------------------------------------------------------------- one wave
+
+async function route() {
+  const wave = routedWave();
+  if (!state.connection) return;
+  if (!wave) {
+    leaveWave();
+    return;
+  }
+  if (state.open?.wave === wave) return;
+  await openWave(wave, null);
+}
+
+function leaveWave() {
+  if (state.open && state.connection) {
+    state.connection.presence(state.open.wave, ROOT, null);
+  }
+  state.open = null;
+  $("open-wave").hidden = true;
+  $("no-wave").hidden = false;
+  $("conversation").replaceChildren();
+  drawWaves();
+}
+
+// Opens a wave: its main conversation, and this participant's own wavelet
+// in it, where what they have read is kept. `previous` is the wave as it
+// was open before a reconnection, whose replicas are caught up instead of
+// fetched again.
+async function openWave(wave, previous) {
+  const connection = state.connection;
+  $("wave-problem").textContent = "";
+  let root;
+  let own;
+  let unread;
+  try {
+    const make = () => new Conversation();
+    const me = state.user.address;
+    root = await Session.open(connection, wave, ROOT, make, me, previous?.root.conversation);
+    own = await Session.open(connection, wave, `user+${me}`, make, me, previous?.own.conversation);
+    unread = await connection.unread(wave);
+  } catch (error) {
+    if (state.connection !== connection) return;
+    state.open = null;
+    $("open-wave").hidden = true;
+    $("no-wave").hidden = false;
+    $("no-wave").textContent =
+      error instanceof ServerError && error.code === "forbidden"
+        ? "There is no such wave, or you are not a participant of it."
+        : `This wave could not be opened: ${error.message}`;
+    return;
+  }
+  if (state.connection !== connection) return;
+  state.open = {
+    wave,
+    root,
+    own,
+    unread: new Set(unread.blips[ROOT] ?? []),
+    // Other connections' positions: connection number to
+    // { address, blip, at }.
+    presence: new Map(),
+    // Blip id to { element, text, editor, since }.
+    blips: new Map(),
+    replying: null,
+  };
+  $("no-wave").hidden = true;
+  $("open-wave").hidden = false;
+  const known = state.waves.find((entry) => entry.wave === wave);
+  $("wave-title").textContent = known ? known.title : wave;
+  $("conversation").replaceChildren();
+  drawParticipants();
+  drawConversation();
+  drawWaves();
+  // Anything written while the connection was down goes out now.
+  pushRoot();
+  own.push().catch(() => {});
+}
+
+function canWrite() {
+  return state.open?.root.role === "full";
+}
+
+function drawParticipants() {
+  const open = state.open;
+  const writable = canWrite();
+  $("read-only").hidden = writable;
+  $("add-participant").hidden = !writable;
+  $("add-blip").hidden = !writable;
+  const items = open.root.participants.map((participant) => {
+    const item = el("li");
+    item.style.setProperty("--who", colourOf(participant.address));
+    item.append(el("span", "name", participant.address));
+    if (participant.role === "read-only") item.append(el("span", "role", "read-only"));
+    if (writable) {
+      const other = participant.role === "full" ? "read-only" : "full";
+      item.append(
+        button(other === "full" ? "allow edits" : "make read-only", () =>
+          changeParticipants((connection) =>
+            connection.setRole(open.wave, ROOT, participant.address, other),
+          ),
+        ),
+        button("remove", () =>
+          changeParticipants((connection) =>
+            connection.removeParticipant(open.wave, ROOT, participant.address),
+          ),
+        ),
+      );
+    }
+    return item;
+  });
+  $("participants").replaceChildren(...items);
+}
+
+async function changeParticipants(change) {
+  const open = state.open;
+  $("wave-problem").textContent = "";
+  try {
+    const answer = await change(state.connection);
+    if (state.open !== open) return;
+    open.root.participants = answer.participants;
+    open.root.seq = Math.max(open.root.seq, answer.seq);
+    const mine = answer.participants.find((entry) => entry.address === state.user.address);
+    if (!mine) {
+      // This participant removed themselves.
+      location.hash = "#/";
+      await refreshWaves();
+      return;
+    }
+    open.root.role = mine.role;
+    drawParticipants();
+    drawConversation();
+  } catch (error) {
+    $("wave-problem").textContent = error.message;
+  }
+}
+
+// Sends what has changed in the open conversation. If the server refuses
+// it, the replica here holds something the server does not, so the wave is
+// fetched again.
+function pushRoot() {
+  const open = state.open;
+  if (!open) return;
+  open.root.push().then(
+    () => {},
+    (error) => {
+      if (state.open !== open) return;
+      if (error instanceof ServerError) {
+        $("wave-problem").textContent = `Your change was not accepted: ${error.message}`;
+        openWave(open.wave, null);
+      }
+    },
+  );
+}
+
+function receiveUpdate(update) {
+  const open = state.open;
+  if (!open || update.wave !== open.wave) return;
+  if (update.wavelet === open.own.wavelet) {
+    try {
+      open.own.receive(update);
+    } catch {
+      // Another device's read positions could not be applied; they are
+      // fetched whole when the wave is next opened.
+    }
+    return;
+  }
+  if (update.wavelet !== ROOT) return;
+  let touched;
+  try {
+    touched = open.root.receive(update);
+  } catch {
+    // The update builds on something this replica lacks: catch up.
+    openWave(open.wave, open);
+    return;
+  }
+  // What someone else changed is unread until it has been seen.
+  for (const blip of touched) {
+    if (!open.root.conversation.isBlip(blip)) continue;
+    open.unread.add(blip);
+    const shown = open.blips.get(blip);
+    if (shown) shown.changed = Date.now();
+  }
+  drawConversation(new Set(touched));
+  refreshWavesSoon();
+  learnAuthors();
+}
+
+let learning = false;
+
+// A blip made under a writer id this replica has not been told the owner
+// of shows no author. The server says who owns every writer when a wavelet
+// is opened, so it is asked again, once, when such a blip turns up.
+async function learnAuthors() {
+  const open = state.open;
+  if (!open || learning) return;
+  const conversation = open.root.conversation;
+  const unknown = conversation.allBlips().some((id) => conversation.blip(id)?.author === null);
+  if (!unknown) return;
+  learning = true;
+  try {
+    await open.root.refresh();
+    if (state.open === open) {
+      drawParticipants();
+      drawConversation(new Set());
+    }
+  } catch {
+    // Asked again the next time something arrives.
+  } finally {
+    learning = false;
+  }
+}
+
+// ----------------------------------------------------------- conversation
+
+// Draws the open conversation, keeping the elements of blips that are
+// already shown so that typing is not interrupted. `changed` names the
+// blips whose text has to be drawn again.
+function drawConversation(changed = null) {
+  const open = state.open;
+  if (!open) return;
+  const conversation = open.root.conversation;
+  const seen = new Set();
+  const drawThread = (container, thread) => {
+    const elements = [];
+    for (const blip of conversation.blipsIn(thread)) {
+      let element;
+      try {
+        element = drawBlip(blip, changed, seen, drawThread);
+      } catch {
+        // Whatever is wrong with this blip, the rest is still shown.
+        element = el("p", "blip deleted", "This message could not be shown.");
+      }
+      elements.push(element);
+    }
+    const tail = [...container.children].filter((child) => child.dataset.tail);
+    setChildren(container, [...elements, ...tail]);
+  };
+  drawThread($("conversation"), null);
+  for (const [id, shown] of open.blips) {
+    if (!seen.has(id)) {
+      observer.unobserve(shown.main);
+      open.blips.delete(id);
+      open.unread.delete(id);
+    }
+  }
+}
+
+function drawBlip(blip, changed, seen, drawThread) {
+  const open = state.open;
+  const conversation = open.root.conversation;
+  seen.add(blip.id);
+  let shown = open.blips.get(blip.id);
+  const editable = canWrite() && !blip.deleted;
+  if (!shown || shown.editable !== editable || shown.deleted !== blip.deleted) {
+    if (shown) observer.unobserve(shown.main);
+    shown = makeBlip(blip, editable);
+    open.blips.set(blip.id, shown);
+    observer.observe(shown.main);
+  } else if (!changed || changed.has(blip.id)) {
+    shown.redraw();
+  }
+  const element = shown.element;
+  element.style.setProperty("--who", colourOf(blip.author));
+  element.classList.toggle("unread", open.unread.has(blip.id));
+  shown.unreadMark.hidden = !open.unread.has(blip.id);
+  shown.author.textContent = shortName(blip.author);
+  shown.author.title = blip.author ?? "The author is not known yet";
+  const here = [...open.presence.values()].filter((other) => other.blip === blip.id);
+  shown.here.replaceChildren(
+    ...[...new Set(here.map((other) => other.address))].map((address) => {
+      const chip = el("span", "here", `${shortName(address)} is here`);
+      chip.style.setProperty("--who", colourOf(address));
+      return chip;
+    }),
+  );
+  // Its threads, each with a place to continue it.
+  const threads = conversation.threads(blip.id).map((thread) => {
+    let container = shown.threads.get(thread.id);
+    if (!container) {
+      container = el("div", "thread");
+      container.dataset.thread = thread.id;
+      if (canWrite()) container.append(continueBox(thread.id));
+      shown.threads.set(thread.id, container);
+    }
+    drawThread(container, thread.id);
+    return container;
+  });
+  for (const id of shown.threads.keys()) {
+    if (!threads.some((container) => container.dataset.thread === id)) shown.threads.delete(id);
+  }
+  setChildren(shown.below, threads);
+  return element;
+}
+
+// Builds the element for one blip.
+function makeBlip(blip, editable) {
+  const open = state.open;
+  const conversation = open.root.conversation;
+  const element = el("article", blip.deleted ? "blip deleted" : "blip");
+  element.dataset.blip = blip.id;
+  // The message itself, apart from the threads that hang from it.
+  const main = el("div", "blip-main");
+  main.dataset.blip = blip.id;
+  const head = el("div", "blip-head");
+  const author = el("span", "author");
+  const time = el("span", "time");
+  if (blip.createdAt > 0) time.textContent = new Date(blip.createdAt * 1000).toLocaleString();
+  const unreadMark = el("span", "new", "unread");
+  const here = el("span", "here-list");
+  head.append(author, time, unreadMark, here);
+  const text = el("div", "blip-text");
+  const tools = el("div", "blip-tools");
+  const below = el("div", "below");
+  const shown = {
+    element,
+    main,
+    text,
+    author,
+    unreadMark,
+    here,
+    below,
+    threads: new Map(),
+    editor: null,
+    editable,
+    deleted: blip.deleted,
+    since: null,
+    changed: null,
+    redraw: () => {},
+  };
+  const marks = () => {
+    const carets = [];
+    for (const other of open.presence.values()) {
+      if (other.blip !== blip.id || !other.at) continue;
+      const offset = conversation.offsetOfCursor(blip.id, other.at);
+      if (offset !== null) {
+        carets.push({ offset, label: shortName(other.address), color: colourOf(other.address) });
+      }
+    }
+    const anchors = conversation
+      .threads(blip.id)
+      .map((thread) => thread.anchor)
+      .filter((anchor) => anchor !== null);
+    return { carets, anchors };
+  };
+  if (blip.deleted) {
+    text.textContent = "This message was deleted.";
+  } else if (editable && conversation.textOf(blip.id)) {
+    const editor = new Editor(text, conversation, blip.id, { changed: pushRoot });
+    shown.editor = editor;
+    shown.redraw = () => {
+      Object.assign(editor, marks());
+      editor.redraw();
+    };
+    shown.redraw();
+    tools.append(
+      button("B", () => act(editor, () => editor.toggle("bold")), "Bold (Ctrl+B)"),
+      button("I", () => act(editor, () => editor.toggle("italic")), "Italic (Ctrl+I)"),
+      button("Link", () => act(editor, () => linkSelection(editor)), "Make the selection a link"),
+      button("Reply", () => replyBox(shown, blip.id, null)),
+      button(
+        "Reply here",
+        () => {
+          const selection = selectionIn(text);
+          replyBox(shown, blip.id, selection ? selection.focus : 0);
+        },
+        "Reply at the place the cursor is in this message",
+      ),
+      button("Delete", () => {
+        conversation.deleteBlip(blip.id);
+        conversation.doc.commit();
+        drawConversation();
+        pushRoot();
+      }),
+    );
+  } else {
+    // Read-only, or a blip whose text is missing: shown as it is.
+    shown.redraw = () => {
+      const now = conversation.blip(blip.id);
+      const { carets, anchors } = marks();
+      draw(text, now ? now.spans : [], carets, anchors);
+    };
+    shown.redraw();
+  }
+  main.append(head, text, tools);
+  element.append(main, below);
+  return shown;
+}
+
+// Runs a formatting action on an editor whose selection the click on the
+// button did not take away.
+function act(editor, action) {
+  action();
+  editor.element.focus();
+}
+
+function linkSelection(editor) {
+  const selection = selectionIn(editor.element);
+  if (!selection || selection.end === selection.start) return;
+  if (editor.has("link", selection.start, selection.end)) {
+    editor.toggle("link");
+    return;
+  }
+  const address = window.prompt("Link to which address?", "https://");
+  if (address && /^(https?:|mailto:)/i.test(address.trim())) {
+    editor.element.focus();
+    editor.conversation.formatBlip(
+      editor.blip,
+      selection.start,
+      selection.end,
+      "link",
+      address.trim(),
+    );
+    editor.conversation.doc.commit();
+    editor.redraw({ anchor: selection.anchor, focus: selection.focus });
+    pushRoot();
+  }
+}
+
+// A small form under a blip for writing a reply. `position` is where in
+// the blip's text an inline reply is anchored, or null for a reply that
+// follows the blip.
+function replyBox(shown, blip, position) {
+  shown.element.querySelector(":scope > .reply-box")?.remove();
+  const form = el("form", "reply-box");
+  const input = el("textarea");
+  input.rows = 2;
+  input.placeholder = position === null ? "Your reply" : "Your reply at this place";
+  input.setAttribute("aria-label", "Your reply");
+  const send = el("button", null, "Reply");
+  send.type = "submit";
+  form.append(input, send, button("Cancel", () => form.remove()));
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const text = input.value.trim();
+    if (!text) return;
+    const conversation = state.open.root.conversation;
+    try {
+      if (position === null) conversation.reply(blip, text);
+      else conversation.replyInline(blip, position, text);
+      conversation.doc.commit();
+    } catch (error) {
+      $("wave-problem").textContent = error.message;
+      return;
+    }
+    form.remove();
+    drawConversation(new Set([blip]));
+    pushRoot();
+  });
+  shown.element.insertBefore(form, shown.below);
+  input.focus();
+}
+
+// The form at the end of a thread for adding a blip to it.
+function continueBox(thread) {
+  const form = el("form", "reply-box");
+  form.dataset.tail = "1";
+  const input = el("textarea");
+  input.rows = 1;
+  input.placeholder = "Continue this thread";
+  input.setAttribute("aria-label", "Continue this thread");
+  const send = el("button", null, "Add");
+  send.type = "submit";
+  form.append(input, send);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const text = input.value.trim();
+    if (!text) return;
+    const conversation = state.open.root.conversation;
+    try {
+      conversation.continueThread(thread, text);
+      conversation.doc.commit();
+    } catch (error) {
+      $("wave-problem").textContent = error.message;
+      return;
+    }
+    input.value = "";
+    drawConversation();
+    pushRoot();
+  });
+  return form;
+}
+
+// --------------------------------------------------------------- presence
+
+let presenceTimer = null;
+let lastPresence = "";
+
+// Tells the others where this user's cursor is, a moment after it moves.
+function selectionMoved() {
+  const open = state.open;
+  if (!open) return;
+  for (const shown of open.blips.values()) {
+    if (shown.editor && document.activeElement === shown.text) shown.editor.remember();
+  }
+  clearTimeout(presenceTimer);
+  presenceTimer = setTimeout(sendPresence, 120);
+}
+
+function sendPresence() {
+  const open = state.open;
+  if (!open || !state.connection) return;
+  let now = null;
+  for (const [id, shown] of open.blips) {
+    if (!shown.editor || document.activeElement !== shown.text) continue;
+    const selection = selectionIn(shown.text);
+    if (!selection) continue;
+    const at = open.root.conversation.cursorAt(id, selection.focus);
+    now = { blip: id, at: at ? toBase64(at) : null };
+  }
+  const encoded = JSON.stringify(now);
+  if (encoded === lastPresence) return;
+  lastPresence = encoded;
+  state.connection.presence(open.wave, ROOT, now ?? { blip: null, at: null });
+}
+
+function receivePresence(presence) {
+  const open = state.open;
+  if (!open || presence.wave !== open.wave || presence.wavelet !== ROOT) return;
+  const before = open.presence.get(presence.conn);
+  let now = null;
+  if (presence.payload.length > 0) {
+    try {
+      const said = JSON.parse(new TextDecoder().decode(presence.payload));
+      if (typeof said.blip === "string") {
+        now = {
+          address: presence.address,
+          blip: said.blip,
+          at: typeof said.at === "string" ? fromBase64(said.at) : null,
+        };
+      }
+    } catch {
+      now = null;
+    }
+  }
+  if (now) open.presence.set(presence.conn, now);
+  else open.presence.delete(presence.conn);
+  const changed = new Set([before?.blip, now?.blip].filter(Boolean));
+  if (changed.size > 0) drawConversation(changed);
+}
+
+// ------------------------------------------------------------------- read
+
+// A blip is read once it has been on screen, with the page in front, for
+// a second.
+const observer = new IntersectionObserver(
+  (entries) => {
+    const open = state.open;
+    if (!open) return;
+    for (const entry of entries) {
+      const shown = open.blips.get(entry.target.dataset.blip);
+      if (!shown) continue;
+      shown.since = entry.isIntersecting ? (shown.since ?? Date.now()) : null;
+    }
+  },
+  { threshold: 0.5 },
+);
+
+function markRead() {
+  const open = state.open;
+  if (!open || document.visibilityState !== "visible" || !document.hasFocus()) return;
+  let marked = false;
+  for (const [id, shown] of open.blips) {
+    // On screen for a second, and a second since it last changed.
+    const settled = Math.max(shown.since ?? Infinity, shown.changed ?? 0);
+    if (!open.unread.has(id) || Date.now() - settled < 1000) continue;
+    // Read as the conversation stood at the last position this replica
+    // has seen.
+    open.own.conversation.markBlipRead(ROOT, id, open.root.seq);
+    open.unread.delete(id);
+    shown.element.classList.remove("unread");
+    shown.unreadMark.hidden = true;
+    marked = true;
+  }
+  if (marked) {
+    open.own.conversation.doc.commit();
+    open.own.push().then(refreshWavesSoon, () => {});
+  }
+}
+
+// ------------------------------------------------------------------ start
+
+$("sign-in-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("sign-in-problem").textContent = "";
+  try {
+    await signIn($("address").value.trim(), $("password").value);
+  } catch (error) {
+    $("sign-in-problem").textContent =
+      error instanceof ServerError && error.code === "bad-credentials"
+        ? "The address or password is wrong."
+        : error.message;
+  }
+});
+
+$("sign-out").addEventListener("click", signOut);
+
+$("new-wave").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const title = $("new-wave-title").value.trim();
+  if (!title) return;
+  try {
+    const wave = await state.connection.createWave(title);
+    $("new-wave-title").value = "";
+    await refreshWaves();
+    location.hash = waveRoute(wave.wave);
+  } catch (error) {
+    status(error.message, true);
+  }
+});
+
+$("add-participant").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const address = $("participant-address").value.trim();
+  const role = $("participant-read-only").checked ? "read-only" : "full";
+  if (!address || !state.open) return;
+  const wave = state.open.wave;
+  changeParticipants((connection) => connection.addParticipant(wave, ROOT, address, role)).then(
+    () => {
+      $("participant-address").value = "";
+    },
+  );
+});
+
+$("add-blip").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = $("add-blip-text").value.trim();
+  if (!text || !state.open) return;
+  const conversation = state.open.root.conversation;
+  conversation.addBlip(text);
+  conversation.doc.commit();
+  $("add-blip-text").value = "";
+  drawConversation();
+  pushRoot();
+});
+
+window.addEventListener("hashchange", () => route().catch(() => {}));
+document.addEventListener("selectionchange", selectionMoved);
+setInterval(markRead, 500);
+setInterval(() => refreshWaves().catch(() => {}), 15000);
+
+$("sign-in").hidden = false;
+$("address").focus();
+// Tells anything driving the page that it is ready to be used.
+document.documentElement.dataset.ready = "1";

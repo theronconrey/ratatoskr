@@ -10,3 +10,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tokio = { workspace = true }
+toskr-server = { path = "../toskr-server" }
+toskr-store = { path = "../toskr-store" }

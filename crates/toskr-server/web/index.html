@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Ratatoskr</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/assets/app.css">
+    <script type="module" src="/assets/app.js"></script>
+  </head>
+  <body>
+    <header class="bar">
+      <a class="brand" href="#/">Ratatoskr</a>
+      <span class="status" id="status" role="status" aria-live="polite"></span>
+      <span class="who" id="who"></span>
+      <button type="button" id="sign-out" hidden>Sign out</button>
+    </header>
+
+    <main id="sign-in" class="sign-in" hidden>
+      <form id="sign-in-form" autocomplete="on">
+        <h1>Sign in</h1>
+        <label>Address
+          <input id="address" name="username" type="email" autocomplete="username" required
+                 placeholder="you@example.org">
+        </label>
+        <label>Password
+          <input id="password" name="password" type="password" autocomplete="current-password"
+                 required>
+        </label>
+        <p class="problem" id="sign-in-problem" role="alert"></p>
+        <button type="submit">Sign in</button>
+      </form>
+    </main>
+
+    <div id="app" class="app" hidden>
+      <nav class="waves" aria-label="Waves">
+        <form id="new-wave" class="new-wave">
+          <input id="new-wave-title" type="text" maxlength="120" placeholder="Title of a new wave"
+                 aria-label="Title of a new wave" required>
+          <button type="submit">New wave</button>
+        </form>
+        <ul id="wave-list" class="wave-list"></ul>
+        <p class="empty" id="no-waves" hidden>No waves yet. Start one above.</p>
+      </nav>
+
+      <section id="wave" class="wave" aria-live="off">
+        <p class="empty" id="no-wave">Choose a wave on the left, or start a new one.</p>
+        <div id="open-wave" hidden>
+          <header class="wave-head">
+            <h1 id="wave-title"></h1>
+            <p class="notice" id="read-only" hidden>You can read this wave but not change it.</p>
+            <ul id="participants" class="participants" aria-label="Participants"></ul>
+            <form id="add-participant" class="add-participant">
+              <input id="participant-address" type="email" placeholder="Add someone: name@example.org"
+                     aria-label="Address of someone to add" required>
+              <label class="check"><input id="participant-read-only" type="checkbox"> read-only</label>
+              <button type="submit">Add</button>
+            </form>
+            <p class="problem" id="wave-problem" role="alert"></p>
+          </header>
+          <div id="conversation" class="conversation"></div>
+          <form id="add-blip" class="add-blip">
+            <textarea id="add-blip-text" rows="2" placeholder="Add a message to this wave"
+                      aria-label="A new message"></textarea>
+            <button type="submit">Add message</button>
+          </form>
+        </div>
+      </section>
+    </div>
+  </body>
+</html>

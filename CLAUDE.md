@@ -4,8 +4,8 @@
 
 A collaboration and mail server in Rust: Google Wave's features, built with the
 simple agent framework and easy interface of Novell's Hula mail server,
-targeting Fedora Server 45. The binary is `toskr`. The project is at milestone
-zero: the workspace and process exist; the server does not yet.
+targeting Fedora Server 45. The binary is `toskr`. The project is in milestone
+one: `python3 scripts/gate.py status` says which goals are done.
 
 ## Roadmap and gates (read first)
 

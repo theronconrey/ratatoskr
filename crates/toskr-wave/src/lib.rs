@@ -4021,13 +4021,17 @@ mod tests {
         bob.format_blip(blip, 0, 5, &Format::Bold(true)).unwrap();
         bob.format_blip(blip, 14, 5, &Format::Link(None)).unwrap();
         bob.format_blip(blip, 6, 7, &Format::Italic(false)).unwrap();
-        wave.edit_blip(blip, ADA, 0, 0, "Oh. ").unwrap();
+        // (Ada types inside the stretch Bob is formatting. Text typed at
+        // the very edge of a mark at the same moment the mark is made
+        // lands inside or outside it by the writers' ids, which is the
+        // same on every replica but not from one run of this test to the
+        // next.)
+        wave.edit_blip(blip, ADA, 2, 0, "y").unwrap();
         let update = bob.take_update().unwrap().unwrap();
         wave.apply_update(BOB, &update).unwrap().unwrap();
         bob.import(&wave.export_snapshot().unwrap()).unwrap();
         let merged = [
-            run("Oh. ", false, false, None),
-            run("Hello", true, true, None),
+            run("Heyllo", true, true, None),
             run(" ", false, true, None),
             run("bravest", true, false, None),
             run(" world!", false, false, None),

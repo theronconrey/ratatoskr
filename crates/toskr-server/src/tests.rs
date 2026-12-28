@@ -116,6 +116,9 @@ struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     /// The id the last request was sent under.
     last_id: u32,
+    /// Whether presence frames are handed to the test. They are passed
+    /// over otherwise, since any connection closing sends one.
+    keep_presence: bool,
 }
 
 impl Client {
@@ -124,7 +127,11 @@ impl Client {
         let (socket, _) = connect_async(format!("ws://{}/ws", server.address))
             .await
             .unwrap();
-        Self { socket, last_id: 0 }
+        Self {
+            socket,
+            last_id: 0,
+            keep_presence: false,
+        }
     }
 
     /// Connects and says hello.
@@ -150,12 +157,13 @@ impl Client {
     async fn signed_in(server: &TestServer, address: &str) -> Self {
         let mut client = Self::connect(server).await;
         let answer = client.authenticate(address, PASSWORD).await;
-        assert_eq!(
-            answer,
-            ServerMessage::Authenticated {
-                id: client.last_id,
-                address: address.to_owned()
-            }
+        assert!(
+            matches!(
+                &answer,
+                ServerMessage::Authenticated { id, address: signed_in, .. }
+                    if *id == client.last_id && signed_in == address
+            ),
+            "{answer:?}"
         );
         client
     }
@@ -216,6 +224,33 @@ impl Client {
         }
     }
 
+    /// The ids of the blips of a wave's main conversation that are unread
+    /// for this client's user.
+    async fn unread_blips(&mut self, wave: &str) -> Vec<String> {
+        match self.request_unread(wave).await {
+            ServerMessage::Unread { mut blips, .. } => {
+                blips.remove(ROOT_WAVELET).unwrap_or_default()
+            }
+            other => panic!("expected the unread blips, got {other:?}"),
+        }
+    }
+
+    /// The wave list for this client's user, as titles and unread counts.
+    async fn waves(&mut self) -> Vec<(String, u64)> {
+        let id = self.next_id();
+        self.send(&ClientMessage::Waves { id }).await;
+        match self.next_answer().await {
+            ServerMessage::Waves {
+                id: answered,
+                waves,
+            } if answered == id => waves
+                .into_iter()
+                .map(|wave| (wave.title, wave.unread))
+                .collect(),
+            other => panic!("expected the wave list, got {other:?}"),
+        }
+    }
+
     /// Asks to add a participant to the wave's main conversation.
     async fn add_participant(
         &mut self,
@@ -265,7 +300,17 @@ impl Client {
     /// The number of unread blips the server reports for a wave.
     async fn unread(&mut self, wave: &str) -> u64 {
         match self.request_unread(wave).await {
-            ServerMessage::Unread { id, wave: w, count } if id == self.last_id && w == wave => {
+            ServerMessage::Unread {
+                id,
+                wave: w,
+                count,
+                blips,
+            } if id == self.last_id && w == wave => {
+                // The count is the number of blips listed.
+                assert_eq!(
+                    count,
+                    blips.values().map(|ids| ids.len() as u64).sum::<u64>()
+                );
                 count
             }
             other => panic!("expected an unread count, got {other:?}"),
@@ -298,7 +343,10 @@ impl Client {
                     return Incoming::Control(serde_json::from_str(text.as_str()).unwrap());
                 }
                 WsMessage::Binary(bytes) => {
-                    return Incoming::Frame(Frame::decode(&bytes).unwrap());
+                    let frame = Frame::decode(&bytes).unwrap();
+                    if frame.kind != FrameKind::Presence || self.keep_presence {
+                        return Incoming::Frame(frame);
+                    }
                 }
                 _ => {}
             }
@@ -1385,7 +1433,7 @@ async fn frame_wavelet_id_is_carried_and_unknown_kinds_are_skipped() {
 
     // A frame of a kind from some later version: refused under its own id,
     // naming its wavelet, and the connection carries on.
-    for kind in [0, 3, 200] {
+    for kind in [0, 9, 200] {
         ada.send_frame(&Frame {
             kind: FrameKind::Unknown(kind),
             id: 600 + u32::from(kind),
@@ -2012,4 +2060,576 @@ async fn removed_participant_loses_access_at_once() {
     ada_doc.edit_blip(server.blip, 0, 0, "Alone: ").unwrap();
     ada.submit(&server.wave, &mut ada_doc).await.unwrap();
     eve.expect_silence().await;
+}
+
+/// Fetches a path from the server over plain HTTP and returns the status,
+/// the headers as sent, and the body.
+async fn http_get(server: &TestServer, path: &str) -> (u16, String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = TcpStream::connect(server.address).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(PATIENCE, stream.read_to_end(&mut response))
+        .await
+        .expect("the server did not answer in time")
+        .unwrap();
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("no end of headers");
+    let head = String::from_utf8(response[..split].to_vec()).unwrap();
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .expect("no status");
+    (status, head.to_lowercase(), response[split + 4..].to_vec())
+}
+
+/// Every file under a directory, as paths relative to it with `/` between
+/// the parts.
+fn files_under(root: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let relative = path.strip_prefix(root).unwrap();
+                let parts: Vec<_> = relative
+                    .components()
+                    .map(|part| part.as_os_str().to_str().unwrap())
+                    .collect();
+                found.push(parts.join("/"));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn web_assets_are_embedded_and_served_from_the_binary() {
+    use crate::web::{ASSETS, asset};
+    let server = TestServer::start().await;
+
+    // The page is at the root, and is the embedded file.
+    let (status, head, body) = http_get(&server, "/").await;
+    assert_eq!(status, 200);
+    assert!(
+        head.contains("content-type: text/html; charset=utf-8"),
+        "{head}"
+    );
+    assert_eq!(body, asset("index.html").unwrap().bytes);
+    // It may load only its own files and reach only its own server.
+    assert!(
+        head.contains("content-security-policy: default-src 'self'"),
+        "{head}"
+    );
+    assert!(head.contains("x-content-type-options: nosniff"), "{head}");
+    assert!(head.contains("cache-control: no-cache"), "{head}");
+
+    // Every embedded file is served as it was compiled in, with its type.
+    assert!(ASSETS.len() >= 10);
+    for file in ASSETS {
+        let (status, head, body) = http_get(&server, &format!("/assets/{}", file.path)).await;
+        assert_eq!(status, 200, "{}", file.path);
+        assert!(
+            head.contains(&format!("content-type: {}", file.content_type)),
+            "{}: {head}",
+            file.path
+        );
+        assert_eq!(body.len(), file.bytes.len(), "{}", file.path);
+        assert!(
+            body == file.bytes,
+            "{} is not served as embedded",
+            file.path
+        );
+        assert!(!file.bytes.is_empty(), "{} is empty", file.path);
+    }
+    let engine = asset("vendor/loro/loro_wasm_bg.wasm").unwrap();
+    assert_eq!(engine.content_type, "application/wasm");
+    assert_eq!(&engine.bytes[..4], b"\0asm");
+
+    // Nothing the page needs is anywhere else: every file it names, and
+    // every file those import, is embedded.
+    let page = std::str::from_utf8(asset("index.html").unwrap().bytes).unwrap();
+    let mut named: Vec<String> = page
+        .split('"')
+        .filter_map(|part| part.strip_prefix("/assets/"))
+        .map(str::to_owned)
+        .collect();
+    assert!(named.contains(&"app.js".to_owned()) && named.contains(&"app.css".to_owned()));
+    assert!(
+        !page.contains("http://") && !page.contains("https://"),
+        "the page names another site"
+    );
+    let mut checked = 0;
+    while let Some(path) = named.pop() {
+        let file = asset(&path).unwrap_or_else(|| panic!("{path} is named but not embedded"));
+        checked += 1;
+        if !path.ends_with(".js") {
+            continue;
+        }
+        let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+        let source = std::str::from_utf8(file.bytes).unwrap();
+        for line in source.lines().filter(|line| line.contains(" from ")) {
+            let Some(import) = line
+                .rsplit(" from ")
+                .next()
+                .and_then(|rest| rest.split(['"', '\'']).nth(1))
+                .and_then(|import| import.strip_prefix("./"))
+            else {
+                continue;
+            };
+            let imported = if directory.is_empty() {
+                import.to_owned()
+            } else {
+                format!("{directory}/{import}")
+            };
+            assert!(
+                asset(&imported).is_some(),
+                "{path} imports {imported}, which is not embedded"
+            );
+        }
+    }
+    assert!(checked >= 2);
+
+    // Every file of the client in the source tree is embedded, so none can
+    // be forgotten; and the vendored engine is what its checksums say.
+    let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+    let notes = ["vendor/loro/README.md", "vendor/loro/SHA256SUMS"];
+    for path in files_under(&web) {
+        if notes.contains(&path.as_str()) {
+            continue;
+        }
+        assert!(asset(&path).is_some(), "{path} is in web/ but not embedded");
+    }
+    let sums = std::fs::read_to_string(web.join("vendor/loro/SHA256SUMS")).unwrap();
+    let mut verified = 0;
+    for line in sums.lines() {
+        let (sum, name) = line.split_once("  ").unwrap();
+        let file = asset(&format!("vendor/loro/{name}")).unwrap();
+        assert_eq!(
+            to_hex(&toskr_store::content_hash(file.bytes)),
+            sum,
+            "{name}"
+        );
+        verified += 1;
+    }
+    assert_eq!(verified, 10);
+
+    // Nothing else is served: no other path, and no way out of the list.
+    for path in [
+        "/assets/nothing.js",
+        "/assets/",
+        "/assets/../Cargo.toml",
+        "/assets/vendor/loro/README.md",
+        "/assets/%2e%2e/Cargo.toml",
+        "/index.html",
+        "/web/app.js",
+    ] {
+        let (status, _, body) = http_get(&server, path).await;
+        assert_eq!(status, 404, "{path}");
+        assert!(body.len() < 100, "{path}");
+    }
+    // The live protocol is still there beside it.
+    let mut ada = Client::signed_in(&server, ADA).await;
+    ada.open(&server.wave).await;
+}
+
+#[tokio::test]
+async fn unread_state_follows_changes_and_reading_in_the_wave_list() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut eve = Client::signed_in(&server, EVE).await;
+    let blip = server.blip.to_string();
+    let list = |unread| vec![("Trip plan".to_owned(), unread)];
+
+    // Eve joins. The one blip, Ada's, is unread for Bob and for Eve, and
+    // each wave list says so. It is not unread for Ada, who wrote it.
+    ada.add_participant(&server.wave, EVE, RoleName::Full).await;
+    assert_eq!(ada.unread_blips(&server.wave).await, [""; 0]);
+    assert_eq!(ada.waves().await, list(0));
+    for other in [&mut bob, &mut eve] {
+        assert_eq!(other.unread_blips(&server.wave).await, [blip.as_str()]);
+        assert_eq!(other.waves().await, list(1));
+    }
+
+    // Bob reads it: he records that in his own wavelet. It is read for him
+    // and still unread for Eve.
+    let bobs = format!("user+{BOB}");
+    let mut bob_doc = bob.open(&server.wave).await;
+    let mut bob_own = bob.open_wavelet(&server.wave, &bobs).await;
+    bob_own
+        .mark_blip_read(ROOT_WAVELET, server.blip, 4)
+        .unwrap();
+    bob.submit_to(&server.wave, &bobs, &mut bob_own)
+        .await
+        .unwrap();
+    assert_eq!(bob.unread_blips(&server.wave).await, [""; 0]);
+    assert_eq!(bob.waves().await, list(0));
+    assert_eq!(eve.unread_blips(&server.wave).await, [blip.as_str()]);
+    assert_eq!(eve.waves().await, list(1));
+
+    // Bob changes the blip and replies to it. For Ada both are now unread;
+    // for Eve the blip was unread already and the reply is too; for Bob,
+    // who made the changes, nothing is.
+    bob_doc.edit_blip(server.blip, 4, 0, " B").unwrap();
+    let reply = bob_doc.reply(server.blip, "Agreed").unwrap().to_string();
+    assert_eq!(bob.submit(&server.wave, &mut bob_doc).await, Some(5));
+    let mut both = vec![blip.clone(), reply.clone()];
+    both.sort();
+    for other in [&mut ada, &mut eve] {
+        let mut unread = other.unread_blips(&server.wave).await;
+        unread.sort();
+        assert_eq!(unread, both);
+        assert_eq!(other.waves().await, list(2));
+    }
+    assert_eq!(bob.unread_blips(&server.wave).await, [""; 0]);
+    assert_eq!(bob.waves().await, list(0));
+
+    // Ada reads the blip but not the reply.
+    let adas = format!("user+{ADA}");
+    let mut ada_doc = ada.open(&server.wave).await;
+    let mut ada_own = ada.open_wavelet(&server.wave, &adas).await;
+    ada_own
+        .mark_blip_read(ROOT_WAVELET, server.blip, 5)
+        .unwrap();
+    ada.submit_to(&server.wave, &adas, &mut ada_own)
+        .await
+        .unwrap();
+    assert_eq!(ada.unread_blips(&server.wave).await, [reply.as_str()]);
+    assert_eq!(ada.waves().await, list(1));
+    // Eve reads the whole wave.
+    let eves = format!("user+{EVE}");
+    let mut eve_own = eve.open_wavelet(&server.wave, &eves).await;
+    eve_own.mark_all_read(ROOT_WAVELET, 5).unwrap();
+    eve.submit_to(&server.wave, &eves, &mut eve_own)
+        .await
+        .unwrap();
+    assert_eq!(eve.waves().await, list(0));
+
+    // Ada changes the reply she has not read. It stays unread for her
+    // because of Bob's change, becomes unread for Eve, and for Bob too,
+    // whose own blip someone else has now changed.
+    ada_doc
+        .edit_blip(reply.parse().unwrap(), 0, 0, "Yes. ")
+        .unwrap();
+    assert_eq!(ada.submit(&server.wave, &mut ada_doc).await, Some(6));
+    assert_eq!(ada.unread_blips(&server.wave).await, [reply.as_str()]);
+    assert_eq!(eve.unread_blips(&server.wave).await, [reply.as_str()]);
+    assert_eq!(bob.unread_blips(&server.wave).await, [reply.as_str()]);
+    for client in [&mut ada, &mut bob, &mut eve] {
+        assert_eq!(client.waves().await, list(1));
+    }
+    // Each reads it, one after another, and each list follows its reader.
+    ada_own.mark_all_read(ROOT_WAVELET, 6).unwrap();
+    ada.submit_to(&server.wave, &adas, &mut ada_own)
+        .await
+        .unwrap();
+    assert_eq!(ada.waves().await, list(0));
+    assert_eq!(bob.waves().await, list(1));
+    bob_own
+        .mark_blip_read(ROOT_WAVELET, reply.parse().unwrap(), 6)
+        .unwrap();
+    bob.submit_to(&server.wave, &bobs, &mut bob_own)
+        .await
+        .unwrap();
+    assert_eq!(bob.waves().await, list(0));
+    assert_eq!(eve.waves().await, list(1));
+
+    // A new wave is listed for whoever is in it, the most recently changed
+    // first, each with its own count.
+    let id = bob.next_id();
+    bob.send(&ClientMessage::CreateWave {
+        id,
+        title: "  Bob's notes ".to_owned(),
+    })
+    .await;
+    let created = match bob.next_answer().await {
+        ServerMessage::WaveCreated { id: answered, wave } if answered == id => wave,
+        other => panic!("expected the new wave, got {other:?}"),
+    };
+    assert_eq!((created.title.as_str(), created.unread), ("Bob's notes", 0));
+    assert!(created.wave.starts_with("example.org/w+"));
+    let mut notes = bob.open(&created.wave).await;
+    notes.add_blip("Remember the tickets").unwrap();
+    bob.submit(&created.wave, &mut notes).await.unwrap();
+    // (Both waves changed within the same second here, so their order is
+    // not looked at.)
+    let mut listed = bob.waves().await;
+    listed.sort();
+    assert_eq!(
+        listed,
+        [("Bob's notes".to_owned(), 0), ("Trip plan".to_owned(), 0)]
+    );
+    assert_eq!(ada.waves().await, list(0));
+    bob.add_participant(&created.wave, ADA, RoleName::ReadOnly)
+        .await;
+    let listed = ada.waves().await;
+    assert_eq!(listed.len(), 2);
+    assert!(listed.contains(&("Bob's notes".to_owned(), 1)));
+    assert!(listed.contains(&("Trip plan".to_owned(), 0)));
+    // A wave needs a title, and a list needs a sign-in.
+    for title in ["", "   "] {
+        let id = bob.next_id();
+        bob.send(&ClientMessage::CreateWave {
+            id,
+            title: title.to_owned(),
+        })
+        .await;
+        assert!(is_error(&bob.next_answer().await, ErrorCode::BadRequest));
+    }
+    let mut anonymous = Client::connect(&server).await;
+    anonymous.send(&ClientMessage::Waves { id: 5 }).await;
+    assert!(is_error(
+        &anonymous.next_control().await,
+        ErrorCode::Unauthenticated
+    ));
+}
+
+#[tokio::test]
+async fn presence_is_passed_on_with_its_sender_and_not_kept() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut eve = Client::signed_in(&server, EVE).await;
+    ada.open(&server.wave).await;
+    bob.open(&server.wave).await;
+    ada.keep_presence = true;
+    let before = log_length(&server);
+    let presence = |id, payload: &[u8]| Frame {
+        kind: FrameKind::Presence,
+        id,
+        wave: server.wave.clone(),
+        wavelet: ROOT_WAVELET.to_owned(),
+        // A sender cannot say who it is: the server writes the header.
+        header: format!("1\n{ADA}").into_bytes(),
+        payload: payload.to_vec(),
+    };
+
+    // Bob's presence reaches Ada, named as Bob's, and not Bob himself.
+    bob.send_frame(&presence(0, br#"{"blip":"0@1","at":null}"#))
+        .await;
+    let passed_on = match ada.next().await {
+        Incoming::Frame(frame) => frame,
+        other => panic!("expected a presence, got {other:?}"),
+    };
+    assert_eq!((passed_on.kind, passed_on.id), (FrameKind::Presence, 0));
+    assert_eq!(passed_on.payload, br#"{"blip":"0@1","at":null}"#);
+    let header = String::from_utf8(passed_on.header).unwrap();
+    let (conn, address) = header.split_once('\n').unwrap();
+    assert_eq!(address, BOB);
+    assert!(conn.parse::<u64>().is_ok(), "{conn}");
+    bob.expect_silence().await;
+    assert_eq!(log_length(&server), before);
+
+    // Someone who has not opened the wavelet, or may not, cannot send one,
+    // and one that is too long is refused.
+    eve.send_frame(&presence(7, b"{}")).await;
+    assert!(matches!(
+        eve.next_control().await,
+        ServerMessage::Error {
+            id: 7,
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    bob.send_frame(&presence(
+        8,
+        &vec![b'x'; crate::protocol::MAX_PRESENCE_BYTES + 1],
+    ))
+    .await;
+    assert!(matches!(
+        bob.next_control().await,
+        ServerMessage::Error {
+            id: 8,
+            code: ErrorCode::TooLarge,
+            ..
+        }
+    ));
+    ada.expect_silence().await;
+
+    // When Bob's connection closes, Ada is told it has gone: a presence of
+    // his with nothing in it.
+    drop(bob);
+    match ada.next().await {
+        Incoming::Frame(frame) => {
+            assert_eq!(frame.kind, FrameKind::Presence);
+            assert!(frame.payload.is_empty());
+            assert_eq!(String::from_utf8(frame.header).unwrap(), header);
+        }
+        other => panic!("expected a presence, got {other:?}"),
+    }
+}
+
+/// Blips and their threads as the server's model reads them, in the shape
+/// the web client's test prints them, without authors.
+fn describe(blips: Vec<(toskr_wave::Blip, Vec<toskr_wave::Thread>)>) -> serde_json::Value {
+    let described: Vec<serde_json::Value> = blips
+        .into_iter()
+        .map(|(blip, threads)| {
+            serde_json::json!({
+                "id": blip.id.to_string(),
+                "thread": blip.thread.map(|thread| thread.to_string()),
+                "parent": blip.parent.map(|parent| parent.to_string()),
+                "text": blip.text,
+                "spans": blip.spans.iter().map(|span| serde_json::json!({
+                    "text": span.text,
+                    "bold": span.bold,
+                    "italic": span.italic,
+                    "link": span.link,
+                })).collect::<Vec<_>>(),
+                "deleted": blip.deleted,
+                "threads": threads.iter().map(|thread| serde_json::json!({
+                    "id": thread.id.to_string(),
+                    "anchor": thread.anchor,
+                    "blips": thread.blips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    serde_json::Value::Array(described)
+}
+
+/// Runs the web client's own model and connection code under Node, as two
+/// participants against this server, and checks that what the client ends
+/// up holding is what the server's model reads from the store.
+///
+/// Node is not needed to build or run the server. Where it is missing this
+/// test says so and passes, unless `TOSKR_REQUIRE_NODE` is set, as it is in
+/// the hosted checks.
+#[tokio::test]
+async fn web_client_model_agrees_with_the_server() {
+    let server = TestServer::start().await;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web-test/conformance.mjs");
+    let run = tokio::process::Command::new("node")
+        .arg(&script)
+        .arg(format!("ws://{}/ws", server.address))
+        .args([ADA, BOB, PASSWORD])
+        .output();
+    let output = match tokio::time::timeout(Duration::from_secs(120), run).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            assert!(
+                std::env::var_os("TOSKR_REQUIRE_NODE").is_none(),
+                "node is required here and was not found"
+            );
+            eprintln!("skipped: node was not found, so the web client's model was not run");
+            return;
+        }
+        Ok(Err(err)) => panic!("node could not be run: {err}"),
+        Err(_) => panic!("the web client's test did not finish in time"),
+    };
+    assert!(
+        output.status.success(),
+        "the web client's test failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let said: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let wave = said["wave"].as_str().unwrap();
+    let store = server.store();
+
+    // The client's description without the authors, which a client only
+    // knows for writers it was told about.
+    let without_authors = |described: &serde_json::Value| -> serde_json::Value {
+        let mut blips = described["blips"].clone();
+        for blip in blips.as_array_mut().unwrap() {
+            blip.as_object_mut().unwrap().remove("author");
+        }
+        blips
+    };
+
+    // The conversation as it ended.
+    let replayed = Wavelet::replay(&store, wave, ROOT_WAVELET).unwrap();
+    let now = replayed
+        .all_blips()
+        .into_iter()
+        .map(|id| (replayed.blip(id).unwrap(), replayed.threads(id).unwrap()))
+        .collect();
+    assert_eq!(describe(now), without_authors(&said["conversation"]));
+    let root: Vec<String> = replayed
+        .blips_in(None)
+        .unwrap()
+        .iter()
+        .map(|blip| blip.id.to_string())
+        .collect();
+    assert_eq!(serde_json::json!(root), said["conversation"]["root"]);
+    assert!(said["conversation"]["blips"].as_array().unwrap().len() >= 4);
+
+    // The conversation as it stood half way, before the deletions: inline
+    // anchors, formatting over a character outside the basic plane, and
+    // threads. The server's model rebuilds that moment from the log.
+    let middle_seq = said["middle"]["seq"].as_u64().unwrap();
+    let mut then = Document::new();
+    for change in store.changes_after(wave, ROOT_WAVELET, 0).unwrap() {
+        if change.kind == toskr_store::KIND_UPDATE && change.seq <= middle_seq {
+            then.import(change.bytes.as_deref().unwrap()).unwrap();
+        }
+    }
+    let then_blips = then
+        .all_blips()
+        .into_iter()
+        .map(|id| (then.blip(id).unwrap(), then.threads(id).unwrap()))
+        .collect();
+    assert_eq!(
+        describe(then_blips),
+        without_authors(&said["middle"]["conversation"])
+    );
+    let anchored = said["middle"]["conversation"]["blips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|blip| blip["threads"].as_array().unwrap())
+        .filter(|thread| thread["anchor"].is_u64())
+        .count();
+    assert_eq!(
+        anchored, 1,
+        "the half-way state should hold one inline thread"
+    );
+
+    // Who wrote what: the writer ids the clients were issued are theirs,
+    // and the blips made under them are theirs in the server's eyes.
+    for (address, writer) in said["writers"].as_object().unwrap() {
+        let writer: u64 = writer.as_str().unwrap().parse().unwrap();
+        assert_eq!(
+            store
+                .writer_owner(wave, ROOT_WAVELET, writer)
+                .unwrap()
+                .as_deref(),
+            Some(address.as_str())
+        );
+    }
+    for blip in replayed.all_blips() {
+        let blip = replayed.blip(blip).unwrap();
+        assert!([Some(ADA), Some(BOB)].contains(&blip.author.as_deref()));
+    }
+
+    // What Ada's client recorded as read is what the server reads from her
+    // wavelet, and the position the client holds is the head of the log.
+    let adas = Wavelet::replay(&store, wave, &format!("user+{ADA}")).unwrap();
+    let first: BlipId = said["conversation"]["root"][0]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        serde_json::json!(adas.read_position(ROOT_WAVELET, first)),
+        said["read"]["first"]
+    );
+    let head = store.head(wave, ROOT_WAVELET).unwrap();
+    // After the client's last look the wavelet got two more entries: the
+    // role change and nothing else, since the read-only edit was refused.
+    assert_eq!(head.seq, said["seq"].as_u64().unwrap() + 1);
+    store.verify_log(wave, ROOT_WAVELET).unwrap();
+    let logged = store
+        .changes_after(wave, ROOT_WAVELET, said["seq"].as_u64().unwrap() - 1)
+        .unwrap();
+    assert_eq!(to_hex(&logged[0].hash), said["hash"].as_str().unwrap());
+    assert_eq!(logged[1].kind, toskr_store::KIND_SET_PARTICIPANT_ROLE);
 }

@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "Marks the web client and its test as JavaScript modules for Node. Nothing is installed from npm."
+}
