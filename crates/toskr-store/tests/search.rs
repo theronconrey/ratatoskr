@@ -170,8 +170,7 @@ fn search_finds_wave_text_as_it_is_typed_changed_and_deleted() {
     assert_eq!(store.search(ADA, "numbers", 1).unwrap().len(), 1);
     assert_eq!(store.search(ADA, "numbers", 0).unwrap().len(), 0);
 
-    // A deleted message is not found, nor is one deleted with its replies
-    // gone from under it.
+    // A deleted message is not found.
     root.delete_blip(cafe, ADA).unwrap();
     assert_eq!(found(&store, ADA, "cafe"), nothing);
     root.delete_blip(blip, ADA).unwrap();
@@ -179,6 +178,19 @@ fn search_finds_wave_text_as_it_is_typed_changed_and_deleted() {
     assert_eq!(found(&store, ADA, "train"), nothing);
     // What is left is still found.
     assert_eq!(found(&store, ADA, "zanzibar"), [trip_id.as_str()]);
+    // Deleting a message takes the inline replies in it with it, and
+    // leaves the replies after it, under an empty placeholder: the first
+    // two stop being found and the last does not.
+    let parent = root.add_blip(ADA, "Parent wombat").unwrap();
+    root.reply_inline(parent, 3, ADA, "Inline quokka").unwrap();
+    root.reply(parent, ADA, "Kept numbat").unwrap();
+    for word in ["wombat", "quokka", "numbat"] {
+        assert_eq!(found(&store, ADA, word), [trip_id.as_str()], "{word}");
+    }
+    root.delete_blip(parent, ADA).unwrap();
+    assert_eq!(found(&store, ADA, "wombat"), nothing);
+    assert_eq!(found(&store, ADA, "quokka"), nothing);
+    assert_eq!(found(&store, ADA, "numbat"), [trip_id.as_str()]);
 
     // The index says it is level with every conversation.
     assert!(store.search_index_behind().unwrap().is_empty());
