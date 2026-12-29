@@ -16,7 +16,7 @@
 
 [meta]
 version = 1
-updated = "2026-12-26"  # threads, read state and blip deletion added; G1.3g and G1.5 adjusted
+updated = "2026-12-29"  # G1.9 split into G1.9a to G1.9d; R.5 (limits) added
 context = "docs/foundations.md"
 
 # ============================================================== milestones
@@ -964,6 +964,7 @@ milestone = "M1"
 title = "Email-only participants"
 outcome = "A plain email address can be a participant: it receives the wave's updates as mail, and a reply from that address arrives in the wave as a blip from that participant."
 review = "none"
+dropped = "Split into G1.9a to G1.9d, approved by the owner on 2026-12-29, to keep each goal to one outcome and one review. Every check below is carried into one of them unchanged."
 depends = ["G1.8"]
 paths = ["crates"]
 
@@ -997,12 +998,130 @@ paths = ["crates"]
   desc = "from a real mailbox, a reply to a wave notification appeared in the wave; evidence gives the times, with addresses redacted"
 
 [[goal]]
+id = "G1.9a"
+milestone = "M1"
+title = "An email address as a participant"
+outcome = "A plain email address that is not an account here can be added to a wave as a participant and removed again. It is shown as an email participant, cannot sign in, and can open nothing over the protocol."
+review = "none"
+depends = ["G1.8"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "email-participant-added-and-removed"
+  desc = "an email address is added to a wave and removed, by those allowed to, and is told apart from an account"
+  run = "set -o pipefail; cargo test -p toskr-wave --locked email_participant_is_added_and_removed 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "email-participant-cannot-sign-in"
+  desc = "an email participant's address cannot sign in or open, read or change anything over the protocol"
+  run = "set -o pipefail; cargo test -p toskr-server --locked email_participant_cannot_sign_in_or_open 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+[[goal]]
+id = "G1.9b"
+milestone = "M1"
+title = "Updates mailed to email participants"
+outcome = "A change to a wave is mailed to its email-only participants, and each mail's reply address carries a signed token naming that wave, thread and participant."
+review = "none"
+depends = ["G1.9a"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "email-participant-receives-update"
+  desc = "a change to the wave is mailed to an email-only participant"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked email_participant_receives_update 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "reply-token-cannot-be-forged"
+  desc = "a reply token that was altered, made without the server's key, or made for another wave, thread or participant is refused"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked reply_token_cannot_be_forged_or_reused 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+[[goal]]
+id = "G1.9c"
+milestone = "M1"
+title = "The server takes in mail"
+outcome = "Mail addressed to the server arrives by the way the owner chose and is handed on whole; what is too large or for an address the server does not know is refused."
+review = "none"
+depends = ["G1.9b"]
+paths = ["crates", "docs/roadmap/decisions/inbound-mail.md"]
+
+  [[goal.check]]
+  id = "inbound-mail-decided"
+  desc = "the owner has chosen how mail gets into the server"
+  run = "grep -q '^Status: decided' docs/roadmap/decisions/inbound-mail.md"
+
+  [[goal.check]]
+  id = "inbound-message-accepted-whole"
+  desc = "a message for a reply address is taken in and handed on byte for byte"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked inbound_message_is_accepted_whole 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "inbound-refusals"
+  desc = "a message over the size limit, or for an address the server does not know, is refused and nothing is kept"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked inbound_oversized_or_unknown_is_refused 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+[[goal]]
+id = "G1.9d"
+milestone = "M1"
+title = "A reply becomes a blip"
+outcome = "A reply from an email participant's address arrives in the wave as a blip from that participant, in the thread it answers; mail from anyone else changes nothing."
+review = "none"
+depends = ["G1.9c"]
+paths = ["crates"]
+
+  [[goal.check]]
+  id = "reply-lands-in-wave"
+  desc = "a reply from the participant's address becomes a blip in the right thread"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked reply_lands_in_wave 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "reply-from-unknown-sender-is-rejected"
+  desc = "mail from any other address, or with a forged token, changes nothing"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked reply_from_unknown_sender_is_rejected 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+  [[goal.check]]
+  id = "round-trip"
+  kind = "manual"
+  desc = "from a real mailbox, a reply to a wave notification appeared in the wave; evidence gives the times, with addresses redacted"
+
+[[goal]]
 id = "G1.10"
 milestone = "M1"
 title = "Runs on Fedora 45"
 outcome = "On Fedora Server 45, one setup command with a domain argument writes the configuration, and the server runs from a container under a Podman Quadlet unit with its data in one directory."
 review = "none"
-depends = ["G1.5", "G1.9"]
+depends = ["G1.5", "G1.9d"]
 paths = ["crates", "Cargo.toml"]
 
   [[goal.check]]
@@ -1033,7 +1152,7 @@ milestone = "M1"
 title = "M1 exit gate"
 outcome = "Every M1 goal is closed and a full regression sweep passes at one commit: two browsers edit one wave live with playback, and an outside participant takes part by email."
 review = "none"
-depends = ["G1.1", "G1.2", "G1.3", "G1.3a", "G1.3b", "G1.3c", "G1.3d", "G1.3e", "G1.3f", "G1.3g", "G1.3h", "G1.3i", "G1.3j", "G1.3k", "G1.3l", "G1.3m", "G1.4", "G1.5", "G1.6", "G1.7", "G1.8", "G1.9", "G1.10"]
+depends = ["G1.1", "G1.2", "G1.3", "G1.3a", "G1.3b", "G1.3c", "G1.3d", "G1.3e", "G1.3f", "G1.3g", "G1.3h", "G1.3i", "G1.3j", "G1.3k", "G1.3l", "G1.3m", "G1.4", "G1.5", "G1.6", "G1.7", "G1.8", "G1.9", "G1.9a", "G1.9b", "G1.9c", "G1.9d", "G1.10"]
 paths = ["crates", "Cargo.toml", "Cargo.lock"]
 
   [[goal.check]]
@@ -1119,6 +1238,48 @@ milestone = "MR"
 title = "Milestone one code independently reviewed"
 outcome = "Someone other than its implementers has reviewed the code written for M1 while reviews were deferred, and every finding is resolved."
 paths = ["crates"]
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+[[goal]]
+id = "R.5"
+milestone = "MR"
+title = "Limits on work and mail"
+outcome = "No account, connection or address can make the server do unbounded work or send unbounded mail, and checking a password does not hold up the waves. Added with the owner's approval on 2026-12-29."
+paths = ["crates", "docs/operations"]
+
+  [[goal.check]]
+  id = "sign-in-attempts-limited"
+  desc = "after a set number of failed sign-ins for an account or from one address, further attempts are refused for a time, then allowed again"
+  run = "set -o pipefail; cargo test -p toskr-server --locked sign_in_attempts_are_limited 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "requests-limited"
+  desc = "searches, playback steps and opens above a set rate on one connection are refused with a rate-limited error and not run"
+  run = "set -o pipefail; cargo test -p toskr-server --locked requests_are_limited 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "mail-limited"
+  desc = "no more than a set number of mails go to one recipient in a day; the rest are not sent and are counted"
+  run = "set -o pipefail; cargo test -p toskr-mail --locked mail_to_one_recipient_is_limited 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "password-check-off-the-hub"
+  desc = "a wave is served while a password is being checked"
+  run = "set -o pipefail; cargo test -p toskr-server --locked password_check_does_not_hold_up_waves 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "limits-documented"
+  desc = "the operator guide says what each limit is and how to change it"
+  run = "grep -q -i 'sign-in attempts' docs/operations/limits.md && grep -q -i 'requests' docs/operations/limits.md && grep -q -i 'mail' docs/operations/limits.md"
 
   [[goal.check]]
   id = "suite"
