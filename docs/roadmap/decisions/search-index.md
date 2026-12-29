@@ -28,6 +28,9 @@ full-text index, so there was a second option that adds nothing to the build.
 **2026-12-28, decided by the owner**, choosing the recommended option:
 **SQLite full-text search, in its own file beside the store.**
 
+**2026-12-29, confirmed by the owner**: asked whether this file states
+their decision correctly, they confirmed it as written.
+
 ## Consequences
 
 - The index is `<store file>.search`. It holds wave titles and the text of

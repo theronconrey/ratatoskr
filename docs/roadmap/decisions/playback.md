@@ -40,6 +40,9 @@ question put to them:
    Chrome and recorded as the implementer's evidence; the owner can repeat
    it.
 
+**2026-12-29, confirmed by the owner**: asked whether this file states
+their decision correctly, they confirmed it as written.
+
 ## Consequences
 
 - Text that was written and later deleted, or changed, stays readable in
