@@ -6,13 +6,13 @@
 //! again from a store. The one-command setup for Fedora comes with G1.10.
 
 use std::io::BufRead;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use toskr_mail::{DkimKey, MailConfig, Relay, SmtpRelay, Timing};
-use toskr_server::MailSetup;
+use toskr_server::{Limits, MailSetup};
 use toskr_store::Store;
 
 const NAME: &str = env!("CARGO_PKG_NAME");
@@ -52,6 +52,8 @@ struct MailArgs {
     selector: String,
     /// Where people reach the server in a browser, for links in the mail.
     public_url: Option<String>,
+    /// The most mails to one recipient in a day.
+    per_day: u32,
 }
 
 /// What the command line asked for.
@@ -64,6 +66,8 @@ enum Command {
         listen: SocketAddr,
         /// How to send notification mail, if the server is to.
         mail: Option<MailArgs>,
+        /// What one client can make the server do.
+        limits: Limits,
     },
     /// Set, or with `None` clear, where an account's notification mail
     /// goes.
@@ -112,6 +116,7 @@ where
                     store: options.store,
                     listen: options.listen,
                     mail,
+                    limits: options.limits,
                 },
                 Err(why) => Command::Invalid(why),
             }
@@ -206,6 +211,9 @@ struct Options {
     /// How to send mail, nothing if no mail option was given, or why the
     /// mail options given do not make sense together.
     mail: Result<Option<MailArgs>, String>,
+    limits: Limits,
+    /// Whether any of the limits was given.
+    limited: bool,
     rest: Vec<String>,
 }
 
@@ -220,7 +228,25 @@ struct Raw {
     dkim_key: Option<PathBuf>,
     dkim_selector: Option<String>,
     public_url: Option<String>,
+    mail_per_day: Option<u32>,
+    limits: Limits,
+    limited: bool,
     rest: Vec<String>,
+}
+
+/// The longest a window for failed sign-ins can be, in minutes: a day.
+const MAX_SIGN_IN_WINDOW: u32 = 24 * 60;
+
+/// The most any limit can be set to.
+const MAX_LIMIT: u32 = 100_000;
+
+/// Reads the value of an option that sets a limit. None can be turned off.
+fn number(option: &str, given: &str, most: u32) -> Result<u32, String> {
+    given
+        .parse()
+        .ok()
+        .filter(|number| (1..=most).contains(number))
+        .ok_or_else(|| format!("{option} needs a whole number from 1 to {most}, not '{given}'"))
 }
 
 /// Reads the options and whatever is left over.
@@ -233,6 +259,14 @@ fn parse_raw<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<Raw, String
                 .map(str::to_owned)
                 .ok_or_else(|| format!("{option} needs a value"))
         };
+        raw.limited |= matches!(
+            word,
+            "--sign-in-attempts"
+                | "--account-sign-in-attempts"
+                | "--sign-in-window"
+                | "--requests-per-minute"
+                | "--trusted-proxy"
+        );
         match word {
             "--store" => raw.path = Some(PathBuf::from(value("--store")?)),
             "--domain" => raw.domain = Some(value("--domain")?),
@@ -247,6 +281,29 @@ fn parse_raw<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<Raw, String
             "--dkim-key" => raw.dkim_key = Some(PathBuf::from(value("--dkim-key")?)),
             "--dkim-selector" => raw.dkim_selector = Some(value("--dkim-selector")?),
             "--public-url" => raw.public_url = Some(value("--public-url")?),
+            "--mail-per-day" => {
+                raw.mail_per_day = Some(number(word, &value(word)?, MAX_LIMIT)?);
+            }
+            "--sign-in-attempts" => {
+                raw.limits.sign_ins_per_address = number(word, &value(word)?, MAX_LIMIT)?;
+            }
+            "--account-sign-in-attempts" => {
+                raw.limits.sign_ins_per_account = number(word, &value(word)?, MAX_LIMIT)?;
+            }
+            "--sign-in-window" => {
+                let minutes = number(word, &value(word)?, MAX_SIGN_IN_WINDOW)?;
+                raw.limits.sign_in_window = Duration::from_secs(u64::from(minutes) * 60);
+            }
+            "--requests-per-minute" => {
+                raw.limits.requests_per_minute = number(word, &value(word)?, MAX_LIMIT)?;
+            }
+            "--trusted-proxy" => {
+                let given = value(word)?;
+                raw.limits.trusted_proxy =
+                    Some(given.parse::<IpAddr>().map_err(|_| {
+                        format!("--trusted-proxy needs an IP address, not '{given}'")
+                    })?);
+            }
             other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
             other => raw.rest.push(other.to_owned()),
         }
@@ -263,12 +320,14 @@ fn mail_args(raw: &mut Raw) -> Result<Option<MailArgs>, String> {
         raw.dkim_selector.take(),
     );
     let public_url = raw.public_url.take();
+    let per_day = raw.mail_per_day.take();
     match given {
-        (None, None, None, None) => match public_url {
-            None => Ok(None),
-            Some(_) => {
+        (None, None, None, None) => match (public_url, per_day) {
+            (None, None) => Ok(None),
+            (Some(_), _) => {
                 Err("--public-url is for the links in mail: it needs the mail options".to_owned())
             }
+            (None, Some(_)) => Err("--mail-per-day needs the mail options".to_owned()),
         },
         (Some(relay), Some(from), Some(key), Some(selector)) => {
             if !from.contains('@') || from.contains(char::is_whitespace) {
@@ -285,6 +344,7 @@ fn mail_args(raw: &mut Raw) -> Result<Option<MailArgs>, String> {
                 key,
                 selector,
                 public_url,
+                per_day: per_day.unwrap_or(Timing::default().per_day),
             }))
         }
         _ => Err(
@@ -300,6 +360,7 @@ fn mail_args(raw: &mut Raw) -> Result<Option<MailArgs>, String> {
 fn parse_store_options<'a>(words: impl Iterator<Item = &'a str>) -> Result<Options, String> {
     let options = parse_options(words)?;
     match options.mail {
+        Ok(None) if options.limited => Err("the limits are for serve".to_owned()),
         Ok(None) => Ok(options),
         _ => Err("the mail options are for serve".to_owned()),
     }
@@ -325,6 +386,8 @@ fn parse_options<'a>(words: impl Iterator<Item = &'a str>) -> Result<Options, St
                 .map_err(|_| "the default address is not valid".to_owned())?,
         },
         mail,
+        limits: raw.limits,
+        limited: raw.limited,
         rest: raw.rest,
     })
 }
@@ -334,12 +397,15 @@ fn version_line() -> String {
 }
 
 fn usage() -> String {
+    let limits = Limits::default();
     format!(
         "{}\n\n\
          Usage:\n  \
          {NAME} serve --store FILE --domain DOMAIN [--listen ADDRESS:PORT]\n        \
          [--mail-relay URL --mail-from ADDRESS --dkim-key FILE --dkim-selector NAME\n         \
-         [--public-url URL]]\n  \
+         [--public-url URL] [--mail-per-day N]]\n        \
+         [--sign-in-attempts N] [--account-sign-in-attempts N] [--sign-in-window MINUTES]\n        \
+         [--requests-per-minute N] [--trusted-proxy ADDRESS]\n  \
          {NAME} account email --store FILE --domain DOMAIN ADDRESS MAILBOX|none\n  \
          {NAME} mail dns --domain DOMAIN --dkim-key FILE --dkim-selector NAME\n  \
          {NAME} mail status --store FILE --domain DOMAIN\n  \
@@ -365,11 +431,23 @@ fn usage() -> String {
          RSA private key in PEM form that signs it, and --dkim-selector the name its\n\
          public half is published under: mail dns prints the DNS record to publish.\n\
          --public-url is where people reach this server in a browser, for the links.\n\n\
+         The limits: --sign-in-attempts is how many sign-ins may fail from one address\n\
+         in each --sign-in-window (unless told otherwise, {} in {} minutes), and\n\
+         --account-sign-in-attempts how many for one account ({}).\n\
+         --requests-per-minute is how many requests one connection may make ({}), and\n\
+         --mail-per-day how many mails may go to one recipient in a day ({}). Behind a\n\
+         reverse proxy, name the address it connects from with --trusted-proxy:\n\
+         otherwise everyone who comes through it counts as one address.\n\n\
          account email says where an account's notification mail goes, or with none\n\
          that it goes nowhere. People choose for themselves when to be told; where\n\
          is set here, by whoever runs the server, so that nobody can have mail sent\n\
          to an address of their choosing. mail status says what the queue holds.",
-        version_line()
+        version_line(),
+        limits.sign_ins_per_address,
+        limits.sign_in_window.as_secs() / 60,
+        limits.sign_ins_per_account,
+        limits.requests_per_minute,
+        Timing::default().per_day,
     )
 }
 
@@ -428,13 +506,28 @@ fn mail_setup(domain: &str, args: &MailArgs) -> Result<MailSetup<SmtpRelay>, Str
             key,
             public_url: args.public_url.clone(),
         },
-        timing: Timing::default(),
+        timing: Timing {
+            per_day: args.per_day,
+            ..Timing::default()
+        },
         transport,
         every: MAIL_EVERY,
     })
 }
 
-fn serve(store: &StoreAt, listen: SocketAddr, mail: Option<&MailArgs>) -> Result<(), String> {
+fn serve(
+    store: &StoreAt,
+    listen: SocketAddr,
+    mail: Option<&MailArgs>,
+    limits: &Limits,
+) -> Result<(), String> {
+    if listen.ip().is_loopback() && limits.trusted_proxy.is_none() {
+        eprintln!(
+            "{NAME}: if people reach this server through a reverse proxy, name it with \
+             --trusted-proxy: until then they all count as one address, and one person's \
+             failed sign-ins can shut everyone out for a time"
+        );
+    }
     let mail = match mail {
         Some(args) => Some(mail_setup(&store.domain, args)?),
         None => None,
@@ -451,8 +544,8 @@ fn serve(store: &StoreAt, listen: SocketAddr, mail: Option<&MailArgs>) -> Result
         let bound = listener.local_addr().map_err(|err| err.to_string())?;
         println!("{NAME}: serving on http://{bound}/");
         match mail {
-            Some(mail) => toskr_server::serve_with_mail(listener, store, mail).await,
-            None => toskr_server::serve(listener, store).await,
+            Some(mail) => toskr_server::serve_with_mail(listener, store, mail, limits).await,
+            None => toskr_server::serve(listener, store, limits).await,
         }
         .map_err(|err| format!("the server stopped: {err}"))
     })
@@ -523,8 +616,8 @@ fn mail_dns(domain: &str, key: &std::path::Path, selector: &str) -> Result<(), S
 fn mail_status(store: &StoreAt) -> Result<(), String> {
     let counts = open(store)?.mail_counts().map_err(|err| err.to_string())?;
     println!(
-        "{NAME}: mail queue: {} waiting, {} sent, {} given up",
-        counts.waiting, counts.sent, counts.failed
+        "{NAME}: mail queue: {} waiting, {} sent, {} given up, {} withheld by the daily limit",
+        counts.waiting, counts.sent, counts.failed, counts.withheld
     );
     Ok(())
 }
@@ -550,7 +643,8 @@ fn main() -> ExitCode {
             store,
             listen,
             mail,
-        } => serve(&store, listen, mail.as_ref()),
+            limits,
+        } => serve(&store, listen, mail.as_ref(), &limits),
         Command::AddAccount {
             store,
             address,
@@ -676,6 +770,7 @@ mod tests {
                 store: store(),
                 listen: "127.0.0.1:8080".parse().unwrap(),
                 mail: None,
+                limits: Limits::default(),
             }
         );
         given.extend(["--listen", "[::]:9000"]);
@@ -685,6 +780,7 @@ mod tests {
                 store: store(),
                 listen: "[::]:9000".parse().unwrap(),
                 mail: None,
+                limits: Limits::default(),
             }
         );
     }
@@ -713,7 +809,9 @@ mod tests {
                 key: PathBuf::from("/etc/toskr/dkim.pem"),
                 selector: "toskr".to_owned(),
                 public_url: public_url.map(str::to_owned),
+                per_day: 100,
             }),
+            limits: Limits::default(),
         };
         assert_eq!(parse(args(&given)), expected(None));
         given.extend(["--public-url", "https://waves.example.org"]);
@@ -755,6 +853,63 @@ mod tests {
         alone.extend(STORE);
         alone.extend(["--public-url", "https://waves.example.org"]);
         assert!(matches!(parse(args(&alone)), Command::Invalid(_)));
+    }
+
+    #[test]
+    fn limits_are_set_for_serve_alone() {
+        let options = [
+            ("--sign-in-attempts", "5"),
+            ("--account-sign-in-attempts", "25"),
+            ("--sign-in-window", "30"),
+            ("--requests-per-minute", "60"),
+            ("--trusted-proxy", "127.0.0.1"),
+        ];
+        let mut given = vec!["serve"];
+        given.extend(STORE);
+        let plain = given.clone();
+        given.extend(options.iter().flat_map(|(option, value)| [*option, *value]));
+        let Command::Serve { limits, .. } = parse(args(&given)) else {
+            panic!("{given:?}");
+        };
+        assert_eq!(
+            limits,
+            Limits {
+                sign_ins_per_address: 5,
+                sign_ins_per_account: 25,
+                sign_in_window: Duration::from_secs(30 * 60),
+                requests_per_minute: 60,
+                trusted_proxy: Some("127.0.0.1".parse().unwrap()),
+            }
+        );
+        // The limit on mail goes with the mail options.
+        let mut mail = plain.clone();
+        mail.extend(["--mail-per-day", "7"]);
+        assert!(matches!(parse(args(&mail)), Command::Invalid(_)));
+        mail.extend(["--mail-relay", "smtp://localhost", "--dkim-key", "k.pem"]);
+        mail.extend(["--mail-from", "n@example.org", "--dkim-selector", "toskr"]);
+        assert!(matches!(
+            parse(args(&mail)),
+            Command::Serve { mail: Some(mail), .. } if mail.per_day == 7
+        ));
+        for (option, value) in options {
+            // None is turned off, or passed over by another command.
+            for bad in ["0", "-1", "many", "4294967296"] {
+                let mut wrong = plain.clone();
+                wrong.extend([option, bad]);
+                assert!(
+                    matches!(parse(args(&wrong)), Command::Invalid(_)),
+                    "{wrong:?}"
+                );
+            }
+            let mut other = vec!["mail", "status", option, value];
+            other.extend(STORE);
+            assert!(
+                matches!(parse(args(&other)), Command::Invalid(why) if why.contains("for serve")),
+                "{other:?}"
+            );
+            assert!(usage().contains(option), "{option}");
+        }
+        assert!(usage().contains("--mail-per-day"));
     }
 
     #[test]

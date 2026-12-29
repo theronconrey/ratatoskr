@@ -221,6 +221,16 @@
 //!
 //! A message from a client longer than [`MAX_MESSAGE_BYTES`] is refused
 //! with `too-large`. One more than twice that long closes the connection.
+//!
+//! A request made too often is refused with `rate-limited` and not carried
+//! out. The connection stays as it was, and the message says how long until
+//! the same request would be taken. Two things are limited: failed
+//! `authenticate`s, for an account and from an address, after which even the
+//! right password is refused for a time; and, once signed in, every control
+//! message other than `authenticate` and `close`, on a connection and over
+//! all of an account's connections. A refused `authenticate`, like a failed
+//! one, leaves the connection signed out. Whoever runs the server sets how
+//! many.
 
 use std::collections::BTreeMap;
 
@@ -657,6 +667,9 @@ pub enum ErrorCode {
     NoSuchPosition,
     /// Something the account keeps a limited number of is full.
     LimitReached,
+    /// This was asked too often. It was not carried out, and may be asked
+    /// again after the time the message gives.
+    RateLimited,
     /// The server failed.
     Internal,
 }

@@ -4,16 +4,19 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use toskr_store::{QueuedMail, ROOT_WAVELET, Store};
 use toskr_wave::{BlipId, Document, Wave, Wavelet};
 
+use crate::hub::Hub;
+use crate::limits::{ACCOUNT_SHARE, Guard, Limits};
 use crate::protocol::{
     CatchUp, ClientMessage, ContactEntry, ErrorCode, Frame, FrameKind, HistoryItem,
     MAX_HISTORY_ENTRIES, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, Participant, RoleName, SearchResult,
@@ -61,17 +64,31 @@ impl TestServer {
     /// Ada, Bob and Eve have accounts. Ada and Bob are participants of one
     /// wave holding one blip.
     async fn start() -> Self {
-        Self::start_inner(false).await
+        Self::start_inner(false, Guard::new(&Limits::default())).await
+    }
+
+    /// A server that keeps to these limits by a clock that stands still
+    /// until the test moves it on. It takes this machine for its reverse
+    /// proxy, so that a client can say which address it is from.
+    async fn start_limited(limits: Limits) -> (Self, TestClock) {
+        let clock = TestClock::default();
+        let mut guard = Guard::new(&Limits {
+            trusted_proxy: Some([127, 0, 0, 1].into()),
+            ..limits
+        });
+        let (start, moved) = (Instant::now(), Arc::clone(&clock.0));
+        guard.clock = Box::new(move || start + *moved.lock().unwrap());
+        (Self::start_inner(false, guard).await, clock)
     }
 
     /// A server that also sends notification mail, with no waiting for a
     /// wave to go quiet and a round every few hundredths of a second, so
     /// that a test can see what is and is not sent.
     async fn start_with_mail() -> Self {
-        Self::start_inner(true).await
+        Self::start_inner(true, Guard::new(&Limits::default())).await
     }
 
-    async fn start_inner(with_mail: bool) -> Self {
+    async fn start_inner(with_mail: bool, guard: Guard) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
             "toskr-server-test-{}-{}-{}.sqlite",
@@ -121,11 +138,12 @@ impl TestServer {
                     transport: kept,
                     every: Duration::from_millis(40),
                 };
-                crate::serve_with_mail(listener, store, setup)
+                crate::serve_with_mail(listener, store, setup, &Limits::default())
                     .await
                     .unwrap();
             } else {
-                crate::serve(listener, store).await.unwrap();
+                let hub = Hub::start_guarded(store, None, guard).unwrap();
+                crate::serve_hub(listener, hub).await.unwrap();
             }
         });
         Self {
@@ -198,6 +216,16 @@ impl Drop for TestServer {
     }
 }
 
+/// How far a limited server's clock has been moved on.
+#[derive(Default)]
+struct TestClock(Arc<Mutex<Duration>>);
+
+impl TestClock {
+    fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+
 /// What a client can receive.
 #[derive(Debug)]
 enum Incoming {
@@ -217,9 +245,20 @@ struct Client {
 impl Client {
     /// Connects without saying hello.
     async fn connect_raw(server: &TestServer) -> Self {
-        let (socket, _) = connect_async(format!("ws://{}/ws", server.address))
-            .await
+        Self::connect_raw_from(server, None).await
+    }
+
+    /// Connects as a reverse proxy would on behalf of a client at `from`.
+    async fn connect_raw_from(server: &TestServer, from: Option<&str>) -> Self {
+        let mut request = format!("ws://{}/ws", server.address)
+            .into_client_request()
             .unwrap();
+        if let Some(from) = from {
+            request
+                .headers_mut()
+                .insert("x-forwarded-for", from.parse().unwrap());
+        }
+        let (socket, _) = connect_async(request).await.unwrap();
         Self {
             socket,
             last_id: 0,
@@ -229,7 +268,12 @@ impl Client {
 
     /// Connects and says hello.
     async fn connect(server: &TestServer) -> Self {
-        let mut client = Self::connect_raw(server).await;
+        Self::connect_raw(server).await.greeted().await
+    }
+
+    /// Says hello.
+    async fn greeted(mut self) -> Self {
+        let client = &mut self;
         let id = client.next_id();
         client
             .send(&ClientMessage::Hello {
@@ -244,7 +288,7 @@ impl Client {
                 version: PROTOCOL_VERSION
             }
         );
-        client
+        self
     }
 
     async fn signed_in(server: &TestServer, address: &str) -> Self {
@@ -3529,7 +3573,9 @@ async fn search_index_deleted_while_stopped_is_rebuilt_when_the_server_starts() 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        crate::serve(listener, store).await.unwrap();
+        crate::serve(listener, store, &Limits::default())
+            .await
+            .unwrap();
     });
     let server = TestServer {
         address,
@@ -3907,4 +3953,261 @@ async fn a_server_without_mail_keeps_the_choice_and_sends_nothing() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let counts = server.store().mail_counts().unwrap();
     assert_eq!((counts.sent, counts.waiting, counts.failed), (0, 0, 0));
+}
+
+/// Whether an answer refuses the request made last for being one too many.
+fn is_limited(client: &Client, answer: &ServerMessage) -> bool {
+    matches!(
+        answer,
+        ServerMessage::Error { id, code: ErrorCode::RateLimited, .. } if *id == client.last_id
+    )
+}
+
+/// What one attempt to sign in, on a connection of its own from the address
+/// `from`, is answered with: signed in, or the error's code.
+async fn try_sign_in(
+    server: &TestServer,
+    from: &str,
+    account: &str,
+    password: &str,
+) -> Result<(), ErrorCode> {
+    let mut client = Client::connect_raw_from(server, Some(from))
+        .await
+        .greeted()
+        .await;
+    match client.authenticate(account, password).await {
+        ServerMessage::Authenticated { .. } => Ok(()),
+        ServerMessage::Error { code, .. } => Err(code),
+        other => panic!("expected an answer to signing in, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn sign_in_attempts_are_limited() {
+    const WRONG: Result<(), ErrorCode> = Err(ErrorCode::BadCredentials);
+    const LIMITED: Result<(), ErrorCode> = Err(ErrorCode::RateLimited);
+    const HOME: &str = "192.0.2.1";
+    let minute = Duration::from_secs(60);
+    let (server, clock) = TestServer::start_limited(Limits {
+        sign_ins_per_address: 3,
+        sign_ins_per_account: 5,
+        sign_in_window: 15 * minute,
+        ..Limits::default()
+    })
+    .await;
+    let guess = |from: &'static str, account: &'static str| {
+        let server = &server;
+        async move { try_sign_in(server, from, account, "a guess").await }
+    };
+    let right = |from: &'static str, account: &'static str| {
+        let server = &server;
+        async move { try_sign_in(server, from, account, PASSWORD).await }
+    };
+
+    // Signing in rightly is not limited, and does not make room for more
+    // wrong attempts either.
+    for _ in 0..6 {
+        assert_eq!(right(HOME, ADA).await, Ok(()));
+    }
+
+    // One address: three wrong attempts, on whichever accounts. After them
+    // nothing more is taken from it, the right password included.
+    assert_eq!(guess("198.51.100.1", ADA).await, WRONG);
+    assert_eq!(right("198.51.100.1", EVE).await, Ok(()));
+    assert_eq!(guess("198.51.100.1", BOB).await, WRONG);
+    assert_eq!(guess("198.51.100.1", "nobody@example.org").await, WRONG);
+    assert_eq!(guess("198.51.100.1", EVE).await, LIMITED);
+    assert_eq!(right("198.51.100.1", EVE).await, LIMITED);
+    // Another address is not held to that.
+    assert_eq!(right("198.51.100.2", EVE).await, Ok(()));
+    // One connection that goes on trying is no different from many.
+    let mut client = Client::connect_raw_from(&server, Some("198.51.100.3"))
+        .await
+        .greeted()
+        .await;
+    for _ in 0..3 {
+        let answer = client.authenticate("ghost@example.org", "a guess").await;
+        assert!(!is_limited(&client, &answer), "{answer:?}");
+    }
+    let answer = client.authenticate(BOB, PASSWORD).await;
+    assert!(is_limited(&client, &answer), "{answer:?}");
+
+    // Then one more is allowed, once a third of the window has passed.
+    clock.advance(5 * minute - Duration::from_secs(1));
+    assert_eq!(right("198.51.100.1", EVE).await, LIMITED);
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(right("198.51.100.1", EVE).await, Ok(()));
+
+    // One account, guessed at from many addresses: five wrong attempts,
+    // and then nothing more is taken for it from an address its owner has
+    // not used, however the account is written.
+    clock.advance(15 * minute);
+    for from in ["203.0.113.1", "203.0.113.2"] {
+        assert_eq!(guess(from, ADA).await, WRONG);
+        assert_eq!(guess(from, " ADA@example.org").await, WRONG);
+    }
+    assert_eq!(guess("203.0.113.3", ADA).await, WRONG);
+    assert_eq!(guess("203.0.113.4", ADA).await, LIMITED);
+    assert_eq!(right("203.0.113.4", "Ada@Example.org").await, LIMITED);
+    // The owner still gets in from where they have before, and the
+    // attacker does not lock anyone else out.
+    assert_eq!(right(HOME, ADA).await, Ok(()));
+    assert_eq!(right("203.0.113.4", BOB).await, Ok(()));
+    // From there too, guesses are held to the address's limit.
+    for _ in 0..3 {
+        assert_eq!(guess(HOME, ADA).await, WRONG);
+    }
+    assert_eq!(guess(HOME, ADA).await, LIMITED);
+    // An address that is no account's is refused in the same way, so that
+    // a refusal says nothing about which accounts there are.
+    for from in ["203.0.113.5", "203.0.113.6"] {
+        for _ in 0..2 {
+            assert_eq!(guess(from, "ghost@example.net").await, WRONG);
+        }
+    }
+    assert_eq!(guess("203.0.113.7", "ghost@example.net").await, WRONG);
+    assert_eq!(guess("203.0.113.8", "ghost@example.net").await, LIMITED);
+
+    // The account too is open again after a time.
+    clock.advance(3 * minute);
+    assert_eq!(right("203.0.113.4", ADA).await, Ok(()));
+}
+
+#[tokio::test]
+async fn requests_are_limited() {
+    const LIMIT: u32 = 6;
+    let (server, clock) = TestServer::start_limited(Limits {
+        requests_per_minute: LIMIT,
+        ..Limits::default()
+    })
+    .await;
+    let wave = server.wave.clone();
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut bobs = bob.open(&wave).await;
+
+    // Searches, playback and opens all count, on one count.
+    let mut ada = Client::signed_in(&server, ADA).await;
+    assert_eq!(ada.finds("plan").await.len(), 1);
+    ada.history(&wave, ROOT_WAVELET, 0).await;
+    ada.history_at(&wave, ROOT_WAVELET, 2).await;
+    ada.open(&wave).await;
+    ada.request_close(&wave).await;
+    ada.waves().await;
+    ada.unread(&wave).await;
+
+    // That was six. Each kind is now refused, naming what it was about.
+    let answer = ada.request_search("plan").await;
+    assert!(is_limited(&ada, &answer), "{answer:?}");
+    let answer = ada.request_history(&wave, ROOT_WAVELET, 0).await;
+    assert!(is_limited(&ada, &answer), "{answer:?}");
+    let (answer, frame) = ada.request_history_at(&wave, ROOT_WAVELET, 2, None).await;
+    assert!(is_limited(&ada, &answer) && frame.is_none(), "{answer:?}");
+    let answer = ada.request_open(&wave).await;
+    assert!(is_limited(&ada, &answer), "{answer:?}");
+    assert!(
+        matches!(
+            &answer,
+            ServerMessage::Error { wave: Some(about), wavelet: Some(wavelet), message, .. }
+                if *about == wave && wavelet == ROOT_WAVELET && message.contains("again in 10 s")
+        ),
+        "{answer:?}"
+    );
+    // And not run: had the wavelet been opened, this change would arrive.
+    bobs.add_blip("Did anyone see this?").unwrap();
+    bob.submit(&wave, &mut bobs).await.unwrap();
+    ada.expect_silence().await;
+    // Closing is always allowed.
+    let answer = ada.request_close(&wave).await;
+    assert!(matches!(answer, ServerMessage::Closed { .. }), "{answer:?}");
+
+    // Bob is not held to what Ada has used, nor is Ada's next connection.
+    bob.waves().await;
+    let mut again = Client::signed_in(&server, ADA).await;
+    again.waves().await;
+
+    // After a sixth of a minute there is room for one more, and only one.
+    clock.advance(Duration::from_secs(10));
+    ada.waves().await;
+    let answer = ada.request_search("plan").await;
+    assert!(is_limited(&ada, &answer), "{answer:?}");
+
+    // More connections do not make for more requests without end: all of an
+    // account's together are held to a few times what one is. Signing in
+    // counts as one, and is refused when there are none left.
+    let mut served = 0;
+    'connections: for _ in 0..2 * ACCOUNT_SHARE {
+        let mut client = Client::connect(&server).await;
+        let answer = client.authenticate(EVE, PASSWORD).await;
+        if is_limited(&client, &answer) {
+            break;
+        }
+        served += 1;
+        for _ in 0..LIMIT {
+            let answer = client.request_search("plan").await;
+            if is_limited(&client, &answer) {
+                break 'connections;
+            }
+            served += 1;
+        }
+    }
+    assert_eq!(served, ACCOUNT_SHARE * LIMIT);
+    let mut client = Client::connect(&server).await;
+    let answer = client.authenticate(EVE, PASSWORD).await;
+    assert!(is_limited(&client, &answer), "{answer:?}");
+    clock.advance(Duration::from_secs(60));
+    Client::signed_in(&server, EVE).await.waves().await;
+}
+
+#[tokio::test]
+async fn password_check_does_not_hold_up_waves() {
+    // A password check that says when it has begun and then waits to be let
+    // go, for Eve only, who is known by a password of her own.
+    let (begun, mut has_begun) = tokio::sync::mpsc::unbounded_channel();
+    let (let_go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let mut guard = Guard::new(&Limits::default());
+    guard.checker = Arc::new(move |check, password| {
+        if password == "slow" {
+            begun.send(()).unwrap();
+            let _ = wait.lock().unwrap().recv_timeout(3 * PATIENCE);
+            return true;
+        }
+        check.verify(password).unwrap()
+    });
+    let server = TestServer::start_inner(false, guard).await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut eve = Client::connect(&server).await;
+    let id = eve.next_id();
+    eve.send(&ClientMessage::Authenticate {
+        id,
+        address: EVE.to_owned(),
+        password: "slow".to_owned(),
+    })
+    .await;
+    tokio::time::timeout(PATIENCE, has_begun.recv())
+        .await
+        .expect("the password was not checked")
+        .unwrap();
+
+    // While it is being checked, a wave is opened, changed and followed.
+    let mut adas = ada.open(&server.wave).await;
+    let mut bobs = bob.open(&server.wave).await;
+    let blip = adas.add_blip("Still here?").unwrap();
+    ada.submit(&server.wave, &mut adas).await.unwrap();
+    match bob.next().await {
+        Incoming::Frame(frame) if frame.kind == FrameKind::Update => {
+            bobs.import(&frame.payload).unwrap();
+        }
+        other => panic!("expected Ada's change, got {other:?}"),
+    }
+    assert_eq!(bobs.blip(blip).unwrap().text, "Still here?");
+    // The check was still going on all that time.
+    eve.expect_silence().await;
+    let_go.send(()).unwrap();
+    let answer = eve.next_control().await;
+    assert!(
+        matches!(&answer, ServerMessage::Authenticated { address, .. } if address == EVE),
+        "{answer:?}"
+    );
 }

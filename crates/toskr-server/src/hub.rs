@@ -11,20 +11,25 @@
 //! opened only by that participant, and only if they take part in the wave.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
+use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use toskr_mail::{MailConfig, Outcome, Timing};
-use toskr_store::{CONVERSATION_PREFIX, NotificationSetting, NotifyMode, QueuedMail};
+use toskr_store::{
+    CONVERSATION_PREFIX, NotificationSetting, NotifyMode, PasswordCheck, QueuedMail,
+};
 use toskr_store::{
     Contact, Head, MAX_SEARCH_HITS, Role, SearchHit, Store, StoreError, USER_DATA_PREFIX,
 };
 use toskr_wave::{HistoryEntry, Wave, WaveError, Wavelet};
 
+use crate::limits::{Guard, Limits};
 use crate::protocol::{Frame, FrameKind, Position};
 
 /// Identifies one connection for as long as it lasts.
@@ -171,11 +176,29 @@ pub(crate) struct Submitted {
     pub head: Head,
 }
 
+/// What came of an attempt to sign in.
+pub(crate) enum SignIn {
+    /// Signed in, to the account with this address as stored and this
+    /// display name.
+    Done { address: String, name: String },
+    /// The address or password is wrong.
+    Wrong,
+    /// Too many attempts have failed. The password was not checked. Another
+    /// attempt is allowed after this long.
+    Limited(Duration),
+}
+
+/// What signing in to an account needs from the store.
+struct Credentials {
+    check: PasswordCheck,
+    address: String,
+    name: String,
+}
+
 enum Command {
-    Authenticate {
+    Credentials {
         address: String,
-        password: String,
-        reply: oneshot::Sender<Option<(String, String)>>,
+        reply: oneshot::Sender<Option<Credentials>>,
     },
     Open {
         conn: ConnId,
@@ -276,18 +299,31 @@ enum Command {
 pub struct Hub {
     commands: Sender<Command>,
     next_conn: Arc<AtomicU64>,
+    pub(crate) guard: Arc<Guard>,
 }
 
 impl Hub {
     /// Starts the hub on its own thread, with `store` as the one store it
     /// serves. It makes no notification mail.
-    pub fn start(store: Store) -> std::io::Result<Self> {
-        Self::start_with(store, None)
+    pub fn start(store: Store, limits: &Limits) -> std::io::Result<Self> {
+        Self::start_with(store, None, limits)
     }
 
     /// Starts the hub, which with `mail` also makes notification mail when
     /// asked to: see [`Hub::notify`].
-    pub fn start_with(store: Store, mail: Option<MailAgent>) -> std::io::Result<Self> {
+    pub fn start_with(
+        store: Store,
+        mail: Option<MailAgent>,
+        limits: &Limits,
+    ) -> std::io::Result<Self> {
+        Self::start_guarded(store, mail, Guard::new(limits))
+    }
+
+    pub(crate) fn start_guarded(
+        store: Store,
+        mail: Option<MailAgent>,
+        guard: Guard,
+    ) -> std::io::Result<Self> {
         let (commands, inbox) = channel();
         thread::Builder::new()
             .name("toskr-hub".to_owned())
@@ -295,6 +331,7 @@ impl Hub {
         Ok(Self {
             commands,
             next_conn: Arc::new(AtomicU64::new(1)),
+            guard: Arc::new(guard),
         })
     }
 
@@ -302,20 +339,38 @@ impl Hub {
         self.next_conn.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Checks a password. Returns the account's address as stored, or `None`
-    /// if the address or password is wrong.
+    /// Checks a password given on a connection from `from`, unless too many
+    /// attempts have failed. The hub only looks the account up: the check
+    /// itself is slow, and is done on a thread of its own so that the waves
+    /// do not wait for it.
     pub(crate) async fn authenticate(
         &self,
+        from: IpAddr,
         address: String,
         password: String,
-    ) -> Option<(String, String)> {
+    ) -> SignIn {
+        let _turn = self.guard.turn().await;
+        let attempt = match self.guard.attempt(from, &address) {
+            Ok(attempt) => attempt,
+            Err(wait) => return SignIn::Limited(wait),
+        };
         let (reply, answer) = oneshot::channel();
-        self.send(Command::Authenticate {
+        self.send(Command::Credentials { address, reply });
+        let Ok(Some(account)) = answer.await else {
+            return SignIn::Wrong;
+        };
+        let Credentials {
+            check,
             address,
-            password,
-            reply,
-        });
-        answer.await.ok().flatten()
+            name,
+        } = account;
+        let checker = Arc::clone(&self.guard.checker);
+        let checked = tokio::task::spawn_blocking(move || checker(&check, &password)).await;
+        if !checked.unwrap_or(false) {
+            return SignIn::Wrong;
+        }
+        self.guard.succeeded(&attempt);
+        SignIn::Done { address, name }
     }
 
     /// Opens a wavelet for a connection and subscribes it to later updates.
@@ -482,7 +537,8 @@ impl Hub {
             .unwrap_or_else(|_| Err("the hub stopped".to_owned()))
     }
 
-    /// Up to `limit` queued messages that are due to be sent at `now`.
+    /// Up to `limit` queued messages that are due to be sent at `now`, less
+    /// what is over a recipient's daily limit, which is given up.
     pub async fn due_mail(&self, now: i64, limit: usize) -> Vec<QueuedMail> {
         let (reply, answer) = oneshot::channel();
         self.send(Command::DueMail { now, limit, reply });
@@ -604,12 +660,8 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
     let mut open_wavelets: OpenWavelets<'_> = HashMap::new();
     while let Ok(command) = inbox.recv() {
         match command {
-            Command::Authenticate {
-                address,
-                password,
-                reply,
-            } => {
-                let _ = reply.send(authenticate(store, &address, &password));
+            Command::Credentials { address, reply } => {
+                let _ = reply.send(credentials(store, &address));
             }
             Command::Open {
                 conn,
@@ -749,7 +801,11 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
                 let _ = reply.send(made);
             }
             Command::DueMail { now, limit, reply } => {
-                let due = store.due_mail(now, limit).unwrap_or_else(|err| {
+                let per_day = mail
+                    .map_or_else(Timing::default, |agent| agent.timing)
+                    .per_day;
+                let due = toskr_mail::mail_to_send(store, now, limit, per_day);
+                let due = due.unwrap_or_else(|err| {
                     eprintln!("toskr-server: the mail queue could not be read: {err}");
                     Vec::new()
                 });
@@ -809,17 +865,15 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
     }
 }
 
-/// Checks a password and returns the account's address as stored and its
-/// display name.
-fn authenticate(store: &Store, address: &str, password: &str) -> Option<(String, String)> {
-    if !store.verify_password(address, password).unwrap_or(false) {
-        return None;
-    }
-    store
-        .account(address)
-        .ok()
-        .flatten()
-        .map(|account| (account.address, account.display_name))
+/// What signing in to the account at `address` needs, if there is one.
+fn credentials(store: &Store, address: &str) -> Option<Credentials> {
+    let check = store.password_check(address).ok().flatten()?;
+    let account = store.account(address).ok().flatten()?;
+    Some(Credentials {
+        check,
+        address: account.address,
+        name: account.display_name,
+    })
 }
 
 /// Whether `address`, a signed-in account's address as stored, may open the

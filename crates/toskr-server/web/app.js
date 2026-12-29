@@ -178,8 +178,9 @@ async function lostConnection() {
     await new Promise((resolve) => setTimeout(resolve, wait));
     wait = Math.min(wait * 2, 8000);
     if (!state.credentials) break;
+    let connection = null;
     try {
-      const connection = await connect();
+      connection = await connect();
       await connection.authenticate(state.credentials.address, state.credentials.password);
       state.connection = connection;
       status("");
@@ -190,6 +191,8 @@ async function lostConnection() {
       loadNotifications();
       break;
     } catch (error) {
+      // Refused, for now or for good: the next try has its own connection.
+      if (state.connection !== connection) connection?.close();
       if (error instanceof ServerError && error.code === "bad-credentials") {
         signOut();
         $("sign-in-problem").textContent = "Please sign in again.";
@@ -1173,7 +1176,12 @@ async function fetchPast(open, playback, seq) {
       conversation.doc.free?.();
     }
   } catch (error) {
-    if (state.open === open && open.playback === playback) {
+    if (error instanceof ServerError && error.code === "rate-limited") {
+      // Dragging the slider can ask faster than the server allows. The step
+      // wanted by then is fetched after a moment.
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      playback.wanted = playback.at;
+    } else if (state.open === open && open.playback === playback) {
       $("wave-problem").textContent = `That step could not be read: ${error.message}`;
       if (error instanceof ServerError && error.code === "forbidden") {
         closePlayback();

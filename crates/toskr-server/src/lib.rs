@@ -6,18 +6,22 @@
 //! the wavelet open. The wire format is described in [`protocol`].
 //!
 //! All state lives in the [`Hub`], a single thread that owns the store. The
-//! connection tasks here only translate between the socket and the hub.
+//! connection tasks here only translate between the socket and the hub, and
+//! hold each client to the [`Limits`].
 
 mod hub;
+mod limits;
 pub mod protocol;
 pub mod web;
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::get;
 use tokio::net::TcpListener;
@@ -27,9 +31,11 @@ use toskr_store::{Head, NotifyMode, Role, Store};
 use toskr_wave::HistoryEvent;
 
 use crate::hub::{
-    CaughtUp, ConnId, ContactChange, MembershipChange, Refusal, Updates, WaveletName,
+    CaughtUp, ConnId, ContactChange, MembershipChange, Refusal, SignIn, Updates, WaveletName,
 };
 pub use crate::hub::{Hub, MailAgent};
+use crate::limits::Used;
+pub use crate::limits::{ACCOUNT_SHARE, Limits};
 use crate::protocol::{
     CatchUp, ClientMessage, ContactEntry, ErrorCode, Frame, FrameKind, HistoryItem,
     MAX_HISTORY_ENTRIES, MAX_MESSAGE_BYTES, MAX_PRESENCE_BYTES, PROTOCOL_VERSION, Participant,
@@ -38,8 +44,13 @@ use crate::protocol::{
 
 /// Serves `store` to clients connecting to `listener` until the task is
 /// dropped or the listener fails. No notification mail is sent.
-pub async fn serve(listener: TcpListener, store: Store) -> std::io::Result<()> {
-    axum::serve(listener, router(Hub::start(store)?)).await
+pub async fn serve(listener: TcpListener, store: Store, limits: &Limits) -> std::io::Result<()> {
+    serve_hub(listener, Hub::start(store, limits)?).await
+}
+
+async fn serve_hub(listener: TcpListener, hub: Hub) -> std::io::Result<()> {
+    let service = router(hub).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, service).await
 }
 
 /// How a server sends notification mail.
@@ -64,6 +75,7 @@ pub async fn serve_with_mail<T>(
     listener: TcpListener,
     store: Store,
     mail: MailSetup<T>,
+    limits: &Limits,
 ) -> std::io::Result<()>
 where
     T: Transport + Send + Sync + 'static,
@@ -74,9 +86,10 @@ where
             config: mail.config,
             timing: mail.timing,
         }),
+        limits,
     )?;
     let agent = tokio::spawn(mail_rounds(hub.clone(), mail.transport, mail.every));
-    let served = axum::serve(listener, router(hub)).await;
+    let served = serve_hub(listener, hub).await;
     agent.abort();
     served
 }
@@ -117,7 +130,8 @@ async fn mail_rounds<T: Transport>(hub: Hub, transport: T, every: Duration) {
     }
 }
 
-/// The server's routes, bound to a hub.
+/// The server's routes, bound to a hub. They are to be served with each
+/// connection's address, by `into_make_service_with_connect_info`.
 pub fn router(hub: Hub) -> Router {
     Router::new()
         .route("/ws", get(upgrade))
@@ -125,14 +139,20 @@ pub fn router(hub: Hub) -> Router {
         .merge(web::routes())
 }
 
-async fn upgrade(upgrade: WebSocketUpgrade, State(hub): State<Hub>) -> Response {
+async fn upgrade(
+    upgrade: WebSocketUpgrade,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(hub): State<Hub>,
+) -> Response {
+    let from = hub.guard.address(peer, &headers);
     // A message up to twice the limit is read so that it can be refused
     // with an answer. A longer one is not read at all: the connection is
     // closed.
     upgrade
         .max_message_size(2 * MAX_MESSAGE_BYTES)
         .max_frame_size(2 * MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| connection(socket, hub))
+        .on_upgrade(move |socket| connection(socket, hub, from))
 }
 
 /// What to send back for a message, and whether to close the connection
@@ -159,9 +179,11 @@ impl Answer {
 }
 
 /// One client connection, from upgrade to close.
-async fn connection(mut socket: WebSocket, hub: Hub) {
+async fn connection(mut socket: WebSocket, hub: Hub, from: IpAddr) {
     let mut session = Session {
         conn: hub.new_connection(),
+        from,
+        requests: hub.guard.new_connection(),
         hub,
         greeted: false,
         user: None,
@@ -206,6 +228,10 @@ async fn connection(mut socket: WebSocket, hub: Hub) {
 struct Session {
     hub: Hub,
     conn: ConnId,
+    /// The address failed sign-ins on the connection are counted under.
+    from: IpAddr,
+    /// What the connection has used of the requests it may make.
+    requests: Used,
     /// Whether the client has said hello with a version the server speaks.
     greeted: bool,
     /// The signed-in address, once `authenticate` has succeeded.
@@ -244,6 +270,53 @@ impl<'a> About<'a> {
             wave: Some(wave),
             wavelet: Some(wavelet),
         }
+    }
+
+    /// The request a message makes, if it is one that counts against the
+    /// limit on requests. Signing in has limits of its own, and leaving a
+    /// wavelet is always allowed: it makes less work, not more.
+    fn counted(message: &'a ClientMessage) -> Option<Self> {
+        match message {
+            ClientMessage::Hello { .. }
+            | ClientMessage::Authenticate { .. }
+            | ClientMessage::Close { .. } => None,
+            ClientMessage::Open {
+                id, wave, wavelet, ..
+            }
+            | ClientMessage::History {
+                id, wave, wavelet, ..
+            }
+            | ClientMessage::HistoryAt {
+                id, wave, wavelet, ..
+            }
+            | ClientMessage::AddParticipant {
+                id, wave, wavelet, ..
+            }
+            | ClientMessage::RemoveParticipant {
+                id, wave, wavelet, ..
+            }
+            | ClientMessage::SetRole {
+                id, wave, wavelet, ..
+            } => Some(Self::wavelet(*id, wave, wavelet)),
+            ClientMessage::Unread { id, wave } => Some(Self::wave(*id, wave)),
+            ClientMessage::Waves { id }
+            | ClientMessage::CreateWave { id, .. }
+            | ClientMessage::Notifications { id }
+            | ClientMessage::SetNotifications { id, .. }
+            | ClientMessage::Search { id, .. }
+            | ClientMessage::Contacts { id }
+            | ClientMessage::AddContact { id, .. }
+            | ClientMessage::RemoveContact { id, .. } => Some(Self::request(*id)),
+        }
+    }
+
+    /// Refuses for having asked too often.
+    fn limited(self, what: &str, wait: Duration) -> Message {
+        let seconds = wait.as_secs_f64().ceil();
+        self.refuse(
+            ErrorCode::RateLimited,
+            &format!("too many {what}: try again in {seconds} s"),
+        )
     }
 
     fn refuse(self, code: ErrorCode, message: &str) -> Message {
@@ -328,6 +401,13 @@ impl Session {
                 about.refuse(ErrorCode::BadRequest, "the message is not a known request"),
             );
         };
+        if self.greeted
+            && let Some(user) = &self.user
+            && let Some(about) = About::counted(&message)
+            && let Err(wait) = self.hub.guard.request(&mut self.requests, user)
+        {
+            return Answer::one(about.limited("requests", wait));
+        }
         match message {
             ClientMessage::Hello { id, version } => {
                 if version != PROTOCOL_VERSION {
@@ -372,17 +452,21 @@ impl Session {
                 id,
                 address,
                 password,
-            } => match self.hub.authenticate(address, password).await {
-                Some((address, name)) => {
+            } => match self.hub.authenticate(self.from, address, password).await {
+                SignIn::Done { address, name } => {
                     self.user = Some(address.clone());
                     Answer::one(control(&ServerMessage::Authenticated { id, address, name }))
                 }
-                None => {
+                SignIn::Wrong => {
                     self.user = None;
                     Answer::one(About::request(id).refuse(
                         ErrorCode::BadCredentials,
                         "the address or password is wrong",
                     ))
+                }
+                SignIn::Limited(wait) => {
+                    self.user = None;
+                    Answer::one(About::request(id).limited("sign-in attempts", wait))
                 }
             },
             ClientMessage::Open {

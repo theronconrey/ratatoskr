@@ -158,7 +158,7 @@ fn web_assets_are_embedded_in_the_binary_and_served_from_an_empty_directory() {
     let status = toskr(&["mail", "status"]).output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&status.stdout).trim(),
-        "toskr: mail queue: 0 waiting, 0 sent, 0 given up"
+        "toskr: mail queue: 0 waiting, 0 sent, 0 given up, 0 withheld by the daily limit"
     );
     // A key that cannot be read stops the server before it serves, with
     // the reason.
