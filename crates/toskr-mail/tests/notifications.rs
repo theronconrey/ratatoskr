@@ -17,8 +17,8 @@ use mail_auth::{
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use toskr_mail::{
-    DkimError, DkimKey, MAX_ATTEMPTS, MailConfig, Relay, SmtpRelay, Timing, Transport, compose,
-    due_notices, notify, record_outcome, retry_delay,
+    DkimError, DkimKey, MAX_ATTEMPTS, MailConfig, Relay, SendError, SmtpRelay, Timing, Transport,
+    compose, due_notices, mail_to_send, notify, record_outcome, retry_delay,
 };
 use toskr_store::{NotifyMode, QueuedMail, ROOT_WAVELET, Store};
 use toskr_wave::{Wave, Wavelet};
@@ -1312,4 +1312,67 @@ fn one_wave_that_cannot_be_read_does_not_stop_the_rest_being_told() {
     assert_eq!(store.due_mail(i64::MAX, 10).unwrap().len(), 2);
     drop(store);
     cleanup(&path);
+}
+
+#[test]
+fn mail_to_one_recipient_is_limited() {
+    const LIMIT: u32 = 3;
+    let store = store();
+    let t0 = now();
+    let shared = "shared@mail.example.net";
+    let other = "other@mail.example.net";
+    let queue = |to: &str, count: usize, at: i64| {
+        for _ in 0..count {
+            store
+                .enqueue_mail("notifications@example.org", to, b"news", at)
+                .unwrap();
+        }
+    };
+    // One round of the agent, with a relay that takes everything: how many
+    // mails went to each of the two.
+    let round = |at: i64, room: usize| {
+        let sending = mail_to_send(&store, at, room, LIMIT).unwrap();
+        for mail in &sending {
+            assert_eq!(mail.message, b"news");
+            record_outcome(&store, mail, &Ok(()), at).unwrap();
+        }
+        let to = |who: &str| sending.iter().filter(|mail| mail.recipient == who).count();
+        (to(shared), to(other))
+    };
+
+    // Three go to one recipient; the rest do not, and are counted. They do
+    // not stand in the way of someone else's mail behind them, even in a
+    // round with room for few.
+    queue(shared, 8, t0);
+    queue(other, 1, t0);
+    assert_eq!(round(t0, 4), (3, 1));
+    let counts = store.mail_counts().unwrap();
+    assert_eq!((counts.sent, counts.withheld), (4, 5));
+    assert_eq!((counts.waiting, counts.failed), (0, 0));
+
+    // More on the same day is withheld too, and what was withheld does not
+    // go out later.
+    queue(shared, 1, t0 + HOUR);
+    assert_eq!(round(t0 + HOUR, 20), (0, 0));
+    assert_eq!(round(t0 + DAY - 1, 20), (0, 0));
+    assert_eq!(store.mail_counts().unwrap().withheld, 6);
+
+    // A day after the first ones, there is room again.
+    queue(shared, 1, t0 + DAY);
+    assert_eq!(round(t0 + DAY, 20), (1, 0));
+
+    // Mail that waited out a relay's absence, made over several days, is
+    // still held to one day's worth when the relay is back.
+    let away = Err(SendError {
+        permanent: false,
+        reason: "out of reach".to_owned(),
+    });
+    let t1 = t0 + 10 * DAY;
+    queue(other, 2, t1);
+    for mail in mail_to_send(&store, t1, 20, LIMIT).unwrap() {
+        record_outcome(&store, &mail, &away, t1).unwrap();
+    }
+    queue(other, 2, t1 + DAY);
+    assert_eq!(round(t1 + DAY, 20), (0, 3));
+    assert_eq!(store.mail_counts().unwrap().withheld, 7);
 }

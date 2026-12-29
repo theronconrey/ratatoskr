@@ -10,7 +10,8 @@
 //!    message, signs it with DKIM, puts it in the store's queue and records
 //!    what the participant has now been told.
 //! 2. Whoever runs the agent takes messages that are due from the queue
-//!    and hands each to a [`Transport`], such as an [`SmtpRelay`].
+//!    with [`mail_to_send`], which holds back what is over one recipient's
+//!    daily limit, and hands each to a [`Transport`], such as an [`SmtpRelay`].
 //! 3. [`record_outcome`] writes down what happened: sent, to be tried
 //!    again later, or given up.
 //!
@@ -27,8 +28,8 @@ pub use dkim::{DkimError, DkimKey};
 pub use message::{MailConfig, compose};
 pub use notices::{BlipNotice, Notice, Timing, WaveNotice, due_notices, notify};
 pub use send::{
-    MAX_ATTEMPTS, Outcome, Relay, RelaySecurity, SendError, SmtpRelay, Transport, record_outcome,
-    retry_delay,
+    MAX_ATTEMPTS, Outcome, Relay, RelaySecurity, SendError, SmtpRelay, Transport, mail_to_send,
+    record_outcome, retry_delay,
 };
 
 use std::fmt;

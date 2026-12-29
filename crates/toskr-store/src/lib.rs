@@ -34,7 +34,7 @@ pub use mail::{
 pub use search::{MAX_QUERY_BYTES, MAX_SEARCH_HITS, SEARCH_INDEX_VERSION, SearchHit};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// The longest name a local account can have, in bytes. This is also the
 /// limit on the part of an email address before the `@`.
@@ -418,6 +418,18 @@ CREATE TABLE outbound_mail (
 CREATE INDEX outbound_mail_due ON outbound_mail (next_attempt_at)
     WHERE sent_at IS NULL AND failed_at IS NULL;
 PRAGMA user_version = 12;
+COMMIT;
+";
+
+/// Version 13: mail that was given up because its recipient had already
+/// been sent as much as the daily limit allows is told apart from mail that
+/// could not be sent, and what a recipient has been sent is quick to count.
+const SCHEMA_V13: &str = "
+BEGIN;
+ALTER TABLE outbound_mail ADD COLUMN withheld INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX outbound_mail_sent ON outbound_mail (recipient, sent_at)
+    WHERE sent_at IS NOT NULL;
+PRAGMA user_version = 13;
 COMMIT;
 ";
 
@@ -965,6 +977,25 @@ pub struct Verified {
     pub without_content: u64,
 }
 
+/// Checks passwords for one account. It holds the account's password hash,
+/// which it does not give out; it has no `Debug`, which would put the hash
+/// in logs.
+pub struct PasswordCheck {
+    hash: String,
+}
+
+impl PasswordCheck {
+    /// Whether `password` is the account's password. This takes a while and
+    /// a good deal of memory: that is what makes guessing expensive.
+    pub fn verify(&self, password: &str) -> Result<bool> {
+        let parsed = PasswordHash::new(&self.hash)
+            .map_err(|err| StoreError::PasswordHash(err.to_string()))?;
+        Ok(Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok())
+    }
+}
+
 /// An open store.
 pub struct Store {
     conn: Connection,
@@ -1038,6 +1069,9 @@ impl Store {
             }
             if found < 12 {
                 conn.execute_batch(SCHEMA_V12)?;
+            }
+            if found < 13 {
+                conn.execute_batch(SCHEMA_V13)?;
             }
             let broken: Option<String> = conn
                 .query_row(
@@ -1142,6 +1176,15 @@ impl Store {
     /// Whether `password` is the password of the account at `address`.
     /// An unknown address is simply `false`.
     pub fn verify_password(&self, address: &str, password: &str) -> Result<bool> {
+        self.password_check(address)?
+            .map_or(Ok(false), |check| check.verify(password))
+    }
+
+    /// What it takes to check a password for the account at `address`, or
+    /// `None` if there is no such account. Fetching it is quick. Using it is
+    /// slow on purpose and needs no store, so a server can do that part
+    /// away from the thread that owns the store.
+    pub fn password_check(&self, address: &str) -> Result<Option<PasswordCheck>> {
         let address = normalize_address(address)?;
         let stored: Option<String> = self
             .conn
@@ -1151,14 +1194,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        let Some(stored) = stored else {
-            return Ok(false);
-        };
-        let parsed =
-            PasswordHash::new(&stored).map_err(|err| StoreError::PasswordHash(err.to_string()))?;
-        Ok(Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok())
+        Ok(stored.map(|hash| PasswordCheck { hash }))
     }
 
     /// Records a new wave hosted by this server, with its `conv+root`

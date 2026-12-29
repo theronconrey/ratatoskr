@@ -288,6 +288,46 @@ pub fn retry_delay(attempts: u32) -> Option<i64> {
     WAITS.get(attempts.saturating_sub(1) as usize).copied()
 }
 
+/// The span a recipient's mail is counted over, in seconds.
+const DAY: i64 = 86_400;
+
+/// Up to `limit` queued messages to send at `now`, oldest first. A message
+/// whose recipient has already been sent `per_day` in the last 24 hours is
+/// not among them: it is given up there and then, and counted as withheld.
+///
+/// This is asked when mail is about to go out, not when it is made, so that
+/// mail held up by a relay that was away does not all go out on top of the
+/// day's own. The outcome of every message returned must be recorded before
+/// asking again, or it is not counted.
+pub fn mail_to_send(
+    store: &Store,
+    now: i64,
+    limit: usize,
+    per_day: u32,
+) -> Result<Vec<QueuedMail>, StoreError> {
+    loop {
+        let mut sending: Vec<QueuedMail> = Vec::new();
+        let mut withheld = false;
+        for mail in store.due_mail(now, limit)? {
+            let already = store.mail_sent_since(&mail.recipient, now - DAY)?
+                + sending
+                    .iter()
+                    .filter(|other| other.recipient == mail.recipient)
+                    .count() as u64;
+            if already < u64::from(per_day) {
+                sending.push(mail);
+            } else {
+                store.mail_withheld(mail.id, now)?;
+                withheld = true;
+            }
+        }
+        // What was withheld took up room that mail behind it can have.
+        if !withheld {
+            return Ok(sending);
+        }
+    }
+}
+
 /// What became of one attempt to send a queued message.
 pub type Outcome = Result<(), SendError>;
 

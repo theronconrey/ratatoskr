@@ -35,7 +35,7 @@ pub const MAX_BLIPS_QUOTED: usize = 8;
 /// The most characters of a message that a mail quotes.
 pub const MAX_QUOTE_CHARS: usize = 240;
 
-/// The delays the rules use, in seconds.
+/// The delays the rules use, in seconds, and the most mail they allow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
     /// How long a wave must have been quiet before a mail about it is
@@ -48,6 +48,9 @@ pub struct Timing {
     pub hourly: i64,
     /// The least time between two daily mails.
     pub daily: i64,
+    /// The most mails sent to one recipient in any 24 hours, whichever
+    /// accounts they are for. See [`crate::mail_to_send`].
+    pub per_day: u32,
 }
 
 impl Default for Timing {
@@ -57,6 +60,7 @@ impl Default for Timing {
             max_wait: 300,
             hourly: 3600,
             daily: 86_400,
+            per_day: 100,
         }
     }
 }

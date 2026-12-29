@@ -290,7 +290,8 @@ fn what_was_told_and_the_mail_queue_are_kept() {
         MailCounts {
             waiting: 0,
             sent: sent_before + 1,
-            failed: 1
+            failed: 1,
+            withheld: 0,
         }
     );
     // A given-up message is not revived by a late report.
@@ -301,7 +302,8 @@ fn what_was_told_and_the_mail_queue_are_kept() {
         MailCounts {
             waiting: 0,
             sent: sent_before + 1,
-            failed: 1
+            failed: 1,
+            withheld: 0,
         }
     );
 }

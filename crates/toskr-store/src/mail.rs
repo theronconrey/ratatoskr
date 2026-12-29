@@ -99,6 +99,9 @@ pub struct MailCounts {
     pub waiting: u64,
     pub sent: u64,
     pub failed: u64,
+    /// Not sent, because the recipient had been sent as many as they may
+    /// be in a day.
+    pub withheld: u64,
 }
 
 impl Store {
@@ -408,21 +411,46 @@ impl Store {
         Ok(())
     }
 
-    /// How many messages the queue holds waiting, sent and given up.
+    /// How many messages were handed over for `recipient` after `since`.
+    pub fn mail_sent_since(&self, recipient: &str, since: i64) -> Result<u64> {
+        let sent: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM outbound_mail WHERE recipient = ?1 AND sent_at > ?2",
+            params![recipient, since],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(sent).unwrap_or(0))
+    }
+
+    /// Records that a queued message is not to be sent, because its
+    /// recipient has been sent as many as they may be. Its content is not
+    /// kept.
+    pub fn mail_withheld(&self, id: i64, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbound_mail SET failed_at = ?2, withheld = 1, message = x''
+             WHERE id = ?1 AND sent_at IS NULL AND failed_at IS NULL",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    /// How many messages the queue holds waiting, sent, given up and
+    /// withheld.
     pub fn mail_counts(&self) -> Result<MailCounts> {
-        let (waiting, sent, failed): (i64, i64, i64) = self.conn.query_row(
+        let (waiting, sent, failed, withheld): (i64, i64, i64, i64) = self.conn.query_row(
             "SELECT COALESCE(SUM(sent_at IS NULL AND failed_at IS NULL), 0),
                     COALESCE(SUM(sent_at IS NOT NULL), 0),
-                    COALESCE(SUM(failed_at IS NOT NULL), 0)
+                    COALESCE(SUM(failed_at IS NOT NULL AND withheld = 0), 0),
+                    COALESCE(SUM(withheld), 0)
              FROM outbound_mail",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         let count = |n: i64| u64::try_from(n).unwrap_or(0);
         Ok(MailCounts {
             waiting: count(waiting),
             sent: count(sent),
             failed: count(failed),
+            withheld: count(withheld),
         })
     }
 
