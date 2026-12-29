@@ -51,6 +51,10 @@ changes to their waves: never, as they happen, hourly or daily. Sending
 that mail needs a relay, a signing key and a DNS record:
 `docs/operations/notification-mail.md` has the steps.
 
+The server limits failed sign-ins, requests and mail:
+`docs/operations/limits.md` says how much, and how to change it. If the
+server is behind a reverse proxy, name the proxy with `--trusted-proxy`.
+
 `crates/toskr-server/web-test/two-browsers.mjs` drives the same check with
 two headless Chrome instances, if you have Node 22 or later and Chrome.
 `playback.mjs` beside it drives the history, and `search.mjs` search and

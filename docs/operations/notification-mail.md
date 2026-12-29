@@ -108,6 +108,10 @@ password, say), so the mail is kept and tried again once that is put right.
 An attempt that has not finished in three minutes is ended and counts as a
 failed try.
 
+At most 100 mails go to one recipient in 24 hours. The rest are not sent
+and are counted as withheld. [`limits.md`](limits.md) says more, and how to
+change it.
+
 ## The delivery check for G1.8
 
 G1.8's last check, `delivered`, is that a notification reached a real
