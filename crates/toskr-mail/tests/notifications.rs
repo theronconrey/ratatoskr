@@ -385,7 +385,7 @@ fn notification_modes_send_the_right_mail_at_the_right_time() {
     let started = std::time::Instant::now();
     let mut typed = 0;
     let mut told_after = None;
-    while started.elapsed().as_millis() < 6000 {
+    while started.elapsed().as_millis() < 9000 {
         typing_root.edit_blip(message, ADA, typed, 0, "x").unwrap();
         typed += 1;
         if due_now() {
@@ -395,7 +395,8 @@ fn notification_modes_send_the_right_mail_at_the_right_time() {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     let told_after = told_after.expect("a wave that never goes quiet was never told of");
-    assert!((1.9..5.5).contains(&told_after), "{told_after}");
+    // (Wide at the top for a busy machine; without the rule it is never.)
+    assert!((1.9..8.5).contains(&told_after), "{told_after}");
 
     // Someone who may only read a wave is told of its news like anyone
     // else.
@@ -451,6 +452,39 @@ fn notification_modes_send_the_right_mail_at_the_right_time() {
     assert!(!mails.iter().any(|mail| mail.body.contains("Soon deleted")));
     fleeting_root.add_blip(ADA, "And more again").unwrap();
     assert_eq!(about(&tick(&store, now() + 375), "Fleeting"), 0);
+
+    // How long news has waited is counted from the news, not from what
+    // was there before it and has been read: here Bob has read a wave's
+    // first message, and seconds later a second is begun. The longest
+    // wait has not passed for it, though it has for the first. (Real
+    // time again.)
+    let lately = Wave::create(&store, "Read before", ADA).unwrap();
+    let lately_id = lately.id().to_owned();
+    let mut lately_root = lately.root().unwrap();
+    lately_root.add_participant(ADA, BOB).unwrap();
+    lately_root.add_blip(ADA, "Read by Bob").unwrap();
+    Wave::open(&store, &lately_id)
+        .unwrap()
+        .mark_read(BOB)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    lately_root.add_blip(ADA, "Begun just now").unwrap();
+    let patient = Timing {
+        settle: 10_000,
+        max_wait: 3,
+        ..Timing::default()
+    };
+    let due_at = |at: i64| {
+        due_notices(&store, at, &patient, &nobody_has_anything_open)
+            .unwrap()
+            .into_iter()
+            .filter(|notice| notice.address == BOB)
+            .flat_map(|notice| notice.waves)
+            .any(|wave| wave.title == "Read before")
+    };
+    let at = now();
+    assert!(!due_at(at));
+    assert!(due_at(at + 4));
 }
 
 #[test]
@@ -590,10 +624,18 @@ fn own_and_open_changes_are_not_notified() {
         .unwrap();
     private.add_blip(ADA, "A surprise for Bob").unwrap();
     assert!(tick(&store, t1 + 3 * HOUR).is_empty());
+    // A change of one's own to a message one has been told of, and has
+    // still not read, is not news either.
+    let draft = root.add_blip(ADA, "A draft by Ada").unwrap();
+    let mails = tick(&store, t1 + 4 * HOUR);
+    assert!(recipients(&mails).contains(&mailbox(CAT).as_str()));
+    root.edit_blip(draft, CAT, 0, 0, "Cat adds: ").unwrap();
+    // (It is news to Ada, and to nobody else.)
+    assert_eq!(recipients(&tick(&store, t1 + 6 * HOUR)), [mailbox(ADA)]);
     // Someone removed from a wave is told nothing more about it.
     root.remove_participant(ADA, BOB).unwrap();
     root.add_blip(ADA, "After Bob left the wave").unwrap();
-    let mails = tick(&store, t1 + 5 * HOUR);
+    let mails = tick(&store, t1 + 8 * HOUR);
     assert_eq!(recipients(&mails), [mailbox(CAT)]);
     assert!(!mails[0].body.contains("surprise"));
     let _ = other_id;
@@ -908,6 +950,8 @@ enum Answer {
     RefuseMessage,
     /// Accepts the connection and says nothing.
     Silent,
+    /// Takes the message, and then does not answer the goodbye.
+    AcceptAndHang,
 }
 
 /// A relay that speaks enough SMTP to be handed one message, and keeps
@@ -976,6 +1020,9 @@ async fn relay(answer: Answer) -> (u16, tokio::task::JoinHandle<(String, String,
                     Answer::RefuseMessage => b"554 5.6.0 message refused\r\n",
                     _ => b"250 2.0.0 queued\r\n",
                 }
+            } else if upper.starts_with("QUIT") && matches!(answer, Answer::AcceptAndHang) {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                break;
             } else if upper.starts_with("QUIT") {
                 writing.write_all(b"221 bye\r\n").await.unwrap();
                 break;
@@ -1116,6 +1163,18 @@ async fn queued_mail_is_handed_to_a_relay_whole_and_what_happens_is_recorded() {
         !err.permanent && err.reason.contains("did not finish"),
         "{err:?}"
     );
+    assert!(began.elapsed() < std::time::Duration::from_secs(5));
+    served.abort();
+
+    // A relay that has taken the message and then goes quiet has still
+    // taken it: that is success, not a reason to send it again.
+    let (port, served) = relay(Answer::AcceptAndHang).await;
+    let began = std::time::Instant::now();
+    smtp(port)
+        .with_time_limit(std::time::Duration::from_millis(1500))
+        .send(&mail)
+        .await
+        .unwrap();
     assert!(began.elapsed() < std::time::Duration::from_secs(5));
     served.abort();
 

@@ -305,3 +305,37 @@ fn what_was_told_and_the_mail_queue_are_kept() {
         }
     );
 }
+
+#[test]
+fn mail_that_has_been_sent_or_given_up_keeps_no_content() {
+    // In a file, to look at what is kept without going through the store.
+    let path = std::env::temp_dir().join(format!("toskr-store-mail-{}.sqlite", std::process::id()));
+    let cleanup = |path: &std::path::Path| {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(Store::search_index_path(path));
+    };
+    cleanup(&path);
+    let store = Store::open(&path, "example.org").unwrap();
+    let sent = store
+        .enqueue_mail("from@example.org", "to@example.net", b"what was said", 10)
+        .unwrap();
+    let given_up = store
+        .enqueue_mail("from@example.org", "to@example.net", b"what was said", 10)
+        .unwrap();
+    let lengths = || -> Vec<i64> {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mut rows = conn
+            .prepare("SELECT length(message) FROM outbound_mail ORDER BY id")
+            .unwrap();
+        rows.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(lengths(), [13, 13]);
+    store.mail_sent(sent, 20).unwrap();
+    store.mail_failed(given_up, "refused", 20, None).unwrap();
+    assert_eq!(lengths(), [0, 0]);
+    drop(store);
+    cleanup(&path);
+}

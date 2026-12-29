@@ -209,6 +209,19 @@ impl SmtpRelay {
         Ok(())
     }
 
+    /// Says goodbye to a relay that has taken the message. The message is
+    /// the relay's from the moment it said so: how the goodbye goes, or
+    /// whether it is answered at all, changes nothing, so it is neither
+    /// waited for nor counted against the time limit.
+    fn leave<T>(client: mail_send::SmtpClient<T>)
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(10), client.quit()).await;
+        });
+    }
+
     async fn attempt(&self, mail: &QueuedMail) -> Result<(), SendError> {
         let session = |err: mail_send::Error| classify(Step::Session, &err);
         let mut builder = SmtpClientBuilder::new(self.relay.host.as_str(), self.relay.port)
@@ -226,12 +239,12 @@ impl SmtpRelay {
             RelaySecurity::Plain => {
                 let mut client = builder.connect_plain().await.map_err(session)?;
                 Self::hand_over(&mut client, mail).await?;
-                let _ = client.quit().await;
+                Self::leave(client);
             }
             RelaySecurity::StartTls | RelaySecurity::Tls => {
                 let mut client = builder.connect().await.map_err(session)?;
                 Self::hand_over(&mut client, mail).await?;
-                let _ = client.quit().await;
+                Self::leave(client);
             }
         }
         Ok(())

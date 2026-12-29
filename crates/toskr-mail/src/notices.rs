@@ -134,6 +134,13 @@ fn wave_news(
     let mut positions = Vec::new();
     let mut newest = i64::MIN;
     let mut oldest = i64::MAX;
+    // Where they have read to, if they have ever marked anything read.
+    let own = format!("{USER_DATA_PREFIX}{address}");
+    let reads = if store.wavelets(&meta.id)?.contains(&own) {
+        Some(Wavelet::open(store, &meta.id, &own)?)
+    } else {
+        None
+    };
     for (wavelet_id, unread_blips) in unread {
         if unread_blips.is_empty() {
             continue;
@@ -141,6 +148,10 @@ fn wave_news(
         let wavelet = Wavelet::open(store, &meta.id, &wavelet_id)?;
         let already = told_at(&wavelet_id);
         let mut highest = already;
+        // The earliest position any of the news can be from: for each
+        // changed message, after what they were last told and after what
+        // they have read of it.
+        let mut news_after = u64::MAX;
         for id in unread_blips {
             // The position of the last change by someone else, and who
             // made it.
@@ -152,6 +163,10 @@ fn wave_news(
                 continue;
             }
             highest = highest.max(seq);
+            let seen = reads
+                .as_ref()
+                .map_or(0, |reads| reads.read_position(&wavelet_id, id));
+            news_after = news_after.min(seen.max(already));
             changed += 1;
             let entry = store
                 .log_entries(&meta.id, &wavelet_id, seq - 1, 1)?
@@ -182,10 +197,11 @@ fn wave_news(
         }
         if highest > already {
             // The oldest news is the first change by anyone else since
-            // they were last told: a message still being written has been
-            // news since its first word, not its latest.
+            // they were last told or last read: a message still being
+            // written has been news since its first word, not its latest,
+            // and what they had read before it was begun is not news.
             if let Some(at) =
-                store.first_change_by_others_after(&meta.id, &wavelet_id, already, address)?
+                store.first_change_by_others_after(&meta.id, &wavelet_id, news_after, address)?
             {
                 oldest = oldest.min(at);
             }

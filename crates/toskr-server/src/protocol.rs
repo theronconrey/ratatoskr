@@ -190,7 +190,8 @@
 //!
 //! A wavelet stays open on a connection until the connection ends or the
 //! client sends `close` for it, which is answered with `closed`. After
-//! that its changes are not sent, an update for it is refused as for any
+//! that its changes are not sent, apart from any already on their way,
+//! which may arrive after `closed`; an update for it is refused as for any
 //! wavelet that is not open, and the others who have it open are told the
 //! connection has gone from it, by a presence with nothing in it. Closing
 //! a wavelet that is not open is answered the same way and does nothing.

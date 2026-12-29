@@ -498,6 +498,10 @@ async function openWave(wave, previous) {
   } catch (error) {
     if (state.connection !== connection) return;
     closePlayback();
+    // Neither the wave that was open before nor whatever part of this one
+    // did open is in front of the user now.
+    closeOnServer(state.open);
+    if (!state.open || state.open.wave !== wave) closeOnServer({ wave });
     state.open = null;
     $("open-wave").hidden = true;
     $("no-wave").hidden = false;
