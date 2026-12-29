@@ -1067,6 +1067,17 @@ impl Document {
         own.max(self.all_read_position(wavelet))
     }
 
+    /// The latest position at which anything of conversation `wavelet`
+    /// was marked read, one blip or all of it: how far the conversation
+    /// had got when its reader was last seen reading it. 0 if never.
+    pub fn latest_read_position(&self, wavelet: &str) -> u64 {
+        self.read_map(wavelet)
+            .keys()
+            .filter_map(|key| key.rsplit('/').next()?.parse().ok())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The position up to which the whole of conversation `wavelet` has
     /// been marked read.
     pub fn all_read_position(&self, wavelet: &str) -> u64 {
@@ -2022,6 +2033,12 @@ impl<'s> Wavelet<'s> {
         let moved = self.document.mark_all_read(conversation, seq)?;
         self.log(&owner)?;
         Ok(moved)
+    }
+
+    /// In a participant's own wavelet: the latest position at which they
+    /// marked anything of conversation `conversation` read. 0 if never.
+    pub fn latest_read_position(&self, conversation: &str) -> u64 {
+        self.document.latest_read_position(conversation)
     }
 
     /// In a participant's own wavelet: the position up to which they have

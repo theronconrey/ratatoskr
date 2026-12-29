@@ -148,10 +148,16 @@ fn wave_news(
         let wavelet = Wavelet::open(store, &meta.id, &wavelet_id)?;
         let already = told_at(&wavelet_id);
         let mut highest = already;
-        // The earliest position any of the news can be from: for each
-        // changed message, after what they were last told and after what
-        // they have read of it.
-        let mut news_after = u64::MAX;
+        // The position the news is counted from: where the conversation
+        // had got to when they were last told of it, or last marked
+        // anything in it read, whichever is later. What is unread from
+        // before then was left unread by someone who was there, and what
+        // has been begun since is new from its first word.
+        let news_after = already.max(
+            reads
+                .as_ref()
+                .map_or(0, |reads| reads.latest_read_position(&wavelet_id)),
+        );
         for id in unread_blips {
             // The position of the last change by someone else, and who
             // made it.
@@ -163,10 +169,6 @@ fn wave_news(
                 continue;
             }
             highest = highest.max(seq);
-            let seen = reads
-                .as_ref()
-                .map_or(0, |reads| reads.read_position(&wavelet_id, id));
-            news_after = news_after.min(seen.max(already));
             changed += 1;
             let entry = store
                 .log_entries(&meta.id, &wavelet_id, seq - 1, 1)?
@@ -197,9 +199,9 @@ fn wave_news(
         }
         if highest > already {
             // The oldest news is the first change by anyone else since
-            // they were last told or last read: a message still being
-            // written has been news since its first word, not its latest,
-            // and what they had read before it was begun is not news.
+            // then: a message still being written has been news since its
+            // first word, not its latest, and what was there before it
+            // was begun does not make it older.
             if let Some(at) =
                 store.first_change_by_others_after(&meta.id, &wavelet_id, news_after, address)?
             {

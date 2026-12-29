@@ -458,33 +458,46 @@ fn notification_modes_send_the_right_mail_at_the_right_time() {
     // first message, and seconds later a second is begun. The longest
     // wait has not passed for it, though it has for the first. (Real
     // time again.)
-    let lately = Wave::create(&store, "Read before", ADA).unwrap();
-    let lately_id = lately.id().to_owned();
-    let mut lately_root = lately.root().unwrap();
-    lately_root.add_participant(ADA, BOB).unwrap();
-    lately_root.add_blip(ADA, "Read by Bob").unwrap();
-    Wave::open(&store, &lately_id)
-        .unwrap()
-        .mark_read(BOB)
-        .unwrap();
+    // Read as the web client marks it, one message at a time, and as a
+    // whole wave at once.
+    let mut read_before = Vec::new();
+    for (title, one_at_a_time) in [("Read message by message", true), ("Read whole", false)] {
+        let wave = Wave::create(&store, title, ADA).unwrap();
+        let mut wave_root = wave.root().unwrap();
+        wave_root.add_participant(ADA, BOB).unwrap();
+        let first = wave_root.add_blip(ADA, "Read by Bob").unwrap();
+        let reader = Wave::open(&store, wave.id()).unwrap();
+        if one_at_a_time {
+            reader.mark_blip_read(BOB, "conv+root", first).unwrap();
+        } else {
+            reader.mark_read(BOB).unwrap();
+        }
+        read_before.push((title, wave_root));
+    }
     std::thread::sleep(std::time::Duration::from_secs(3));
-    lately_root.add_blip(ADA, "Begun just now").unwrap();
+    for (_, wave_root) in &mut read_before {
+        wave_root.add_blip(ADA, "Begun just now").unwrap();
+    }
     let patient = Timing {
         settle: 10_000,
         max_wait: 3,
         ..Timing::default()
     };
-    let due_at = |at: i64| {
-        due_notices(&store, at, &patient, &nobody_has_anything_open)
+    let due_at = |at: i64| -> Vec<String> {
+        let mut titles: Vec<String> = due_notices(&store, at, &patient, &nobody_has_anything_open)
             .unwrap()
             .into_iter()
             .filter(|notice| notice.address == BOB)
             .flat_map(|notice| notice.waves)
-            .any(|wave| wave.title == "Read before")
+            .map(|wave| wave.title)
+            .filter(|title| title.starts_with("Read "))
+            .collect();
+        titles.sort();
+        titles
     };
     let at = now();
-    assert!(!due_at(at));
-    assert!(due_at(at + 4));
+    assert_eq!(due_at(at), Vec::<String>::new());
+    assert_eq!(due_at(at + 4), ["Read message by message", "Read whole"]);
 }
 
 #[test]
