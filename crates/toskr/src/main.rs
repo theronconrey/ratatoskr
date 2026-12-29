@@ -9,7 +9,10 @@ use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
+use toskr_mail::{DkimKey, MailConfig, Relay, SmtpRelay, Timing};
+use toskr_server::MailSetup;
 use toskr_store::Store;
 
 const NAME: &str = env!("CARGO_PKG_NAME");
@@ -23,11 +26,32 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 /// of a line of standard input.
 const PASSWORD_VARIABLE: &str = "TOSKR_PASSWORD";
 
+/// The environment variables a mail relay's user name and password are
+/// read from, so that they are not on the command line.
+const MAIL_USER_VARIABLE: &str = "TOSKR_MAIL_USER";
+const MAIL_PASSWORD_VARIABLE: &str = "TOSKR_MAIL_PASSWORD";
+
+/// How often the server looks for mail to make and mail to send.
+const MAIL_EVERY: Duration = Duration::from_secs(20);
+
 /// Where a store is and which domain it serves.
 #[derive(Debug, PartialEq, Eq)]
 struct StoreAt {
     path: PathBuf,
     domain: String,
+}
+
+/// How `serve` is to send notification mail.
+#[derive(Debug, PartialEq, Eq)]
+struct MailArgs {
+    relay: Relay,
+    /// The address the mail comes from.
+    from: String,
+    /// The file holding the DKIM private key.
+    key: PathBuf,
+    selector: String,
+    /// Where people reach the server in a browser, for links in the mail.
+    public_url: Option<String>,
 }
 
 /// What the command line asked for.
@@ -38,6 +62,25 @@ enum Command {
     Serve {
         store: StoreAt,
         listen: SocketAddr,
+        /// How to send notification mail, if the server is to.
+        mail: Option<MailArgs>,
+    },
+    /// Set, or with `None` clear, where an account's notification mail
+    /// goes.
+    AccountEmail {
+        store: StoreAt,
+        address: String,
+        email: Option<String>,
+    },
+    /// Print the DNS record that publishes a DKIM key.
+    MailDns {
+        domain: String,
+        key: PathBuf,
+        selector: String,
+    },
+    /// Print what the mail queue holds.
+    MailStatus {
+        store: StoreAt,
     },
     AddAccount {
         store: StoreAt,
@@ -64,12 +107,59 @@ where
             if !options.rest.is_empty() {
                 return Command::Invalid(format!("unexpected argument '{}'", options.rest[0]));
             }
-            Command::Serve {
-                store: options.store,
-                listen: options.listen,
+            match options.mail {
+                Ok(mail) => Command::Serve {
+                    store: options.store,
+                    listen: options.listen,
+                    mail,
+                },
+                Err(why) => Command::Invalid(why),
             }
         }),
+        Some("mail") => match words.next() {
+            Some("dns") => match parse_raw(words) {
+                Err(why) => Command::Invalid(why),
+                Ok(raw) => match (raw.domain, raw.dkim_key, raw.dkim_selector) {
+                    (Some(domain), Some(key), Some(selector)) if raw.rest.is_empty() => {
+                        Command::MailDns {
+                            domain,
+                            key,
+                            selector,
+                        }
+                    }
+                    _ => Command::Invalid(
+                        "mail dns needs --domain, --dkim-key and --dkim-selector".to_owned(),
+                    ),
+                },
+            },
+            Some("status") => parse_options(words).map_or_else(Command::Invalid, |options| {
+                if !options.rest.is_empty() {
+                    return Command::Invalid(format!("unexpected argument '{}'", options.rest[0]));
+                }
+                Command::MailStatus {
+                    store: options.store,
+                }
+            }),
+            other => Command::Invalid(format!(
+                "unknown mail command '{}'",
+                other.unwrap_or_default()
+            )),
+        },
         Some("account") => match words.next() {
+            Some("email") => parse_options(words).map_or_else(Command::Invalid, |options| {
+                match options.rest.as_slice() {
+                    [address, email] => Command::AccountEmail {
+                        store: options.store,
+                        address: address.clone(),
+                        email: (email != "none").then(|| email.clone()),
+                    },
+                    _ => Command::Invalid(
+                        "account email needs the account's address and the address for its \
+                         mail, or none"
+                            .to_owned(),
+                    ),
+                }
+            }),
             Some("add") => parse_options(words).map_or_else(Command::Invalid, |options| {
                 match options.rest.as_slice() {
                     [address, name] => Command::AddAccount {
@@ -108,15 +198,29 @@ where
 struct Options {
     store: StoreAt,
     listen: SocketAddr,
+    /// How to send mail, nothing if no mail option was given, or why the
+    /// mail options given do not make sense together.
+    mail: Result<Option<MailArgs>, String>,
     rest: Vec<String>,
 }
 
-/// Reads `--store`, `--domain` and `--listen`, and whatever is left over.
-fn parse_options<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<Options, String> {
-    let mut path = None;
-    let mut domain = None;
-    let mut listen = None;
-    let mut rest = Vec::new();
+/// The options as given, before any is required.
+#[derive(Default)]
+struct Raw {
+    path: Option<PathBuf>,
+    domain: Option<String>,
+    listen: Option<SocketAddr>,
+    mail_relay: Option<String>,
+    mail_from: Option<String>,
+    dkim_key: Option<PathBuf>,
+    dkim_selector: Option<String>,
+    public_url: Option<String>,
+    rest: Vec<String>,
+}
+
+/// Reads the options and whatever is left over.
+fn parse_raw<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<Raw, String> {
+    let mut raw = Raw::default();
     while let Some(word) = words.next() {
         let mut value = |option: &str| {
             words
@@ -125,30 +229,87 @@ fn parse_options<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<Options
                 .ok_or_else(|| format!("{option} needs a value"))
         };
         match word {
-            "--store" => path = Some(PathBuf::from(value("--store")?)),
-            "--domain" => domain = Some(value("--domain")?),
+            "--store" => raw.path = Some(PathBuf::from(value("--store")?)),
+            "--domain" => raw.domain = Some(value("--domain")?),
             "--listen" => {
                 let given = value("--listen")?;
-                listen = Some(given.parse::<SocketAddr>().map_err(|_| {
+                raw.listen = Some(given.parse::<SocketAddr>().map_err(|_| {
                     format!("--listen needs an address and port, such as {DEFAULT_LISTEN}")
                 })?);
             }
+            "--mail-relay" => raw.mail_relay = Some(value("--mail-relay")?),
+            "--mail-from" => raw.mail_from = Some(value("--mail-from")?),
+            "--dkim-key" => raw.dkim_key = Some(PathBuf::from(value("--dkim-key")?)),
+            "--dkim-selector" => raw.dkim_selector = Some(value("--dkim-selector")?),
+            "--public-url" => raw.public_url = Some(value("--public-url")?),
             other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
-            other => rest.push(other.to_owned()),
+            other => raw.rest.push(other.to_owned()),
         }
     }
+    Ok(raw)
+}
+
+/// The mail options, which come all together or not at all.
+fn mail_args(raw: &mut Raw) -> Result<Option<MailArgs>, String> {
+    let given = (
+        raw.mail_relay.take(),
+        raw.mail_from.take(),
+        raw.dkim_key.take(),
+        raw.dkim_selector.take(),
+    );
+    let public_url = raw.public_url.take();
+    match given {
+        (None, None, None, None) => match public_url {
+            None => Ok(None),
+            Some(_) => {
+                Err("--public-url is for the links in mail: it needs the mail options".to_owned())
+            }
+        },
+        (Some(relay), Some(from), Some(key), Some(selector)) => {
+            if !from.contains('@') || from.contains(char::is_whitespace) {
+                return Err(format!("--mail-from needs an address, not '{from}'"));
+            }
+            if let Some(url) = &public_url
+                && !(url.starts_with("https://") || url.starts_with("http://"))
+            {
+                return Err(format!("--public-url needs a web address, not '{url}'"));
+            }
+            Ok(Some(MailArgs {
+                relay: Relay::parse(&relay)?,
+                from,
+                key,
+                selector,
+                public_url,
+            }))
+        }
+        _ => Err(
+            "to send mail, give all of --mail-relay, --mail-from, --dkim-key and --dkim-selector"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Reads the options of a command that works on a store.
+fn parse_options<'a>(words: impl Iterator<Item = &'a str>) -> Result<Options, String> {
+    let mut raw = parse_raw(words)?;
+    let mail = mail_args(&mut raw);
     Ok(Options {
         store: StoreAt {
-            path: path.ok_or("--store is required: the path of the store file")?,
-            domain: domain.ok_or("--domain is required: the domain this server serves")?,
+            path: raw
+                .path
+                .ok_or("--store is required: the path of the store file")?,
+            domain: raw
+                .domain
+                .ok_or("--domain is required: the domain this server serves")?,
         },
-        listen: match listen {
+        listen: match raw.listen {
             Some(listen) => listen,
             None => DEFAULT_LISTEN
                 .parse()
                 .map_err(|_| "the default address is not valid".to_owned())?,
         },
-        rest,
+        mail,
+        rest: raw.rest,
     })
 }
 
@@ -160,7 +321,12 @@ fn usage() -> String {
     format!(
         "{}\n\n\
          Usage:\n  \
-         {NAME} serve --store FILE --domain DOMAIN [--listen ADDRESS:PORT]\n  \
+         {NAME} serve --store FILE --domain DOMAIN [--listen ADDRESS:PORT]\n        \
+         [--mail-relay URL --mail-from ADDRESS --dkim-key FILE --dkim-selector NAME\n         \
+         [--public-url URL]]\n  \
+         {NAME} account email --store FILE --domain DOMAIN ADDRESS MAILBOX|none\n  \
+         {NAME} mail dns --domain DOMAIN --dkim-key FILE --dkim-selector NAME\n  \
+         {NAME} mail status --store FILE --domain DOMAIN\n  \
          {NAME} account add --store FILE --domain DOMAIN ADDRESS NAME\n  \
          {NAME} search rebuild --store FILE --domain DOMAIN\n  \
          {NAME} --version | --help\n\n\
@@ -173,7 +339,20 @@ fn usage() -> String {
          The index is the file beside the store with .search added to its name. It\n\
          holds nothing the store does not, so it can also be deleted while the server\n\
          is stopped: the server builds it again when it starts. Run search rebuild\n\
-         only while the server is stopped.",
+         only while the server is stopped.\n\n\
+         With the mail options, serve tells people by email about changes to their\n\
+         waves. --mail-relay is where mail is handed over: smtp://HOST:PORT for a\n\
+         relay on this machine or a trusted network, smtp+starttls://HOST:PORT or\n\
+         smtps://HOST:PORT otherwise, with a user name and password read from the\n\
+         {MAIL_USER_VARIABLE} and {MAIL_PASSWORD_VARIABLE} environment variables if the relay\n\
+         wants them. --mail-from is the address the mail comes from. --dkim-key is an\n\
+         RSA private key in PEM form that signs it, and --dkim-selector the name its\n\
+         public half is published under: mail dns prints the DNS record to publish.\n\
+         --public-url is where people reach this server in a browser, for the links.\n\n\
+         account email says where an account's notification mail goes, or with none\n\
+         that it goes nowhere. People choose for themselves when to be told; where\n\
+         is set here, by whoever runs the server, so that nobody can have mail sent\n\
+         to an address of their choosing. mail status says what the queue holds.",
         version_line()
     )
 }
@@ -187,7 +366,57 @@ fn open(store: &StoreAt) -> Result<Store, String> {
     })
 }
 
-fn serve(store: &StoreAt, listen: SocketAddr) -> Result<(), String> {
+/// Reads the key and makes ready to send mail as the options say.
+fn mail_setup(domain: &str, args: &MailArgs) -> Result<MailSetup<SmtpRelay>, String> {
+    let pem = std::fs::read_to_string(&args.key)
+        .map_err(|err| format!("could not read the DKIM key {}: {err}", args.key.display()))?;
+    // The signature is for the domain the mail says it is from, which is
+    // what receivers compare it with.
+    let signing_domain = args
+        .from
+        .rsplit_once('@')
+        .map_or(domain, |(_, domain)| domain);
+    let key =
+        DkimKey::from_pem(&pem, signing_domain, &args.selector).map_err(|err| err.to_string())?;
+    let mut transport = SmtpRelay::new(args.relay.clone(), domain);
+    match (
+        std::env::var(MAIL_USER_VARIABLE),
+        std::env::var(MAIL_PASSWORD_VARIABLE),
+    ) {
+        (Ok(user), Ok(password)) => transport = transport.with_credentials(&user, &password)?,
+        (Err(_), Err(_)) => {}
+        _ => {
+            return Err(format!(
+                "set both {MAIL_USER_VARIABLE} and {MAIL_PASSWORD_VARIABLE}, or neither"
+            ));
+        }
+    }
+    println!(
+        "{NAME}: sending notification mail from {} through {}:{}, signed for {} with selector {}",
+        args.from,
+        args.relay.host,
+        args.relay.port,
+        key.domain(),
+        key.selector()
+    );
+    Ok(MailSetup {
+        config: MailConfig {
+            from: args.from.clone(),
+            from_name: "Ratatoskr".to_owned(),
+            key,
+            public_url: args.public_url.clone(),
+        },
+        timing: Timing::default(),
+        transport,
+        every: MAIL_EVERY,
+    })
+}
+
+fn serve(store: &StoreAt, listen: SocketAddr, mail: Option<&MailArgs>) -> Result<(), String> {
+    let mail = match mail {
+        Some(args) => Some(mail_setup(&store.domain, args)?),
+        None => None,
+    };
     let store = open(store)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -199,9 +428,11 @@ fn serve(store: &StoreAt, listen: SocketAddr) -> Result<(), String> {
             .map_err(|err| format!("could not listen on {listen}: {err}"))?;
         let bound = listener.local_addr().map_err(|err| err.to_string())?;
         println!("{NAME}: serving on http://{bound}/");
-        toskr_server::serve(listener, store)
-            .await
-            .map_err(|err| format!("the server stopped: {err}"))
+        match mail {
+            Some(mail) => toskr_server::serve_with_mail(listener, store, mail).await,
+            None => toskr_server::serve(listener, store).await,
+        }
+        .map_err(|err| format!("the server stopped: {err}"))
     })
 }
 
@@ -229,6 +460,53 @@ fn add_account(store: &StoreAt, address: &str, name: &str) -> Result<(), String>
     Ok(())
 }
 
+fn account_email(store: &StoreAt, address: &str, email: Option<&str>) -> Result<(), String> {
+    let store = open(store)?;
+    store
+        .set_notification_email(address, email)
+        .map_err(|err| format!("could not set the address: {err}"))?;
+    let setting = store
+        .notification_setting(address)
+        .map_err(|err| err.to_string())?;
+    match setting.email {
+        Some(email) => println!(
+            "{NAME}: notification mail for {} goes to {email} (they have chosen: {})",
+            setting.address,
+            setting.mode.name()
+        ),
+        None => println!(
+            "{NAME}: notification mail for {} goes nowhere",
+            setting.address
+        ),
+    }
+    Ok(())
+}
+
+fn mail_dns(domain: &str, key: &std::path::Path, selector: &str) -> Result<(), String> {
+    let pem = std::fs::read_to_string(key)
+        .map_err(|err| format!("could not read the DKIM key {}: {err}", key.display()))?;
+    let key = DkimKey::from_pem(&pem, domain, selector).map_err(|err| err.to_string())?;
+    println!("Publish this TXT record so that receivers can check the mail's signature:");
+    println!();
+    println!("  name:  {}", key.dns_name());
+    println!("  value: {}", key.dns_record());
+    println!();
+    println!(
+        "The value is longer than one DNS string holds (255 characters): most DNS\n\
+         hosts split it for you; where they do not, split it into quoted pieces."
+    );
+    Ok(())
+}
+
+fn mail_status(store: &StoreAt) -> Result<(), String> {
+    let counts = open(store)?.mail_counts().map_err(|err| err.to_string())?;
+    println!(
+        "{NAME}: mail queue: {} waiting, {} sent, {} given up",
+        counts.waiting, counts.sent, counts.failed
+    );
+    Ok(())
+}
+
 fn rebuild_search(store: &StoreAt) -> Result<(), String> {
     let indexed = toskr_wave::rebuild_search_index(&open(store)?)
         .map_err(|err| format!("could not rebuild the search index: {err}"))?;
@@ -246,13 +524,28 @@ fn main() -> ExitCode {
             println!("{}", usage());
             Ok(())
         }
-        Command::Serve { store, listen } => serve(&store, listen),
+        Command::Serve {
+            store,
+            listen,
+            mail,
+        } => serve(&store, listen, mail.as_ref()),
         Command::AddAccount {
             store,
             address,
             name,
         } => add_account(&store, &address, &name),
         Command::RebuildSearch { store } => rebuild_search(&store),
+        Command::AccountEmail {
+            store,
+            address,
+            email,
+        } => account_email(&store, &address, email.as_deref()),
+        Command::MailDns {
+            domain,
+            key,
+            selector,
+        } => mail_dns(&domain, &key, &selector),
+        Command::MailStatus { store } => mail_status(&store),
         Command::Invalid(reason) => {
             eprintln!("{NAME}: {reason}\n\n{}", usage());
             return ExitCode::from(2);
@@ -360,6 +653,7 @@ mod tests {
             Command::Serve {
                 store: store(),
                 listen: "127.0.0.1:8080".parse().unwrap(),
+                mail: None,
             }
         );
         given.extend(["--listen", "[::]:9000"]);
@@ -368,8 +662,142 @@ mod tests {
             Command::Serve {
                 store: store(),
                 listen: "[::]:9000".parse().unwrap(),
+                mail: None,
             }
         );
+    }
+
+    #[test]
+    fn serve_sends_mail_only_when_told_everything_it_needs() {
+        let mail = [
+            "--mail-relay",
+            "smtp+starttls://relay.example.net",
+            "--mail-from",
+            "notifications@example.org",
+            "--dkim-key",
+            "/etc/toskr/dkim.pem",
+            "--dkim-selector",
+            "toskr",
+        ];
+        let mut given = vec!["serve"];
+        given.extend(STORE);
+        given.extend(mail);
+        let expected = |public_url: Option<&str>| Command::Serve {
+            store: store(),
+            listen: "127.0.0.1:8080".parse().unwrap(),
+            mail: Some(MailArgs {
+                relay: Relay::parse("smtp+starttls://relay.example.net:587").unwrap(),
+                from: "notifications@example.org".to_owned(),
+                key: PathBuf::from("/etc/toskr/dkim.pem"),
+                selector: "toskr".to_owned(),
+                public_url: public_url.map(str::to_owned),
+            }),
+        };
+        assert_eq!(parse(args(&given)), expected(None));
+        given.extend(["--public-url", "https://waves.example.org"]);
+        assert_eq!(
+            parse(args(&given)),
+            expected(Some("https://waves.example.org"))
+        );
+
+        // Any one of the four left out, and nothing is assumed.
+        for missing in 0..4 {
+            let mut some = vec!["serve"];
+            some.extend(STORE);
+            for (at, pair) in mail.chunks(2).enumerate() {
+                if at != missing {
+                    some.extend(pair);
+                }
+            }
+            assert!(
+                matches!(parse(args(&some)), Command::Invalid(why) if why.contains("give all of")),
+                "{some:?}"
+            );
+        }
+        // What is given must make sense.
+        for (option, bad) in [
+            ("--mail-relay", "relay.example.net"),
+            ("--mail-relay", "http://relay.example.net"),
+            ("--mail-from", "nobody"),
+        ] {
+            let mut wrong: Vec<&str> = given.clone();
+            let at = wrong.iter().position(|word| *word == option).unwrap();
+            wrong[at + 1] = bad;
+            assert!(matches!(parse(args(&wrong)), Command::Invalid(_)), "{bad}");
+        }
+        let mut wrong = given.clone();
+        *wrong.last_mut().unwrap() = "waves.example.org";
+        assert!(matches!(parse(args(&wrong)), Command::Invalid(_)));
+        // A link address alone sends no mail and is not quietly ignored.
+        let mut alone = vec!["serve"];
+        alone.extend(STORE);
+        alone.extend(["--public-url", "https://waves.example.org"]);
+        assert!(matches!(parse(args(&alone)), Command::Invalid(_)));
+    }
+
+    #[test]
+    fn mail_and_account_email_commands_are_read() {
+        let mut given = vec!["account", "email"];
+        given.extend(STORE);
+        given.extend(["ada@example.org", "ada@mail.example.net"]);
+        assert_eq!(
+            parse(args(&given)),
+            Command::AccountEmail {
+                store: store(),
+                address: "ada@example.org".to_owned(),
+                email: Some("ada@mail.example.net".to_owned()),
+            }
+        );
+        *given.last_mut().unwrap() = "none";
+        assert_eq!(
+            parse(args(&given)),
+            Command::AccountEmail {
+                store: store(),
+                address: "ada@example.org".to_owned(),
+                email: None,
+            }
+        );
+        given.pop();
+        assert!(matches!(parse(args(&given)), Command::Invalid(_)));
+
+        assert_eq!(
+            parse(args(&[
+                "mail",
+                "dns",
+                "--domain",
+                "example.org",
+                "--dkim-key",
+                "key.pem",
+                "--dkim-selector",
+                "toskr"
+            ])),
+            Command::MailDns {
+                domain: "example.org".to_owned(),
+                key: PathBuf::from("key.pem"),
+                selector: "toskr".to_owned(),
+            }
+        );
+        assert!(matches!(
+            parse(args(&["mail", "dns", "--domain", "example.org"])),
+            Command::Invalid(_)
+        ));
+        let mut status = vec!["mail", "status"];
+        status.extend(STORE);
+        assert_eq!(parse(args(&status)), Command::MailStatus { store: store() });
+        assert!(matches!(parse(args(&["mail"])), Command::Invalid(_)));
+        assert!(matches!(
+            parse(args(&["mail", "send"])),
+            Command::Invalid(_)
+        ));
+        for said in [
+            "--mail-relay",
+            "account email",
+            "mail dns",
+            "mail status",
+            MAIL_PASSWORD_VARIABLE,
+        ] {
+            assert!(usage().contains(said), "{said}");
+        }
     }
 
     #[test]

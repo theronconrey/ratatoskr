@@ -136,8 +136,8 @@ fn body(config: &MailConfig, notice: &Notice) -> String {
         NotifyMode::Never => "",
     });
     text.push_str(&format!(
-        "This mail was sent to {} for {}. To change how often, or to stop it,\n\
-         open Notifications in Ratatoskr.\n",
+        "It was sent to {} for {}.\n\
+         To change how often, or to stop it, open Notifications in Ratatoskr.\n",
         notice.email, notice.address
     ));
     text

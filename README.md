@@ -46,6 +46,11 @@ store with `.search` added to its name. It holds nothing the store does not:
 delete it while the server is stopped and the server builds it again when it
 starts, or run `toskr search rebuild --store toskr.sqlite --domain example.org`.
 
+Under Notifications each person chooses whether to be told by email about
+changes to their waves: never, as they happen, hourly or daily. Sending
+that mail needs a relay, a signing key and a DNS record:
+`docs/operations/notification-mail.md` has the steps.
+
 `crates/toskr-server/web-test/two-browsers.mjs` drives the same check with
 two headless Chrome instances, if you have Node 22 or later and Chrome.
 `playback.mjs` beside it drives the history, and `search.mjs` search and

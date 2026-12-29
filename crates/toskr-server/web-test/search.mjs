@@ -1,4 +1,4 @@
-// Search and contacts in the web client, driven through Chrome's debugging
+// Search, contacts and notification settings in the web client, driven through Chrome's debugging
 // protocol: one user writes two waves, types a search a character at a
 // time, and keeps and uses a contact. The script reports what the page
 // showed. G1.7 has no manual check; this is extra evidence that the page
@@ -170,6 +170,33 @@ try {
   await browser.until(`(${CONTACTS}).length === 0`, "the contact to be removed");
   seen.contactsAfterRemoval = await browser.value(CONTACTS);
   check(!(await browser.value(`document.querySelector("#no-contacts").hidden`)), "the list says it is empty");
+
+  // Notification settings: the choice is offered, kept by the server, and
+  // the page says plainly when nothing will be sent.
+  const NOTIFY = `({
+    mode: document.querySelector("#notify-mode").value,
+    disabled: document.querySelector("#notify-mode").disabled,
+    where: document.querySelector("#notify-where").textContent,
+  })`;
+  await browser.until(`!document.querySelector("#notify-mode").disabled`, "the notification choice");
+  const before = await browser.value(NOTIFY);
+  seen.notifyBefore = before;
+  check(before.where.length > 0, "the page says where mail goes, or that it goes nowhere");
+  await browser.value(`(() => {
+    const mode = document.querySelector("#notify-mode");
+    mode.value = "hourly";
+    mode.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await sleep(400);
+  await browser.signIn(site, ADDRESS, PASSWORD);
+  await browser.until(`document.querySelector("#notify-mode").value === "hourly"`, "the choice to be kept");
+  seen.notifyAfter = await browser.value(NOTIFY);
+  await browser.value(`(() => {
+    const mode = document.querySelector("#notify-mode");
+    mode.value = "never";
+    mode.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await sleep(300);
 
   seen.problems = browser.problems;
   check(browser.problems.length === 0, "the page logged no errors");

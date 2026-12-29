@@ -115,6 +115,61 @@ fn web_assets_are_embedded_in_the_binary_and_served_from_an_empty_directory() {
     );
     std::fs::remove_file(&index).unwrap();
 
+    // Mail: where an account's notifications go is set at the command
+    // line; the record to publish for a DKIM key is printed from the key;
+    // the queue starts empty.
+    let key = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../toskr-mail/tests/fixtures/test-only-dkim-key.pem"
+    );
+    let set = toskr(&[
+        "account",
+        "email",
+        "ada@example.org",
+        "Ada@Mail.Example.net",
+    ])
+    .output()
+    .unwrap();
+    assert!(set.status.success(), "{set:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&set.stdout).trim(),
+        "toskr: notification mail for ada@example.org goes to ada@mail.example.net (they have \
+         chosen: never)"
+    );
+    let unknown = toskr(&["account", "email", "ghost@example.org", "g@example.net"])
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    let dns = Command::new(TOSKR)
+        .current_dir(&directory)
+        .args(["mail", "dns", "--domain", "example.org", "--dkim-key", key])
+        .args(["--dkim-selector", "toskr"])
+        .output()
+        .unwrap();
+    assert!(dns.status.success(), "{dns:?}");
+    let record = String::from_utf8_lossy(&dns.stdout).into_owned();
+    assert!(
+        record.contains("name:  toskr._domainkey.example.org\n"),
+        "{record}"
+    );
+    assert!(record.contains("value: v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"));
+    // The private key is not what is printed.
+    assert!(!record.contains("PRIVATE"));
+    let status = toskr(&["mail", "status"]).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout).trim(),
+        "toskr: mail queue: 0 waiting, 0 sent, 0 given up"
+    );
+    // A key that cannot be read stops the server before it serves, with
+    // the reason.
+    let no_key = toskr(&["serve", "--mail-relay", "smtp://127.0.0.1:1"])
+        .args(["--mail-from", "notifications@example.org"])
+        .args(["--dkim-key", "missing.pem", "--dkim-selector", "toskr"])
+        .output()
+        .unwrap();
+    assert!(!no_key.status.success());
+    assert!(String::from_utf8_lossy(&no_key.stderr).contains("could not read the DKIM key"));
+
     // The server, on a port of the system's choosing.
     let mut server = toskr(&["serve", "--listen", "127.0.0.1:0"])
         .stdout(Stdio::piped())

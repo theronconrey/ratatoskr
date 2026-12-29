@@ -265,6 +265,17 @@ export class Connection {
     return this.request({ type: "search", query });
   }
 
+  // How the signed-in account is told about changes by email: resolves
+  // with { mode, email, sending }.
+  notifications() {
+    return this.request({ type: "notifications" });
+  }
+
+  // Chooses when to be told: never, immediately, hourly or daily.
+  setNotifications(mode) {
+    return this.request({ type: "set-notifications", mode });
+  }
+
   contacts() {
     return this.request({ type: "contacts" }).then((answer) => answer.contacts);
   }

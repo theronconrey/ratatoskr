@@ -2856,6 +2856,7 @@ name = "toskr"
 version = "0.0.0"
 dependencies = [
  "tokio",
+ "toskr-mail",
  "toskr-server",
  "toskr-store",
  "toskr-wave",
@@ -2885,6 +2886,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "toskr-mail",
  "toskr-store",
  "toskr-wave",
 ]

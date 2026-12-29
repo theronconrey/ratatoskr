@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
+use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
-use toskr_store::{ROOT_WAVELET, Store};
+use toskr_store::{QueuedMail, ROOT_WAVELET, Store};
 use toskr_wave::{BlipId, Document, Wave, Wavelet};
 
 use crate::protocol::{
@@ -40,13 +41,37 @@ struct TestServer {
     blip: BlipId,
     /// A second conversation in the wave that only Ada takes part in.
     private: String,
+    /// The mail a server started with [`TestServer::start_with_mail`] has
+    /// handed over.
+    mail: Arc<Mutex<Vec<QueuedMail>>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// A transport that keeps the mail it is given.
+struct Kept(Arc<Mutex<Vec<QueuedMail>>>);
+
+impl toskr_mail::Transport for Kept {
+    async fn send(&self, mail: &QueuedMail) -> Result<(), toskr_mail::SendError> {
+        self.0.lock().unwrap().push(mail.clone());
+        Ok(())
+    }
 }
 
 impl TestServer {
     /// Ada, Bob and Eve have accounts. Ada and Bob are participants of one
     /// wave holding one blip.
     async fn start() -> Self {
+        Self::start_inner(false).await
+    }
+
+    /// A server that also sends notification mail, with no waiting for a
+    /// wave to go quiet and a round every few hundredths of a second, so
+    /// that a test can see what is and is not sent.
+    async fn start_with_mail() -> Self {
+        Self::start_inner(true).await
+    }
+
+    async fn start_inner(with_mail: bool) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
             "toskr-server-test-{}-{}-{}.sqlite",
@@ -72,8 +97,36 @@ impl TestServer {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let mail = Arc::new(Mutex::new(Vec::new()));
+        let kept = Kept(Arc::clone(&mail));
         let task = tokio::spawn(async move {
-            crate::serve(listener, store).await.unwrap();
+            if with_mail {
+                let setup = crate::MailSetup {
+                    config: toskr_mail::MailConfig {
+                        from: "notifications@example.org".to_owned(),
+                        from_name: "Ratatoskr".to_owned(),
+                        key: toskr_mail::DkimKey::from_pem(
+                            include_str!("../../toskr-mail/tests/fixtures/test-only-dkim-key.pem"),
+                            DOMAIN,
+                            "toskr",
+                        )
+                        .unwrap(),
+                        public_url: Some("https://waves.example.org".to_owned()),
+                    },
+                    timing: toskr_mail::Timing {
+                        settle: 0,
+                        max_wait: 0,
+                        ..toskr_mail::Timing::default()
+                    },
+                    transport: kept,
+                    every: Duration::from_millis(40),
+                };
+                crate::serve_with_mail(listener, store, setup)
+                    .await
+                    .unwrap();
+            } else {
+                crate::serve(listener, store).await.unwrap();
+            }
         });
         Self {
             address,
@@ -81,8 +134,46 @@ impl TestServer {
             wave,
             blip,
             private,
+            mail,
             task,
         }
+    }
+
+    /// The mail handed over so far, as (recipient, message text).
+    fn mail_sent(&self) -> Vec<(String, String)> {
+        self.mail
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|mail| {
+                (
+                    mail.recipient.clone(),
+                    String::from_utf8_lossy(&mail.message).into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// Waits until `count` mails have been handed over, and fails if that
+    /// takes too long.
+    async fn mail_count(&self, count: usize) -> Vec<(String, String)> {
+        for _ in 0..200 {
+            let sent = self.mail_sent();
+            if sent.len() >= count {
+                assert_eq!(sent.len(), count, "more mail than expected: {sent:?}");
+                return sent;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("expected {count} mails, have {:?}", self.mail_sent());
+    }
+
+    /// Waits several of the agent's rounds and asserts that no mail beyond
+    /// `count` was handed over meanwhile.
+    async fn no_more_mail_than(&self, count: usize) {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let sent = self.mail_sent();
+        assert_eq!(sent.len(), count, "{sent:?}");
     }
 
     /// A second connection to the server's store file.
@@ -2879,6 +2970,11 @@ async fn web_client_model_agrees_with_the_server() {
             said["found"]["blip"].as_str().unwrap().to_owned()
         ))
     );
+    // The mode the client chose for Bob is the one the store holds.
+    assert_eq!(
+        store.notification_setting(BOB).unwrap().mode,
+        toskr_store::NotifyMode::Daily
+    );
     let kept: Vec<String> = store
         .contacts(BOB)
         .unwrap()
@@ -3429,6 +3525,7 @@ async fn search_index_deleted_while_stopped_is_rebuilt_when_the_server_starts() 
         wave: wave.clone(),
         blip: "0@0".parse().unwrap(),
         private: String::new(),
+        mail: Arc::default(),
         task,
     };
     let mut ada = Client::signed_in(&server, ADA).await;
@@ -3553,4 +3650,203 @@ async fn contacts_over_the_wire_are_kept_for_and_shown_to_their_owner_alone() {
         ));
         unannounced.expect_closed().await;
     }
+}
+
+/// Marks the whole of the test wave's main conversation read for
+/// `address`, as their client does when they have looked at it: on a
+/// connection of its own, which does not open the conversation.
+async fn read_all(server: &TestServer, address: &str) {
+    let mut reader = Client::signed_in(server, address).await;
+    let own = format!("user+{address}");
+    let seq = server.store().head(&server.wave, ROOT_WAVELET).unwrap().seq;
+    let mut read = reader.open_wavelet(&server.wave, &own).await;
+    read.mark_all_read(ROOT_WAVELET, seq).unwrap();
+    reader
+        .submit_to(&server.wave, &own, &mut read)
+        .await
+        .unwrap();
+}
+
+/// Asks how the signed-in account is notified, or with `set` chooses a
+/// mode. Returns the mode, the address for mail and whether the server
+/// sends mail, or the refusal.
+async fn notifications(
+    client: &mut Client,
+    set: Option<&str>,
+) -> Result<(String, Option<String>, bool), Box<ServerMessage>> {
+    let id = client.next_id();
+    client
+        .send(&match set {
+            None => ClientMessage::Notifications { id },
+            Some(mode) => ClientMessage::SetNotifications {
+                id,
+                mode: mode.to_owned(),
+            },
+        })
+        .await;
+    match client.next_answer().await {
+        ServerMessage::Notifications {
+            id: said,
+            mode,
+            email,
+            sending,
+        } if said == id => Ok((mode, email, sending)),
+        other => Err(Box::new(other)),
+    }
+}
+
+#[tokio::test]
+async fn notification_mail_is_sent_for_changes_but_not_to_their_author_or_an_open_wave() {
+    let server = TestServer::start_with_mail().await;
+    let wave = server.wave.clone();
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut eve = Client::signed_in(&server, EVE).await;
+    ada.add_participant(&wave, EVE, RoleName::Full).await;
+
+    // To begin with nobody is notified, and nobody has an address for
+    // mail. The server says it sends mail.
+    assert_eq!(
+        notifications(&mut bob, None).await.unwrap(),
+        ("never".to_owned(), None, true)
+    );
+    // Whoever runs the server says where each account's mail goes. There
+    // is no request that sets it.
+    {
+        let store = server.store();
+        for (address, mailbox) in [
+            (ADA, "ada@mail.example.net"),
+            (BOB, "bob@mail.example.net"),
+            (EVE, "eve@mail.example.net"),
+        ] {
+            store
+                .set_notification_email(address, Some(mailbox))
+                .unwrap();
+        }
+    }
+    // Each chooses to be told immediately, and is answered with the choice
+    // and where the mail will go.
+    for client in [&mut ada, &mut bob, &mut eve] {
+        let (mode, email, sending) = notifications(client, Some("immediately")).await.unwrap();
+        assert_eq!((mode.as_str(), sending), ("immediately", true));
+        assert!(email.unwrap().ends_with("@mail.example.net"));
+    }
+    assert_eq!(
+        notifications(&mut bob, None).await.unwrap(),
+        (
+            "immediately".to_owned(),
+            Some("bob@mail.example.net".to_owned()),
+            true
+        )
+    );
+    // What was in the wave before they chose is news to Bob and Eve, who
+    // have not read it: one mail each, and none to Ada, who wrote it.
+    let first = server.mail_count(2).await;
+    let mut to: Vec<&str> = first.iter().map(|(to, _)| to.as_str()).collect();
+    to.sort_unstable();
+    assert_eq!(to, ["bob@mail.example.net", "eve@mail.example.net"]);
+    for (_, text) in &first {
+        assert!(
+            text.starts_with("DKIM-Signature: v=1; a=rsa-sha256;"),
+            "{text}"
+        );
+        assert!(text.contains("d=example.org; s=toskr;"));
+        assert!(
+            text.contains("\r\nSubject: Trip plan: Ada wrote\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("  Ada: Plan"), "{text}");
+        assert!(text.contains("https://waves.example.org/#/w/"));
+        // Never what they may not read: Ada's private conversation.
+        assert!(!text.contains("surprise"));
+    }
+    server.no_more_mail_than(2).await;
+
+    // Bob opens the wave and reads it; Eve reads it and closes it again.
+    let _bob_doc = bob.open(&wave).await;
+    read_all(&server, BOB).await;
+    read_all(&server, EVE).await;
+    server.no_more_mail_than(2).await;
+
+    // Ada writes. Eve, who does not have the wave open, is told. Bob, who
+    // has it open, is not, and neither is Ada, who wrote it.
+    let mut ada_doc = ada.open(&wave).await;
+    ada_doc.add_blip("Tickets are booked").unwrap();
+    ada.submit(&wave, &mut ada_doc).await.unwrap();
+    let sent = server.mail_count(3).await;
+    assert_eq!(sent[2].0, "eve@mail.example.net");
+    assert!(sent[2].1.contains("  Ada: Tickets are booked"));
+    assert!(!sent[2].1.contains("  Ada: Plan"));
+    server.no_more_mail_than(3).await;
+
+    // When Bob closes the wave without having read that, he is told.
+    drop(bob);
+    let sent = server.mail_count(4).await;
+    assert_eq!(sent[3].0, "bob@mail.example.net");
+    assert!(sent[3].1.contains("  Ada: Tickets are booked"));
+    server.no_more_mail_than(4).await;
+
+    // The queue's record: four handed over, none waiting or given up, and
+    // their content not kept.
+    let counts = server.store().mail_counts().unwrap();
+    assert_eq!((counts.sent, counts.waiting, counts.failed), (4, 0, 0));
+
+    // Choosing never stops it.
+    let mut bob = Client::signed_in(&server, BOB).await;
+    assert_eq!(
+        notifications(&mut bob, Some("never")).await.unwrap().0,
+        "never"
+    );
+    read_all(&server, BOB).await;
+    ada_doc.add_blip("Bob will not hear of this").unwrap();
+    ada.submit(&wave, &mut ada_doc).await.unwrap();
+    server.no_more_mail_than(4).await;
+
+    // What is not a mode is refused, and so is asking without signing in
+    // or before hello.
+    let refused = notifications(&mut bob, Some("weekly")).await.unwrap_err();
+    assert!(is_error(&refused, ErrorCode::BadRequest));
+    assert_eq!(notifications(&mut bob, None).await.unwrap().0, "never");
+    let mut stranger = Client::connect(&server).await;
+    for set in [None, Some("daily")] {
+        let refused = notifications(&mut stranger, set).await.unwrap_err();
+        assert!(is_error(&refused, ErrorCode::Unauthenticated));
+    }
+    for first in [
+        ClientMessage::Notifications { id: 1 },
+        ClientMessage::SetNotifications {
+            id: 1,
+            mode: "daily".to_owned(),
+        },
+    ] {
+        let mut unannounced = Client::connect_raw(&server).await;
+        unannounced.send(&first).await;
+        assert!(is_error(
+            &unannounced.next_control().await,
+            ErrorCode::HelloRequired
+        ));
+        unannounced.expect_closed().await;
+    }
+}
+
+#[tokio::test]
+async fn a_server_without_mail_keeps_the_choice_and_sends_nothing() {
+    let server = TestServer::start().await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    server
+        .store()
+        .set_notification_email(BOB, Some("bob@mail.example.net"))
+        .unwrap();
+    // The choice is kept, and the answer says no mail is sent here.
+    assert_eq!(
+        notifications(&mut bob, Some("hourly")).await.unwrap(),
+        (
+            "hourly".to_owned(),
+            Some("bob@mail.example.net".to_owned()),
+            false
+        )
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let counts = server.store().mail_counts().unwrap();
+    assert_eq!((counts.sent, counts.waiting, counts.failed), (0, 0, 0));
 }

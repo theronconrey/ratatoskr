@@ -12,5 +12,6 @@ workspace = true
 [dependencies]
 tokio = { workspace = true }
 toskr-server = { path = "../toskr-server" }
+toskr-mail = { path = "../toskr-mail" }
 toskr-store = { path = "../toskr-store" }
 toskr-wave = { path = "../toskr-wave" }

@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod web;
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::State;
@@ -21,13 +22,14 @@ use axum::response::Response;
 use axum::routing::get;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use toskr_store::{Head, Role, Store};
+use toskr_mail::{MailConfig, Timing, Transport};
+use toskr_store::{Head, NotifyMode, Role, Store};
 use toskr_wave::HistoryEvent;
 
-pub use crate::hub::Hub;
 use crate::hub::{
     CaughtUp, ConnId, ContactChange, MembershipChange, Refusal, Updates, WaveletName,
 };
+pub use crate::hub::{Hub, MailAgent};
 use crate::protocol::{
     CatchUp, ClientMessage, ContactEntry, ErrorCode, Frame, FrameKind, HistoryItem,
     MAX_HISTORY_ENTRIES, MAX_MESSAGE_BYTES, MAX_PRESENCE_BYTES, PROTOCOL_VERSION, Participant,
@@ -35,9 +37,84 @@ use crate::protocol::{
 };
 
 /// Serves `store` to clients connecting to `listener` until the task is
-/// dropped or the listener fails.
+/// dropped or the listener fails. No notification mail is sent.
 pub async fn serve(listener: TcpListener, store: Store) -> std::io::Result<()> {
     axum::serve(listener, router(Hub::start(store)?)).await
+}
+
+/// How a server sends notification mail.
+pub struct MailSetup<T> {
+    /// How the mail is written and signed.
+    pub config: MailConfig,
+    /// The delays of the rules for when someone is told.
+    pub timing: Timing,
+    /// Where queued mail is handed over.
+    pub transport: T,
+    /// How often to look for mail to make and mail to send.
+    pub every: Duration,
+}
+
+/// The most queued messages handed over in one round.
+const MAIL_ROUND: usize = 20;
+
+/// Serves `store` as [`serve`] does and also sends notification mail: at
+/// each round it makes the mail that is due, and hands the queue's due
+/// messages to the transport, recording what becomes of each.
+pub async fn serve_with_mail<T>(
+    listener: TcpListener,
+    store: Store,
+    mail: MailSetup<T>,
+) -> std::io::Result<()>
+where
+    T: Transport + Send + Sync + 'static,
+{
+    let hub = Hub::start_with(
+        store,
+        Some(MailAgent {
+            config: mail.config,
+            timing: mail.timing,
+        }),
+    )?;
+    let agent = tokio::spawn(mail_rounds(hub.clone(), mail.transport, mail.every));
+    let served = axum::serve(listener, router(hub)).await;
+    agent.abort();
+    served
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+/// The mail agent's loop. The hub decides and records, on the thread that
+/// owns the store; the sending, which waits on the network, happens here.
+async fn mail_rounds<T: Transport>(hub: Hub, transport: T, every: Duration) {
+    let mut rounds = tokio::time::interval(every);
+    rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        rounds.tick().await;
+        if let Err(err) = hub.notify(unix_now()).await {
+            eprintln!("toskr-server: notification mail could not be made: {err}");
+        }
+        for mail in hub.due_mail(unix_now(), MAIL_ROUND).await {
+            let outcome = transport.send(&mail).await;
+            if let Err(err) = &outcome {
+                eprintln!(
+                    "toskr-server: mail {} was not sent ({}): {err}",
+                    mail.id,
+                    if err.permanent {
+                        "given up"
+                    } else {
+                        "will be tried again"
+                    }
+                );
+            }
+            hub.mail_outcome(mail, outcome, unix_now());
+        }
+    }
 }
 
 /// The server's routes, bound to a hub.
@@ -280,6 +357,8 @@ impl Session {
             | ClientMessage::SetRole { id, .. }
             | ClientMessage::History { id, .. }
             | ClientMessage::HistoryAt { id, .. }
+            | ClientMessage::Notifications { id }
+            | ClientMessage::SetNotifications { id, .. }
             | ClientMessage::Search { id, .. }
             | ClientMessage::Contacts { id }
             | ClientMessage::AddContact { id, .. }
@@ -393,6 +472,16 @@ impl Session {
                             .collect(),
                     }),
                     Err(refusal) => about.refused(refusal),
+                })
+            }
+            ClientMessage::Notifications { id } => Answer::one(self.notifications(id, None).await),
+            ClientMessage::SetNotifications { id, mode } => {
+                Answer::one(match NotifyMode::from_name(&mode) {
+                    Some(mode) => self.notifications(id, Some(mode)).await,
+                    None => About::request(id).refuse(
+                        ErrorCode::BadRequest,
+                        "the mode is never, immediately, hourly or daily",
+                    ),
                 })
             }
             ClientMessage::Contacts { id } => Answer::one(self.contacts(id, None).await),
@@ -561,6 +650,24 @@ impl Session {
         })];
         replies.extend(frame);
         replies
+    }
+
+    /// Answers with how the signed-in account is told about changes by
+    /// email, after choosing a mode if one is given.
+    async fn notifications(&self, id: u32, set: Option<NotifyMode>) -> Message {
+        let about = About::request(id);
+        let Some(user) = self.user.clone() else {
+            return about.refuse(ErrorCode::Unauthenticated, "sign in first");
+        };
+        match self.hub.notifications(user, set, unix_now()).await {
+            Ok((setting, sending)) => control(&ServerMessage::Notifications {
+                id,
+                mode: setting.mode.name().to_owned(),
+                email: setting.email,
+                sending,
+            }),
+            Err(refusal) => about.refused(refusal),
+        }
     }
 
     /// Answers with the signed-in account's contacts, after a change to

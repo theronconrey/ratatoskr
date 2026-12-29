@@ -186,6 +186,21 @@
 //! account on this server. A list holds at most 2000; one more is refused
 //! with `limit-reached`.
 //!
+//! # Notifications
+//!
+//! An account can be told by email about changes to its waves: `never`,
+//! `immediately`, `hourly` or `daily`. `notifications` is answered with
+//! the mode in force, the address the mail goes to if one has been set,
+//! and whether this server sends mail at all. `set-notifications` chooses
+//! a mode and is answered the same way.
+//!
+//! The address is not the account's, which is a name on this server and
+//! not a mailbox, and it cannot be set over this protocol: whoever runs
+//! the server sets it, so that a signed-in account cannot have the server
+//! send mail to an address of its choosing. Until it is set, or on a
+//! server that does not send mail, a mode can be chosen and nothing is
+//! sent.
+//!
 //! # Limits
 //!
 //! A message from a client longer than [`MAX_MESSAGE_BYTES`] is refused
@@ -286,6 +301,11 @@ pub enum ClientMessage {
     },
     /// Remove a contact.
     RemoveContact { id: u32, address: String },
+    /// Ask how the signed-in account is told about changes by email.
+    Notifications { id: u32 },
+    /// Choose when to be told: `never`, `immediately`, `hourly` or
+    /// `daily`.
+    SetNotifications { id: u32, mode: String },
     /// Ask for a wavelet as it stood at position `seq` of its history. With
     /// `hash`, in hexadecimal, only if the log's entry there has that hash.
     HistoryAt {
@@ -519,6 +539,16 @@ pub enum ServerMessage {
     Contacts {
         id: u32,
         contacts: Vec<ContactEntry>,
+    },
+    /// How the signed-in account is told about changes by email: the mode,
+    /// the address the mail goes to if whoever runs the server has set
+    /// one, and whether this server sends mail.
+    Notifications {
+        id: u32,
+        mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email: Option<String>,
+        sending: bool,
     },
     /// The request with this id was refused. `wave` and `wavelet` are given
     /// when the request was about a wavelet. `supported` lists the protocol

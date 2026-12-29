@@ -134,6 +134,7 @@ async function signIn(address, password) {
   $("app").hidden = false;
   status("");
   loadContacts();
+  loadNotifications();
   await refreshWaves();
   await route();
 }
@@ -151,6 +152,7 @@ function signOut() {
   $("contact-address").value = "";
   $("contact-name").value = "";
   $("contact-problem").textContent = "";
+  showNotifications(null);
   clearTimeout(searchTimer);
   showSearch(null);
   drawContacts();
@@ -185,6 +187,7 @@ async function lostConnection() {
       if (open) await openWave(open.wave, open);
       await refreshWaves();
       loadContacts();
+      loadNotifications();
       break;
     } catch (error) {
       if (error instanceof ServerError && error.code === "bad-credentials") {
@@ -281,6 +284,54 @@ function showSearch(answer) {
   );
   // Says, to anything driving the page, which query is on screen.
   results.dataset.query = answer.query;
+}
+
+// ---------------------------------------------------------- notifications
+
+// Shows how the account is told about changes by email, or with null
+// nothing, as before signing in.
+function showNotifications(setting) {
+  const mode = $("notify-mode");
+  $("notify-problem").textContent = "";
+  mode.disabled = setting === null;
+  mode.value = setting ? setting.mode : "never";
+  let where = "";
+  if (setting && !setting.sending) {
+    where = "This server does not send mail, so nothing will be sent.";
+  } else if (setting && !setting.email) {
+    where =
+      "Nobody has said where your mail should go yet, so nothing will be sent. " +
+      "Ask whoever runs this server.";
+  } else if (setting) {
+    where = `Mail goes to ${setting.email}.`;
+  }
+  $("notify-where").textContent = where;
+}
+
+async function loadNotifications() {
+  const connection = state.connection;
+  if (!connection) return;
+  try {
+    const setting = await connection.notifications();
+    if (state.connection === connection) showNotifications(setting);
+  } catch {
+    if (state.connection === connection) showNotifications(null);
+  }
+}
+
+async function chooseNotifications() {
+  const connection = state.connection;
+  if (!connection) return;
+  const wanted = $("notify-mode").value;
+  try {
+    const setting = await connection.setNotifications(wanted);
+    if (state.connection === connection) showNotifications(setting);
+  } catch (error) {
+    if (state.connection !== connection) return;
+    // What is in force is shown again, with why the choice was not taken.
+    await loadNotifications();
+    $("notify-problem").textContent = error.message;
+  }
 }
 
 // --------------------------------------------------------------- contacts
@@ -1332,6 +1383,8 @@ $("search").addEventListener("keydown", (event) => {
     searchSoon();
   }
 });
+
+$("notify-mode").addEventListener("change", chooseNotifications);
 
 $("add-contact").addEventListener("submit", async (event) => {
   event.preventDefault();

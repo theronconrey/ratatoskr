@@ -18,6 +18,8 @@ use std::thread;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
+use toskr_mail::{MailConfig, Outcome, Timing};
+use toskr_store::{CONVERSATION_PREFIX, NotificationSetting, NotifyMode, QueuedMail};
 use toskr_store::{
     Contact, Head, MAX_SEARCH_HITS, Role, SearchHit, Store, StoreError, USER_DATA_PREFIX,
 };
@@ -134,6 +136,14 @@ pub(crate) struct Members {
     pub participants: Vec<(String, Role)>,
 }
 
+/// What the hub needs to make notification mail: how to write and sign
+/// it, and the delays of the rules for when.
+#[derive(Debug)]
+pub struct MailAgent {
+    pub config: MailConfig,
+    pub timing: Timing,
+}
+
 /// A change to an account's contacts.
 pub(crate) enum ContactChange {
     Add { address: String, name: String },
@@ -227,6 +237,26 @@ enum Command {
         query: String,
         reply: oneshot::Sender<Result<Vec<SearchHit>, Refusal>>,
     },
+    Notify {
+        now: i64,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
+    DueMail {
+        now: i64,
+        limit: usize,
+        reply: oneshot::Sender<Vec<QueuedMail>>,
+    },
+    MailOutcome {
+        mail: QueuedMail,
+        outcome: Outcome,
+        now: i64,
+    },
+    Notifications {
+        address: String,
+        set: Option<NotifyMode>,
+        now: i64,
+        reply: oneshot::Sender<Result<(NotificationSetting, bool), Refusal>>,
+    },
     Contacts {
         address: String,
         change: Option<ContactChange>,
@@ -247,12 +277,18 @@ pub struct Hub {
 
 impl Hub {
     /// Starts the hub on its own thread, with `store` as the one store it
-    /// serves.
+    /// serves. It makes no notification mail.
     pub fn start(store: Store) -> std::io::Result<Self> {
+        Self::start_with(store, None)
+    }
+
+    /// Starts the hub, which with `mail` also makes notification mail when
+    /// asked to: see [`Hub::notify`].
+    pub fn start_with(store: Store, mail: Option<MailAgent>) -> std::io::Result<Self> {
         let (commands, inbox) = channel();
         thread::Builder::new()
             .name("toskr-hub".to_owned())
-            .spawn(move || run(&store, &inbox))?;
+            .spawn(move || run(&store, &inbox, mail.as_ref()))?;
         Ok(Self {
             commands,
             next_conn: Arc::new(AtomicU64::new(1)),
@@ -432,6 +468,47 @@ impl Hub {
         answer.await.unwrap_or_else(|_| Err(stopped()))
     }
 
+    /// Makes the notification mail that is due at `now` and puts it in the
+    /// queue. Returns how many were made: none on a hub that makes no
+    /// mail.
+    pub async fn notify(&self, now: i64) -> Result<usize, String> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Notify { now, reply });
+        answer
+            .await
+            .unwrap_or_else(|_| Err("the hub stopped".to_owned()))
+    }
+
+    /// Up to `limit` queued messages that are due to be sent at `now`.
+    pub async fn due_mail(&self, now: i64, limit: usize) -> Vec<QueuedMail> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::DueMail { now, limit, reply });
+        answer.await.unwrap_or_default()
+    }
+
+    /// Records what became of an attempt to send a queued message.
+    pub fn mail_outcome(&self, mail: QueuedMail, outcome: Outcome, now: i64) {
+        self.send(Command::MailOutcome { mail, outcome, now });
+    }
+
+    /// How `address` is told about changes by email, after choosing the
+    /// mode `set` if one is given, and whether this hub makes mail.
+    pub(crate) async fn notifications(
+        &self,
+        address: String,
+        set: Option<NotifyMode>,
+        now: i64,
+    ) -> Result<(NotificationSetting, bool), Refusal> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Notifications {
+            address,
+            set,
+            now,
+            reply,
+        });
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
     /// The waves `address` may read in which `query` is found.
     pub(crate) async fn search(
         &self,
@@ -501,7 +578,7 @@ struct Subscriber {
 
 type OpenWavelets<'s> = HashMap<WaveletName, OpenWavelet<'s>>;
 
-fn run(store: &Store, inbox: &Receiver<Command>) {
+fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
     // The search index holds nothing the store does not. Whatever it lacks,
     // because its file was deleted or a change was never indexed, is put
     // back before anything is served.
@@ -623,6 +700,55 @@ fn run(store: &Store, inbox: &Receiver<Command>) {
                         .search(&address, &query, MAX_SEARCH_HITS)
                         .map_err(|err| Refusal::from(WaveError::from(err))),
                 );
+            }
+            Command::Notify { now, reply } => {
+                let made = match mail {
+                    None => Ok(0),
+                    Some(agent) => {
+                        // A participant has a wave open while a connection
+                        // signed in as them is subscribed to one of its
+                        // conversations.
+                        let is_open = |address: &str, wave: &str| {
+                            open_wavelets.iter().any(|(name, open)| {
+                                name.wave == wave
+                                    && name.wavelet.starts_with(CONVERSATION_PREFIX)
+                                    && open
+                                        .subscribers
+                                        .iter()
+                                        .any(|subscriber| subscriber.address == address)
+                            })
+                        };
+                        toskr_mail::notify(store, &agent.config, now, &agent.timing, &is_open)
+                            .map_err(|err| err.to_string())
+                    }
+                };
+                let _ = reply.send(made);
+            }
+            Command::DueMail { now, limit, reply } => {
+                let due = store.due_mail(now, limit).unwrap_or_else(|err| {
+                    eprintln!("toskr-server: the mail queue could not be read: {err}");
+                    Vec::new()
+                });
+                let _ = reply.send(due);
+            }
+            Command::MailOutcome { mail, outcome, now } => {
+                if let Err(err) = toskr_mail::record_outcome(store, &mail, &outcome, now) {
+                    eprintln!("toskr-server: an attempt to send mail could not be recorded: {err}");
+                }
+            }
+            Command::Notifications {
+                address,
+                set,
+                now,
+                reply,
+            } => {
+                let answer = || -> Result<(NotificationSetting, bool), StoreError> {
+                    if let Some(mode) = set {
+                        store.set_notification_mode(&address, mode, now)?;
+                    }
+                    Ok((store.notification_setting(&address)?, mail.is_some()))
+                };
+                let _ = reply.send(answer().map_err(|err| Refusal::from(WaveError::from(err))));
             }
             Command::Contacts {
                 address,

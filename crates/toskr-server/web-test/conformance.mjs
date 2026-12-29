@@ -363,6 +363,22 @@ check(
 );
 check((await bob.connection.search("quetzalcoatl")).hits.length === 0, "and not what is not there");
 
+// Notification settings, likewise. This server sends no mail and nobody
+// has given Bob an address for it, which the answer says.
+const told = await bob.connection.notifications();
+check(same([told.mode, told.email ?? null, told.sending], ["never", null, false]), "not notified to begin with");
+const chosen = await bob.connection.setNotifications("daily");
+check(chosen.mode === "daily", "a mode is chosen");
+check((await bob.connection.notifications()).mode === "daily", "and kept");
+let badMode = null;
+try {
+  await bob.connection.setNotifications("weekly");
+} catch (error) {
+  badMode = error;
+}
+check(badMode instanceof ServerError && badMode.code === "bad-request", "what is not a mode is refused");
+check((await ada.connection.notifications()).mode === "never", "each account's choice is its own");
+
 // Contacts, likewise.
 check(same(await bob.connection.contacts(), []), "no contacts to begin with");
 await bob.connection.addContact(ADA, "Ada L.");

@@ -14,6 +14,7 @@ axum = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+toskr-mail = { path = "../toskr-mail" }
 toskr-store = { path = "../toskr-store" }
 toskr-wave = { path = "../toskr-wave" }
 

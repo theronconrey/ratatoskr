@@ -60,6 +60,18 @@
           </form>
           <p class="problem" id="contact-problem" role="alert"></p>
         </section>
+        <section class="notifications" aria-labelledby="notifications-heading">
+          <h2 id="notifications-heading">Notifications</h2>
+          <label for="notify-mode">Tell me by email about changes to my waves</label>
+          <select id="notify-mode" aria-describedby="notify-where">
+            <option value="never">Never</option>
+            <option value="immediately">As they happen</option>
+            <option value="hourly">At most once an hour</option>
+            <option value="daily">At most once a day</option>
+          </select>
+          <p id="notify-where" class="empty"></p>
+          <p class="problem" id="notify-problem" role="alert"></p>
+        </section>
       </nav>
       <datalist id="contact-options"></datalist>
 
