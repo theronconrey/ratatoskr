@@ -1,0 +1,25 @@
+[package]
+name = "toskr-mail"
+description = "Ratatoskr's mail agent: notification mail, DKIM-signed, queued and handed to a relay"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mail-builder = { workspace = true }
+mail-send = { workspace = true }
+ring = { workspace = true }
+tokio = { workspace = true }
+toskr-store = { path = "../toskr-store" }
+toskr-wave = { path = "../toskr-wave" }
+
+[dev-dependencies]
+mail-auth = { workspace = true }
+# Reads a mail as its recipient would, to check what it says. It is in the
+# tree through mail-auth.
+mail-parser = "0.11"
+tokio = { workspace = true, features = ["io-util"] }

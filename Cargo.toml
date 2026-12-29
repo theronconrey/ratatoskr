@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/toskr",
+    "crates/toskr-mail",
     "crates/toskr-server",
     "crates/toskr-store",
     "crates/toskr-wave",
@@ -26,6 +27,20 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 # The shared-document engine (provisional, see docs/roadmap/decisions). MIT.
 # Two of its dependencies, imbl and imbl-sized-chunks, are MPL-2.0.
 loro = "1"
+# Test-only: an independent DKIM verifier, to check the signatures
+# toskr-mail makes with its own signer. Apache-2.0 OR MIT. Held at 0.13:
+# later versions need a parser that needs Rust 1.98, and this workspace is
+# also built with 1.97.
+mail-auth = { version = "0.13", default-features = false, features = ["dns-hickory", "rust-crypto"] }
+# Writes a message's headers and body in the encodings mail requires.
+# Apache-2.0 OR MIT.
+mail-builder = { version = "2.1", default-features = false }
+# SMTP client, for handing mail to a relay. Apache-2.0 OR MIT. Its TLS is
+# rustls with ring, so that the build needs no cmake.
+mail-send = { version = "0.7", default-features = false, features = ["ring"] }
+# RSA signing for DKIM. Apache-2.0 AND ISC. Already in the tree through
+# mail-send's TLS.
+ring = "0.17"
 # Password hashing. MIT OR Apache-2.0.
 argon2 = { version = "0.5", features = ["std"] }
 sha2 = "0.10"

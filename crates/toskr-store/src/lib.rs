@@ -24,13 +24,17 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 mod contacts;
+mod mail;
 mod search;
 
 pub use contacts::{Contact, MAX_CONTACT_ADDRESS_BYTES, MAX_CONTACT_NAME_BYTES, MAX_CONTACTS};
+pub use mail::{
+    MAX_NOTIFICATION_EMAIL_BYTES, MailCounts, NotificationSetting, Notified, NotifyMode, QueuedMail,
+};
 pub use search::{MAX_QUERY_BYTES, MAX_SEARCH_HITS, SEARCH_INDEX_VERSION, SearchHit};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// The longest name a local account can have, in bytes. This is also the
 /// limit on the part of an email address before the `@`.
@@ -369,6 +373,50 @@ CREATE TABLE contact (
     PRIMARY KEY (owner, address)
 ) STRICT, WITHOUT ROWID;
 PRAGMA user_version = 11;
+COMMIT;
+";
+
+/// Version 12: notification mail. Each account's choice of when to be told
+/// and where, what each participant was last told about each wave, and the
+/// queue of mail to send.
+const SCHEMA_V12: &str = "
+BEGIN;
+CREATE TABLE notification_setting (
+    address        TEXT PRIMARY KEY REFERENCES account (address),
+    mode           TEXT NOT NULL
+                   CHECK (mode IN ('never', 'immediately', 'hourly', 'daily')),
+    email          TEXT,
+    mode_set_at    INTEGER NOT NULL,
+    last_digest_at INTEGER
+) STRICT, WITHOUT ROWID;
+CREATE TABLE notified_wave (
+    address  TEXT NOT NULL,
+    wave_id  TEXT NOT NULL REFERENCES wave (id),
+    read_seq INTEGER NOT NULL,
+    PRIMARY KEY (address, wave_id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE notified_wavelet (
+    address    TEXT NOT NULL,
+    wave_id    TEXT NOT NULL REFERENCES wave (id),
+    wavelet_id TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    PRIMARY KEY (address, wave_id, wavelet_id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE outbound_mail (
+    id              INTEGER PRIMARY KEY,
+    sender          TEXT NOT NULL,
+    recipient       TEXT NOT NULL,
+    message         BLOB NOT NULL,
+    created_at      INTEGER NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    sent_at         INTEGER,
+    failed_at       INTEGER,
+    last_error      TEXT
+) STRICT;
+CREATE INDEX outbound_mail_due ON outbound_mail (next_attempt_at)
+    WHERE sent_at IS NULL AND failed_at IS NULL;
+PRAGMA user_version = 12;
 COMMIT;
 ";
 
@@ -986,6 +1034,9 @@ impl Store {
             }
             if found < 11 {
                 conn.execute_batch(SCHEMA_V11)?;
+            }
+            if found < 12 {
+                conn.execute_batch(SCHEMA_V12)?;
             }
             let broken: Option<String> = conn
                 .query_row(
