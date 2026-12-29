@@ -2871,6 +2871,7 @@ dependencies = [
  "mail-parser",
  "mail-send",
  "ring",
+ "rusqlite",
  "tokio",
  "toskr-store",
  "toskr-wave",

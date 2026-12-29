@@ -357,6 +357,7 @@ impl Session {
             | ClientMessage::SetRole { id, .. }
             | ClientMessage::History { id, .. }
             | ClientMessage::HistoryAt { id, .. }
+            | ClientMessage::Close { id, .. }
             | ClientMessage::Notifications { id }
             | ClientMessage::SetNotifications { id, .. }
             | ClientMessage::Search { id, .. }
@@ -473,6 +474,20 @@ impl Session {
                     }),
                     Err(refusal) => about.refused(refusal),
                 })
+            }
+            ClientMessage::Close { id, wave, wavelet } => {
+                let about = About::wavelet(id, &wave, &wavelet);
+                if self.user.is_none() {
+                    return Answer::one(about.refuse(ErrorCode::Unauthenticated, "sign in first"));
+                }
+                self.hub.close_wavelet(
+                    self.conn,
+                    WaveletName {
+                        wave: wave.clone(),
+                        wavelet: wavelet.clone(),
+                    },
+                );
+                Answer::one(control(&ServerMessage::Closed { id, wave, wavelet }))
             }
             ClientMessage::Notifications { id } => Answer::one(self.notifications(id, None).await),
             ClientMessage::SetNotifications { id, mode } => {

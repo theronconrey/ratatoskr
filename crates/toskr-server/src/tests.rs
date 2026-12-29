@@ -401,6 +401,18 @@ impl Client {
         self.next_answer().await
     }
 
+    /// Asks to stop having a wave's root conversation open.
+    async fn request_close(&mut self, wave: &str) -> ServerMessage {
+        let id = self.next_id();
+        self.send(&ClientMessage::Close {
+            id,
+            wave: wave.to_owned(),
+            wavelet: "conv+root".to_owned(),
+        })
+        .await;
+        self.next_answer().await
+    }
+
     /// What a search finds, which must be answered.
     async fn search(&mut self, query: &str) -> Vec<SearchResult> {
         match self.request_search(query).await {
@@ -3779,17 +3791,56 @@ async fn notification_mail_is_sent_for_changes_but_not_to_their_author_or_an_ope
     assert!(!sent[2].1.contains("  Ada: Plan"));
     server.no_more_mail_than(3).await;
 
-    // When Bob closes the wave without having read that, he is told.
-    drop(bob);
+    // When Bob closes the wave without having read that, he is told,
+    // though he is still connected: it is the wave being open that counts,
+    // not the connection.
+    match bob.request_close(&wave).await {
+        ServerMessage::Closed {
+            id,
+            wave: said,
+            wavelet,
+        } => assert_eq!(
+            (id, said.as_str(), wavelet.as_str()),
+            (bob.last_id, wave.as_str(), "conv+root")
+        ),
+        other => panic!("expected closed, got {other:?}"),
+    }
     let sent = server.mail_count(4).await;
     assert_eq!(sent[3].0, "bob@mail.example.net");
     assert!(sent[3].1.contains("  Ada: Tickets are booked"));
     server.no_more_mail_than(4).await;
+    // Closing what is not open is answered the same, and changes nothing.
+    assert!(matches!(
+        bob.request_close(&wave).await,
+        ServerMessage::Closed { .. }
+    ));
 
-    // The queue's record: four handed over, none waiting or given up, and
-    // their content not kept.
+    // Bob and Eve have each had a mail about the wave and not been back,
+    // so more written now brings neither a second mail; and Bob, having
+    // closed the wave, is not sent the change itself either.
+    ada_doc.add_blip("While nobody looks").unwrap();
+    ada.submit(&wave, &mut ada_doc).await.unwrap();
+    bob.expect_silence().await;
+    server.no_more_mail_than(4).await;
+    // Bob opens it again, reading nothing: that is having been back. Ada
+    // writes more. Bob is not told while he has it open; when he goes, by
+    // disconnecting this time, he is told of what is new since his last
+    // mail. Eve, who has not looked since hers, is not told again.
+    let _bob_doc = bob.open(&wave).await;
+    ada_doc.add_blip("Seats too").unwrap();
+    ada.submit(&wave, &mut ada_doc).await.unwrap();
+    server.no_more_mail_than(4).await;
+    drop(bob);
+    let sent = server.mail_count(5).await;
+    assert_eq!(sent[4].0, "bob@mail.example.net");
+    assert!(sent[4].1.contains("  Ada: Seats too"));
+    assert!(sent[4].1.contains("  Ada: While nobody looks"));
+    assert!(!sent[4].1.contains("Tickets are booked"));
+    server.no_more_mail_than(5).await;
+
+    // The queue's record: five handed over, none waiting or given up.
     let counts = server.store().mail_counts().unwrap();
-    assert_eq!((counts.sent, counts.waiting, counts.failed), (4, 0, 0));
+    assert_eq!((counts.sent, counts.waiting, counts.failed), (5, 0, 0));
 
     // Choosing never stops it.
     let mut bob = Client::signed_in(&server, BOB).await;
@@ -3800,7 +3851,7 @@ async fn notification_mail_is_sent_for_changes_but_not_to_their_author_or_an_ope
     read_all(&server, BOB).await;
     ada_doc.add_blip("Bob will not hear of this").unwrap();
     ada.submit(&wave, &mut ada_doc).await.unwrap();
-    server.no_more_mail_than(4).await;
+    server.no_more_mail_than(5).await;
 
     // What is not a mode is refused, and so is asking without signing in
     // or before hello.
@@ -3812,7 +3863,14 @@ async fn notification_mail_is_sent_for_changes_but_not_to_their_author_or_an_ope
         let refused = notifications(&mut stranger, set).await.unwrap_err();
         assert!(is_error(&refused, ErrorCode::Unauthenticated));
     }
+    let refused = stranger.request_close(&wave).await;
+    assert!(is_error(&refused, ErrorCode::Unauthenticated));
     for first in [
+        ClientMessage::Close {
+            id: 1,
+            wave: wave.clone(),
+            wavelet: "conv+root".to_owned(),
+        },
         ClientMessage::Notifications { id: 1 },
         ClientMessage::SetNotifications {
             id: 1,

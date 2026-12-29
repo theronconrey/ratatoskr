@@ -173,7 +173,7 @@ fn notification_modes_send_the_right_mail_at_the_right_time() {
     // the mail does not carry half a sentence.
     assert!(tick(&store, t0 + 10).is_empty());
     assert!(tick(&store, t0 + 59).is_empty());
-    let mails = tick(&store, t0 + 61);
+    let mails = tick(&store, t0 + 75);
     // Bob, and only Bob: the hourly and daily mails are not due, Eve wants
     // none, and Fay has nowhere to send one.
     assert_eq!(recipients(&mails), [mailbox(BOB)]);
@@ -342,13 +342,13 @@ fn notification_modes_send_the_right_mail_at_the_right_time() {
     let busy = Wave::create(&store, "Busy", ADA).unwrap();
     let mut busy_root = busy.root().unwrap();
     busy_root.add_participant(ADA, BOB).unwrap();
+    let at = now();
     busy_root.add_blip(ADA, "Typing and typing").unwrap();
     let never_quiet = Timing {
         settle: 1000,
         max_wait: 50,
         ..Timing::default()
     };
-    let at = now();
     let due = |at: i64| {
         due_notices(&store, at, &never_quiet, &nobody_has_anything_open)
             .unwrap()
@@ -359,7 +359,98 @@ fn notification_modes_send_the_right_mail_at_the_right_time() {
             .collect::<Vec<_>>()
     };
     assert_eq!(due(at + 49), Vec::<String>::new());
-    assert_eq!(due(at + 51), ["Busy"]);
+    assert_eq!(due(at + 60), ["Busy"]);
+
+    // And a message that is still being written counts as news from its
+    // first word, not its latest: with a change every half second, the
+    // wave is never quiet for two, and is told of once the first change is
+    // three old. (This part runs in real time.)
+    let typing = Wave::create(&store, "Being written", ADA).unwrap();
+    let mut typing_root = typing.root().unwrap();
+    typing_root.add_participant(ADA, BOB).unwrap();
+    let message = typing_root.add_blip(ADA, "").unwrap();
+    let brisk = Timing {
+        settle: 2,
+        max_wait: 3,
+        ..Timing::default()
+    };
+    let due_now = || {
+        due_notices(&store, now(), &brisk, &nobody_has_anything_open)
+            .unwrap()
+            .into_iter()
+            .filter(|notice| notice.address == BOB)
+            .flat_map(|notice| notice.waves)
+            .any(|wave| wave.title == "Being written")
+    };
+    let started = std::time::Instant::now();
+    let mut typed = 0;
+    let mut told_after = None;
+    while started.elapsed().as_millis() < 6000 {
+        typing_root.edit_blip(message, ADA, typed, 0, "x").unwrap();
+        typed += 1;
+        if due_now() {
+            told_after = Some(started.elapsed().as_secs_f32());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let told_after = told_after.expect("a wave that never goes quiet was never told of");
+    assert!((1.9..5.5).contains(&told_after), "{told_after}");
+
+    // Someone who may only read a wave is told of its news like anyone
+    // else.
+    root.set_role(ADA, DAN, toskr_store::Role::ReadOnly)
+        .unwrap();
+    store
+        .set_notification_mode(DAN, NotifyMode::Immediately, t1)
+        .unwrap();
+    Wave::open(&store, &wave_id)
+        .unwrap()
+        .mark_read(DAN)
+        .unwrap();
+    root.add_blip(ADA, "For readers too").unwrap();
+    assert!(
+        tick(&store, now() + 75)
+            .iter()
+            .any(|mail| mail.to == mailbox(DAN) && mail.body.contains("For readers too"))
+    );
+
+    // Having been back is having had the wave open, whether or not
+    // anything in it was read: here the message Bob was mailed about is
+    // deleted before he looks, so there is nothing for him to mark read.
+    let fleeting = Wave::create(&store, "Fleeting", ADA).unwrap();
+    let fleeting_id = fleeting.id().to_owned();
+    let mut fleeting_root = fleeting.root().unwrap();
+    fleeting_root.add_participant(ADA, BOB).unwrap();
+    let gone = fleeting_root.add_blip(ADA, "Soon deleted").unwrap();
+    let about = |mails: &[Read], title: &str| {
+        mails
+            .iter()
+            .filter(|mail| mail.to == mailbox(BOB) && mail.body.contains(title))
+            .count()
+    };
+    assert_eq!(about(&tick(&store, now() + 75), "Fleeting"), 1);
+    fleeting_root.delete_blip(gone, ADA).unwrap();
+    fleeting_root.add_blip(ADA, "More, while he waits").unwrap();
+    // He has had his mail and not been back: nothing.
+    assert_eq!(about(&tick(&store, now() + 150), "Fleeting"), 0);
+    // Someone else having it open is not his having been back.
+    store.visited(ADA, &fleeting_id).unwrap();
+    assert_eq!(about(&tick(&store, now() + 225), "Fleeting"), 0);
+    // He opens the wave. There is nothing of the first mail left to read,
+    // and he reads nothing; he has still been back, and the news since is
+    // his to hear, once.
+    store.visited(BOB, &fleeting_id).unwrap();
+    let mails = tick(&store, now() + 300);
+    assert_eq!(about(&mails, "Fleeting"), 1);
+    assert!(
+        mails
+            .iter()
+            .any(|mail| mail.body.contains("More, while he waits"))
+    );
+    assert!(!mails.iter().any(|mail| mail.body.contains("Soon deleted")));
+    fleeting_root.add_blip(ADA, "And more again").unwrap();
+    assert_eq!(about(&tick(&store, now() + 375), "Fleeting"), 0);
 }
 
 #[test]
@@ -388,7 +479,7 @@ fn own_and_open_changes_are_not_notified() {
 
     // Bob writes. Ada is told. Bob is not told about his own change.
     let bobs = root.add_blip(BOB, "Bob's own words").unwrap();
-    let mails = tick(&store, t0 + 61);
+    let mails = tick(&store, t0 + 75);
     assert_eq!(recipients(&mails), [mailbox(ADA)]);
     assert_eq!(mails[0].subject, "Shared: Bob wrote");
     // However long passes, and whatever else he does to it himself.
@@ -546,10 +637,16 @@ impl ResolverCache<Box<str>, Txt> for Published {
     }
 }
 
-/// Whether a message's DKIM signature verifies against a published key,
-/// by the `mail-auth` crate's verifier: an implementation that shares no
-/// code with the signer.
+/// Whether a message's DKIM signature verifies against a published key.
 async fn verifies(message: &[u8], name: &str, record: &str) -> bool {
+    verdict(message, name, record).await == "pass"
+}
+
+/// What the `mail-auth` crate's verifier, an implementation that shares no
+/// code with the signer, says of a message's DKIM signature against a
+/// published key: `pass`, `fail` when the signature or the body's hash
+/// does not match, or how else it could not be checked.
+async fn verdict(message: &[u8], name: &str, record: &str) -> String {
     let verifier = MessageAuthenticator::new_cloudflare().unwrap();
     let published = Published::new(name, record);
     let parsed = AuthenticatedMessage::parse(message).unwrap();
@@ -557,12 +654,18 @@ async fn verifies(message: &[u8], name: &str, record: &str) -> bool {
         .verify_dkim(Parameters::new(&parsed).with_txt_cache(&published))
         .await;
     assert_eq!(results.len(), 1, "one signature: {results:?}");
-    matches!(results[0].result(), DkimResult::Pass)
+    match results[0].result() {
+        DkimResult::Pass => "pass".to_owned(),
+        DkimResult::Fail(_) | DkimResult::Neutral(_) => "fail".to_owned(),
+        other => format!("{other:?}"),
+    }
 }
 
 /// A notice with awkward content, for the mail to carry.
 fn awkward_mail(store: &Store, at: i64) -> QueuedMail {
-    let wave = Wave::create(store, "Café plans – 東京 trip: who's in?", ADA).unwrap();
+    // The title starts with a dot, so that a line of the mail does: mail
+    // on the wire doubles such a dot, and what arrives must have it once.
+    let wave = Wave::create(store, ".Café plans – 東京 trip: who's in?", ADA).unwrap();
     let mut root = wave.root().unwrap();
     root.add_participant(ADA, BOB).unwrap();
     store
@@ -583,7 +686,7 @@ fn awkward_mail(store: &Store, at: i64) -> QueuedMail {
         notify(
             store,
             &config(),
-            at + 61,
+            at + 75,
             &Timing::default(),
             &nobody_has_anything_open
         )
@@ -626,8 +729,9 @@ async fn message_is_dkim_signed_and_the_signature_verifies() {
         .to_owned();
     for name in [
         "From:From",
-        "To",
-        "Subject",
+        "To:To",
+        "Subject:Subject",
+        "Reply-To",
         "Date",
         "Message-ID",
         "Auto-Submitted",
@@ -649,7 +753,15 @@ async fn message_is_dkim_signed_and_the_signature_verifies() {
     // And what it protects is what the reader gets: the awkward title and
     // text arrive whole.
     let read = read(&mail);
-    assert_eq!(read.subject, "Café plans – 東京 trip: who's in?: Ada wrote");
+    assert_eq!(
+        read.subject,
+        ".Café plans – 東京 trip: who's in?: Ada wrote"
+    );
+    assert!(
+        read.body
+            .starts_with(".Café plans – 東京 trip: who's in?\n")
+    );
+    assert!(text.contains("\r\n.Caf=C3=A9 plans"));
     assert!(read.body.contains(
         "Ada: Line one, with trailing spaces .A line that starts with a dot Ångström — “quotes”"
     ));
@@ -667,8 +779,16 @@ async fn message_is_dkim_signed_and_the_signature_verifies() {
         changed("\r\nTo: ", "\r\nTo: someone-else@example.net, "),
         changed("\r\nFrom: ", "\r\nFrom: Boss <boss@example.org>\r\nFrom: "),
         changed("auto-generated", "no"),
+        // A header added where there was none, or a second of one there
+        // was, which a reader's program might show in place of the first.
+        changed(
+            "\r\nSubject: ",
+            "\r\nReply-To: someone-else@example.net\r\nSubject: ",
+        ),
+        changed("\r\nSubject: ", "\r\nSubject: Pay now\r\nSubject: "),
+        changed("\r\nTo: ", "\r\nTo: second@example.net\r\nTo: "),
     ] {
-        assert!(!verifies(&tampered, &key.dns_name(), &record).await);
+        assert_eq!(verdict(&tampered, &key.dns_name(), &record).await, "fail");
     }
     // White space changed on the way, as relays do, does not break it.
     let rewrapped = changed(
@@ -680,7 +800,10 @@ async fn message_is_dkim_signed_and_the_signature_verifies() {
     // Against another key published under the same name, it fails.
     let other = DkimKey::from_pem(KEY_PKCS1, DOMAIN, "toskr").unwrap();
     assert_ne!(other.dns_record(), record);
-    assert!(!verifies(&message, &key.dns_name(), &other.dns_record()).await);
+    assert_eq!(
+        verdict(&message, &key.dns_name(), &other.dns_record()).await,
+        "fail"
+    );
     // That other key, in the older form openssl writes, signs mail that
     // verifies against its own public half.
     let plain = b"From: a@example.org\r\nTo: b@example.net\r\nSubject: Hi\r\n\r\nHello.\r\n";
@@ -706,6 +829,28 @@ async fn message_is_dkim_signed_and_the_signature_verifies() {
         key.sign(b"From: a@example.org", 0),
         Err(DkimError::BadMessage(_))
     ));
+    // Line ends that are not CRLF are not line ends to a verifier.
+    for bare in [
+        &b"From: a@example.org\nSubject: x\n\nbody\n"[..],
+        &b"From: a@example.org\r\n\r\nbody\nmore\r\n"[..],
+        &b"From: a@example.org\r\n\r\nbody\rmore\r\n"[..],
+    ] {
+        assert_eq!(
+            key.sign(bare, 0),
+            Err(DkimError::BadMessage("its lines do not all end CRLF"))
+        );
+    }
+    for (domain, selector) in [
+        ("example.org; x=y", "toskr"),
+        (DOMAIN, "to skr"),
+        (DOMAIN, "a:b"),
+        ("", "toskr"),
+    ] {
+        assert!(matches!(
+            DkimKey::from_pem(KEY, domain, selector),
+            Err(DkimError::BadKey(_))
+        ));
+    }
     assert!(matches!(
         DkimKey::from_pem("not a key", DOMAIN, "toskr"),
         Err(DkimError::NotPem)
@@ -755,6 +900,14 @@ enum Answer {
     Accept,
     RefuseRecipient,
     Busy,
+    /// Refuses everyone at the door: says 554 in place of a greeting.
+    RefuseAtTheDoor,
+    /// Refuses the sender, as a relay that wants a password does.
+    RefuseSender,
+    /// Takes the envelope and refuses the message itself.
+    RefuseMessage,
+    /// Accepts the connection and says nothing.
+    Silent,
 }
 
 /// A relay that speaks enough SMTP to be handed one message, and keeps
@@ -767,10 +920,20 @@ async fn relay(answer: Answer) -> (u16, tokio::task::JoinHandle<(String, String,
         let (reading, mut writing) = stream.into_split();
         let mut lines = BufReader::new(reading);
         let (mut from, mut to, mut data) = (String::new(), String::new(), Vec::new());
-        writing
-            .write_all(b"220 relay.test ESMTP\r\n")
-            .await
-            .unwrap();
+        match answer {
+            Answer::Silent => {
+                // Holds the connection open without a word.
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                return (from, to, data);
+            }
+            Answer::RefuseAtTheDoor => {
+                let _ = writing.write_all(b"554 5.7.1 not you\r\n").await;
+            }
+            _ => writing
+                .write_all(b"220 relay.test ESMTP\r\n")
+                .await
+                .unwrap(),
+        }
         let mut line = String::new();
         loop {
             line.clear();
@@ -782,7 +945,10 @@ async fn relay(answer: Answer) -> (u16, tokio::task::JoinHandle<(String, String,
                 b"250-relay.test\r\n250 8BITMIME\r\n"
             } else if upper.starts_with("MAIL FROM:") {
                 from = line[10..].trim().to_owned();
-                b"250 2.1.0 ok\r\n"
+                match answer {
+                    Answer::RefuseSender => b"530 5.7.0 authentication required\r\n",
+                    _ => b"250 2.1.0 ok\r\n",
+                }
             } else if upper.starts_with("RCPT TO:") {
                 to = line[8..].trim().to_owned();
                 match answer {
@@ -807,6 +973,7 @@ async fn relay(answer: Answer) -> (u16, tokio::task::JoinHandle<(String, String,
                 data = raw;
                 match answer {
                     Answer::Busy => b"451 4.3.0 try again later\r\n",
+                    Answer::RefuseMessage => b"554 5.6.0 message refused\r\n",
                     _ => b"250 2.0.0 queued\r\n",
                 }
             } else if upper.starts_with("QUIT") {
@@ -917,6 +1084,41 @@ async fn queued_mail_is_handed_to_a_relay_whole_and_what_happens_is_recorded() {
     assert!(store.due_mail(i64::MAX, 10).unwrap().is_empty());
     assert!(store.mail_error(id).unwrap().unwrap().contains("550"));
 
+    // A refusal means "not this mail" only when it is said of the
+    // recipient or of the message. Said earlier, at the door or of the
+    // sender, it is about this server and how it is set up, such as a
+    // password not yet given: the mail is kept and tried again, so that a
+    // mistake in setting up does not throw the queue away.
+    for (answer, permanent) in [
+        (Answer::RefuseAtTheDoor, false),
+        (Answer::RefuseSender, false),
+        (Answer::RefuseMessage, true),
+    ] {
+        let (port, served) = relay(answer).await;
+        let err = smtp(port).send(&mail).await.unwrap_err();
+        assert_eq!(err.permanent, permanent, "{err:?}");
+        assert!(
+            err.reason.contains("55") || err.reason.contains("530"),
+            "{err:?}"
+        );
+        served.abort();
+    }
+    // A relay that takes the connection and then says nothing does not
+    // hold up the mail behind it: the attempt ends, to be tried again.
+    let (port, served) = relay(Answer::Silent).await;
+    let began = std::time::Instant::now();
+    let err = smtp(port)
+        .with_time_limit(std::time::Duration::from_millis(700))
+        .send(&mail)
+        .await
+        .unwrap_err();
+    assert!(
+        !err.permanent && err.reason.contains("did not finish"),
+        "{err:?}"
+    );
+    assert!(began.elapsed() < std::time::Duration::from_secs(5));
+    served.abort();
+
     // A mail that keeps failing is tried a limited number of times, at
     // growing intervals, and then given up.
     let id = store
@@ -948,4 +1150,94 @@ async fn queued_mail_is_handed_to_a_relay_whole_and_what_happens_is_recorded() {
     assert_eq!(tries, MAX_ATTEMPTS);
     assert!(store.due_mail(i64::MAX, 10).unwrap().is_empty());
     assert_eq!(store.mail_counts().unwrap().failed, 2);
+}
+
+#[test]
+fn one_wave_that_cannot_be_read_does_not_stop_the_rest_being_told() {
+    // A store in a file, so that one wave's log can be damaged by hand in
+    // a way the store's own code never would.
+    let path = std::env::temp_dir().join(format!(
+        "toskr-mail-test-{}-{}.sqlite",
+        std::process::id(),
+        now()
+    ));
+    let cleanup = |path: &std::path::Path| {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(Store::search_index_path(path));
+    };
+    cleanup(&path);
+    let store = Store::open(&path, DOMAIN).unwrap();
+    for (address, name) in [(ADA, "Ada"), (BOB, "Bob"), (CAT, "Cat")] {
+        store
+            .create_account(address, name, "correct horse")
+            .unwrap();
+    }
+    let mut ids = Vec::new();
+    for title in ["Sound", "Damaged"] {
+        let wave = Wave::create(&store, title, ADA).unwrap();
+        let mut root = wave.root().unwrap();
+        root.add_participant(ADA, BOB).unwrap();
+        root.add_participant(ADA, CAT).unwrap();
+        root.add_blip(ADA, &format!("News in {title}")).unwrap();
+        ids.push(wave.id().to_owned());
+    }
+    let t0 = now();
+    for address in [BOB, CAT] {
+        store
+            .set_notification_mode(address, NotifyMode::Immediately, t0)
+            .unwrap();
+        store
+            .set_notification_email(address, Some(&mailbox(address)))
+            .unwrap();
+    }
+    {
+        let damage = rusqlite::Connection::open(&path).unwrap();
+        let triggers: Vec<String> = damage
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for trigger in triggers {
+            damage
+                .execute_batch(&format!("DROP TRIGGER \"{trigger}\""))
+                .unwrap();
+        }
+        let changed = damage
+            .execute(
+                "UPDATE wavelet_change SET bytes = x'00' WHERE wave_id = ?1 AND kind = 'update'",
+                [&ids[1]],
+            )
+            .unwrap();
+        assert!(changed > 0);
+    }
+    // The round reports the failure, and has still made the mail it could:
+    // one each for Bob and Cat, about the wave that can be read.
+    let made = notify(
+        &store,
+        &config(),
+        t0 + 75,
+        &Timing::default(),
+        &nobody_has_anything_open,
+    );
+    assert!(made.is_err());
+    let queued = store.due_mail(i64::MAX, 10).unwrap();
+    assert_eq!(queued.len(), 2);
+    for mail in &queued {
+        let read = read(mail);
+        assert!(read.body.contains("News in Sound"), "{}", read.body);
+        assert!(!read.body.contains("Damaged"));
+    }
+    // And does not make it again at the next round.
+    let _ = notify(
+        &store,
+        &config(),
+        t0 + 150,
+        &Timing::default(),
+        &nobody_has_anything_open,
+    );
+    assert_eq!(store.due_mail(i64::MAX, 10).unwrap().len(), 2);
+    drop(store);
+    cleanup(&path);
 }

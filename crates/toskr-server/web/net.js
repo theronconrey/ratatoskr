@@ -265,6 +265,13 @@ export class Connection {
     return this.request({ type: "search", query });
   }
 
+  // Stops having a wavelet open on this connection: its changes are no
+  // longer sent, and the server no longer takes the user to have it in
+  // front of them.
+  closeWavelet(wave, wavelet) {
+    return this.request({ type: "close", wave, wavelet });
+  }
+
   // How the signed-in account is told about changes by email: resolves
   // with { mode, email, sending }.
   notifications() {

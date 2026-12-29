@@ -9,9 +9,10 @@
 //! - they do not have the wave open;
 //! - the wave has been quiet for [`Timing::settle`], so that a mail does not
 //!   carry half a sentence, or its oldest news is [`Timing::max_wait`] old;
-//! - for **immediately**: they have been back to the wave since they were
-//!   last told about it. One mail says the wave has news; there is no
-//!   second until they have looked, however much more is written;
+//! - for **immediately**: they have had no mail about the wave, or have
+//!   been back to it since: they had it open, or have marked something in
+//!   it read. One mail says the wave has news; there is no second until
+//!   they have looked, however much more is written;
 //! - for **hourly** and **daily**: an hour or a day has passed since their
 //!   last such mail, or since they chose the mode. Everything due goes in
 //!   one mail.
@@ -96,15 +97,21 @@ pub struct Notice {
     pub waves: Vec<WaveNotice>,
 }
 
-/// What is new for `address` in one wave and whether it is ready to be
-/// told, by every rule but the mode's.
+/// What is new for `address` in one wave.
+struct News {
+    notice: WaveNotice,
+    /// Quiet for long enough, or waited long enough, to be told.
+    ready: bool,
+}
+
+/// What is new for `address` in one wave, by every rule but the mode's.
 fn wave_news(
     store: &Store,
     address: &str,
     meta: &toskr_store::WaveMeta,
     now: i64,
     timing: &Timing,
-) -> Result<Option<(WaveNotice, bool)>> {
+) -> Result<Option<News>> {
     let wave = Wave::open(store, &meta.id)?;
     let unread = wave.unread(address)?;
     if unread.iter().all(|(_, blips)| blips.is_empty()) {
@@ -154,12 +161,9 @@ fn wave_news(
                 (entry.author.unwrap_or_default(), entry.recorded_at)
             });
             newest = newest.max(at);
-            oldest = oldest.min(at);
             if blips.len() < MAX_BLIPS_QUOTED {
                 let text = wavelet
                     .blip(id)
-                    .ok()
-                    .filter(|blip| !blip.deleted)
                     .map(|blip| excerpt(&blip.text))
                     .unwrap_or_default();
                 let author_name = store
@@ -177,31 +181,41 @@ fn wave_news(
             }
         }
         if highest > already {
+            // The oldest news is the first change by anyone else since
+            // they were last told: a message still being written has been
+            // news since its first word, not its latest.
+            if let Some(at) =
+                store.first_change_by_others_after(&meta.id, &wavelet_id, already, address)?
+            {
+                oldest = oldest.min(at);
+            }
             positions.push((wavelet_id, highest));
         }
     }
     if changed == 0 {
         return Ok(None);
     }
-    // Quiet for long enough, or waited long enough.
-    let ready = now - newest >= timing.settle || now - oldest >= timing.max_wait;
-    Ok(Some((
-        WaveNotice {
+    let ready = now.saturating_sub(newest) >= timing.settle
+        || now.saturating_sub(oldest.min(newest)) >= timing.max_wait;
+    Ok(Some(News {
+        notice: WaveNotice {
             wave: meta.id.clone(),
             title: meta.title.clone(),
             blips,
             changed,
             told: Notified {
+                waiting: false,
                 read_seq: read_position(store, address, &meta.id)?,
                 positions,
             },
         },
         ready,
-    )))
+    }))
 }
 
 /// How far the log of a participant's own wavelet in a wave has got, which
-/// moves whenever they read something there. 0 before they ever have.
+/// moves whenever they mark something there read. 0 before they ever
+/// have.
 fn read_position(store: &Store, address: &str, wave: &str) -> Result<u64> {
     let own = format!("{USER_DATA_PREFIX}{address}");
     if !store.wavelets(wave)?.contains(&own) {
@@ -230,19 +244,39 @@ fn excerpt(text: &str) -> String {
 /// The mails that are due at `now`, one for each participant who is owed
 /// one. `is_open(address, wave)` says whether that participant has that
 /// wave open at this moment. Nothing is changed by asking.
+///
+/// A wave or an account that cannot be read does not stop the others being
+/// looked at; the first such failure is returned in place of the list.
 pub fn due_notices(
     store: &Store,
     now: i64,
     timing: &Timing,
     is_open: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Vec<Notice>> {
+    match collect(store, now, timing, is_open)? {
+        (_, Some(err)) => Err(err),
+        (due, None) => Ok(due),
+    }
+}
+
+/// The mails that are due, and the first failure met while looking, if
+/// any: what could be read is still returned.
+fn collect(
+    store: &Store,
+    now: i64,
+    timing: &Timing,
+    is_open: &dyn Fn(&str, &str) -> bool,
+) -> Result<(Vec<Notice>, Option<MailError>)> {
     let mut due = Vec::new();
+    let mut failed = None;
     for setting in store.notification_settings()? {
-        if let Some(notice) = due_for(store, &setting, now, timing, is_open)? {
-            due.push(notice);
+        match due_for(store, &setting, now, timing, is_open, &mut failed) {
+            Ok(Some(notice)) => due.push(notice),
+            Ok(None) => {}
+            Err(err) => failed = failed.or(Some(err)),
         }
     }
-    Ok(due)
+    Ok((due, failed))
 }
 
 fn due_for(
@@ -251,6 +285,7 @@ fn due_for(
     now: i64,
     timing: &Timing,
     is_open: &dyn Fn(&str, &str) -> bool,
+    failed: &mut Option<MailError>,
 ) -> Result<Option<Notice>> {
     let Some(email) = setting.email.clone() else {
         return Ok(None);
@@ -263,7 +298,7 @@ fn due_for(
     };
     if let Some(interval) = interval {
         let since = setting.last_digest_at.unwrap_or(setting.mode_set_at);
-        if now - since < interval {
+        if now.saturating_sub(since) < interval {
             return Ok(None);
         }
     }
@@ -273,23 +308,35 @@ fn due_for(
         if is_open(address, &meta.id) {
             continue;
         }
-        let Some((news, ready)) = wave_news(store, address, &meta, now, timing)? else {
-            continue;
+        let news = match wave_news(store, address, &meta, now, timing) {
+            Ok(Some(news)) => news,
+            Ok(None) => continue,
+            Err(err) => {
+                // One wave that cannot be read is left out, and said.
+                if failed.is_none() {
+                    *failed = Some(err);
+                }
+                continue;
+            }
         };
-        if !ready {
+        if !news.ready {
             continue;
         }
+        let mut notice = news.notice;
         if setting.mode == NotifyMode::Immediately {
-            // One mail until they have been back: told before, and their
-            // own wavelet has not moved since, means they have not looked.
+            // One mail until they have been back: they have had one, and
+            // since then have neither had the wave open, which clears the
+            // mark, nor marked anything in it read, which moves their own
+            // wavelet on.
             let waiting = store
                 .notified(address, &meta.id)?
-                .is_some_and(|told| told.read_seq == news.told.read_seq);
+                .is_some_and(|told| told.waiting && told.read_seq == notice.told.read_seq);
             if waiting {
                 continue;
             }
+            notice.told.waiting = true;
         }
-        waves.push(news);
+        waves.push(notice);
     }
     if waves.is_empty() {
         return Ok(None);
@@ -302,13 +349,14 @@ fn due_for(
     }))
 }
 
-/// Makes every mail that is due at `now`: writes it, signs it, puts it in
-/// the store's queue, and records what each participant has now been told
-/// so that they are not told again. Returns how many were queued.
+/// Makes every mail that is due at `now`: writes it, signs it, and puts it
+/// in the store's queue together with the record of what its reader has
+/// now been told, so that they are not told again. Returns how many were
+/// queued.
 ///
-/// A mail that cannot be written or signed is not queued and nothing is
-/// recorded for it, so it is tried again the next time; the first such
-/// failure is returned after the others have been done.
+/// A mail that cannot be written, signed or queued leaves nothing
+/// recorded, so it is tried again the next time. The others are still
+/// made, and then the first failure is returned.
 pub fn notify(
     store: &Store,
     config: &MailConfig,
@@ -316,24 +364,29 @@ pub fn notify(
     timing: &Timing,
     is_open: &dyn Fn(&str, &str) -> bool,
 ) -> Result<usize> {
+    let (due, mut failed) = collect(store, now, timing, is_open)?;
     let mut queued = 0;
-    let mut failed = None;
-    for notice in due_notices(store, now, timing, is_open)? {
-        let message = match compose(config, &notice, now) {
-            Ok(message) => message,
-            Err(err) => {
-                failed = failed.or(Some(err));
-                continue;
-            }
-        };
-        store.enqueue_mail(&config.from, &notice.email, &message, now)?;
-        for wave in &notice.waves {
-            store.set_notified(&notice.address, &wave.wave, &wave.told)?;
+    for notice in due {
+        let made = compose(config, &notice, now).and_then(|message| {
+            let told: Vec<(String, Notified)> = notice
+                .waves
+                .iter()
+                .map(|wave| (wave.wave.clone(), wave.told.clone()))
+                .collect();
+            Ok(store.enqueue_notification(
+                &config.from,
+                &notice.email,
+                &message,
+                now,
+                &notice.address,
+                &told,
+                notice.mode != NotifyMode::Immediately,
+            )?)
+        });
+        match made {
+            Ok(_) => queued += 1,
+            Err(err) => failed = failed.or(Some(err)),
         }
-        if notice.mode != NotifyMode::Immediately {
-            store.set_last_digest(&notice.address, now)?;
-        }
-        queued += 1;
     }
     match failed {
         Some(err) => Err(err),

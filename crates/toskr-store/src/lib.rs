@@ -392,6 +392,7 @@ CREATE TABLE notification_setting (
 CREATE TABLE notified_wave (
     address  TEXT NOT NULL,
     wave_id  TEXT NOT NULL REFERENCES wave (id),
+    waiting  INTEGER NOT NULL,
     read_seq INTEGER NOT NULL,
     PRIMARY KEY (address, wave_id)
 ) STRICT, WITHOUT ROWID;

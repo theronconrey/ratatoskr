@@ -22,4 +22,6 @@ mail-auth = { workspace = true }
 # Reads a mail as its recipient would, to check what it says. It is in the
 # tree through mail-auth.
 mail-parser = "0.11"
+# To damage a store's file by hand in one test, as its own code never would.
+rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] }

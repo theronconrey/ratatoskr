@@ -125,6 +125,7 @@ fn what_was_told_and_the_mail_queue_are_kept() {
     // Nothing told yet.
     assert_eq!(store.notified(BOB, &wave.id).unwrap(), None);
     let told = Notified {
+        waiting: true,
         read_seq: 3,
         positions: vec![("conv+root".to_owned(), 7)],
     };
@@ -132,13 +133,30 @@ fn what_was_told_and_the_mail_queue_are_kept() {
     assert_eq!(store.notified(BOB, &wave.id).unwrap(), Some(told));
     // It is each participant's own.
     assert_eq!(store.notified(ADA, &wave.id).unwrap(), None);
-    // A position told is never lowered; where they had read to is as last
-    // recorded.
+    // Having the wave open again is having been back to it: they are no
+    // longer waiting, and what they were told stays told. It is their own
+    // visit that counts, not someone else's.
+    store.visited(ADA, &wave.id).unwrap();
+    assert!(store.notified(BOB, &wave.id).unwrap().unwrap().waiting);
+    store.visited(BOB, &wave.id).unwrap();
+    assert_eq!(
+        store.notified(BOB, &wave.id).unwrap(),
+        Some(Notified {
+            waiting: false,
+            read_seq: 3,
+            positions: vec![("conv+root".to_owned(), 7)],
+        })
+    );
+    // A visit by someone never told anything records nothing.
+    assert_eq!(store.notified(ADA, &wave.id).unwrap(), None);
+    // A position told is never lowered; whether they are waiting is as
+    // last recorded.
     store
         .set_notified(
             BOB,
             &wave.id,
             &Notified {
+                waiting: true,
                 read_seq: 4,
                 positions: vec![("conv+root".to_owned(), 5), ("conv+x".to_owned(), 2)],
             },
@@ -147,10 +165,80 @@ fn what_was_told_and_the_mail_queue_are_kept() {
     assert_eq!(
         store.notified(BOB, &wave.id).unwrap(),
         Some(Notified {
+            waiting: true,
             read_seq: 4,
             positions: vec![("conv+root".to_owned(), 7), ("conv+x".to_owned(), 2)],
         })
     );
+
+    // A notification is queued together with the record of what it told,
+    // or not at all.
+    let other = store.create_wave("Another", ADA).unwrap();
+    store
+        .set_notification_mode(BOB, NotifyMode::Hourly, 10)
+        .unwrap();
+    let news = |wave: &str, seq| {
+        (
+            wave.to_owned(),
+            Notified {
+                waiting: false,
+                read_seq: 0,
+                positions: vec![("conv+root".to_owned(), seq)],
+            },
+        )
+    };
+    let refused = store.enqueue_notification(
+        "from@example.org",
+        "bob@example.net",
+        b"mail",
+        500,
+        BOB,
+        &[news(&other.id, 4), news("w+nothing", 1)],
+        true,
+    );
+    assert!(refused.is_err());
+    assert_eq!(store.mail_counts().unwrap(), MailCounts::default());
+    assert_eq!(store.notified(BOB, &other.id).unwrap(), None);
+    assert_eq!(
+        store.notification_setting(BOB).unwrap().last_digest_at,
+        None
+    );
+    let id = store
+        .enqueue_notification(
+            "from@example.org",
+            "bob@example.net",
+            b"mail",
+            500,
+            BOB,
+            &[news(&other.id, 4), news(&wave.id, 9)],
+            true,
+        )
+        .unwrap();
+    assert_eq!(store.due_mail(500, 10).unwrap()[0].id, id);
+    assert_eq!(
+        store.notified(BOB, &other.id).unwrap().unwrap().positions,
+        [("conv+root".to_owned(), 4)]
+    );
+    assert_eq!(
+        store.notified(BOB, &wave.id).unwrap().unwrap().positions[0],
+        ("conv+root".to_owned(), 9)
+    );
+    assert_eq!(
+        store.notification_setting(BOB).unwrap().last_digest_at,
+        Some(500)
+    );
+    store.mail_sent(id, 600).unwrap();
+    // Without the digest flag, when the last digest was made is untouched.
+    let id = store
+        .enqueue_notification("f@example.org", "b@example.net", b"m", 700, BOB, &[], false)
+        .unwrap();
+    assert_eq!(
+        store.notification_setting(BOB).unwrap().last_digest_at,
+        Some(500)
+    );
+    store.mail_sent(id, 700).unwrap();
+    assert_eq!(store.mail_counts().unwrap().sent, 2);
+    let sent_before = store.mail_counts().unwrap().sent;
     assert!(
         store
             .set_notified(BOB, "w+nothing", &Notified::default())
@@ -158,7 +246,7 @@ fn what_was_told_and_the_mail_queue_are_kept() {
     );
 
     // The queue: first in, first due; not due before its time.
-    assert_eq!(store.mail_counts().unwrap(), MailCounts::default());
+    assert_eq!(store.mail_counts().unwrap().waiting, 0);
     let first = store
         .enqueue_mail("from@example.org", "one@example.net", b"one", 100)
         .unwrap();
@@ -201,7 +289,7 @@ fn what_was_told_and_the_mail_queue_are_kept() {
         store.mail_counts().unwrap(),
         MailCounts {
             waiting: 0,
-            sent: 1,
+            sent: sent_before + 1,
             failed: 1
         }
     );
@@ -212,7 +300,7 @@ fn what_was_told_and_the_mail_queue_are_kept() {
         store.mail_counts().unwrap(),
         MailCounts {
             waiting: 0,
-            sent: 1,
+            sent: sent_before + 1,
             failed: 1
         }
     );

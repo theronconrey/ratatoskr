@@ -5,14 +5,17 @@ use std::future::Future;
 use std::time::Duration;
 
 use mail_send::SmtpClientBuilder;
-use mail_send::smtp::message::{Address, Message};
+use mail_send::smtp::message::Parameters;
 use toskr_store::{QueuedMail, Store, StoreError};
 
 /// The most times sending one message is tried before it is given up.
 pub const MAX_ATTEMPTS: u32 = 10;
 
-/// How long to wait for a relay to answer.
+/// How long to wait for a relay to answer one step.
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long handing one message over may take in all.
+const TIME_LIMIT: Duration = Duration::from_secs(180);
 
 /// Why a message was not handed over.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +109,7 @@ pub struct SmtpRelay {
     credentials: Option<(String, String)>,
     /// The name this server gives itself to the relay.
     helo: String,
+    time_limit: Duration,
 }
 
 impl SmtpRelay {
@@ -116,6 +120,7 @@ impl SmtpRelay {
             relay,
             credentials: None,
             helo: helo.to_owned(),
+            time_limit: TIME_LIMIT,
         }
     }
 
@@ -139,35 +144,73 @@ impl SmtpRelay {
     }
 }
 
-fn classify(err: &mail_send::Error) -> SendError {
-    // A reply in the 500s is the relay refusing this message or this
-    // sender: asking again gets the same answer. Anything else, a busy
-    // relay, a dropped connection, a timeout, may pass.
-    let permanent = match err {
-        mail_send::Error::UnexpectedReply(reply) => (500..600).contains(&reply.code()),
-        mail_send::Error::Auth(_) | mail_send::Error::AuthenticationFailed(_) => false,
-        _ => false,
-    };
+/// The steps of handing a message over, which decide what a refusal
+/// means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Connecting, greeting, TLS, signing in, and naming the sender: all
+    /// about this server and how it is set up, not about the message.
+    Session,
+    /// Naming the recipient.
+    Recipient,
+    /// Handing over the message itself.
+    Message,
+}
+
+fn classify(step: Step, err: &mail_send::Error) -> SendError {
+    // A reply in the 500s to the recipient or to the message is the relay
+    // refusing this mail: asking again gets the same answer. The same
+    // reply earlier is about the server, such as a missing password or an
+    // address the relay does not serve yet: the mail is kept and tried
+    // again, so that a mistake in setting up does not throw the queue
+    // away. Anything else, a busy relay, a dropped connection, a timeout,
+    // may pass.
+    let permanent = step != Step::Session
+        && matches!(err, mail_send::Error::UnexpectedReply(reply) if (500..600).contains(&reply.code()));
     SendError {
         permanent,
         reason: err.to_string(),
     }
 }
 
-impl Transport for SmtpRelay {
-    async fn send(&self, mail: &QueuedMail) -> Result<(), SendError> {
-        let message = Message {
-            mail_from: Address::from(mail.sender.as_str()),
-            rcpt_to: vec![Address::from(mail.recipient.as_str())],
-            // The client ends the data with a line end of its own before
-            // the closing dot, so the message's last one is left to it:
-            // what arrives is then the message as queued, byte for byte.
-            body: mail
-                .message
-                .strip_suffix(b"\r\n")
-                .unwrap_or(&mail.message)
-                .into(),
-        };
+impl SmtpRelay {
+    /// How long handing one message over may take in all before it is
+    /// given up for now. A relay that accepts a connection and then says
+    /// nothing must not hold up the mail behind it.
+    pub fn with_time_limit(mut self, limit: Duration) -> Self {
+        self.time_limit = limit;
+        self
+    }
+
+    async fn hand_over<T>(
+        client: &mut mail_send::SmtpClient<T>,
+        mail: &QueuedMail,
+    ) -> Result<(), SendError>
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let plain = Parameters::default();
+        client
+            .mail_from(&mail.sender, &plain)
+            .await
+            .map_err(|err| classify(Step::Session, &err))?;
+        client
+            .rcpt_to(&mail.recipient, &plain)
+            .await
+            .map_err(|err| classify(Step::Recipient, &err))?;
+        // The client ends the data with a line end of its own before the
+        // closing dot, so the message's last one is left to it: what
+        // arrives is then the message as queued, byte for byte.
+        let body = mail.message.strip_suffix(b"\r\n").unwrap_or(&mail.message);
+        client
+            .data(body)
+            .await
+            .map_err(|err| classify(Step::Message, &err))?;
+        Ok(())
+    }
+
+    async fn attempt(&self, mail: &QueuedMail) -> Result<(), SendError> {
+        let session = |err: mail_send::Error| classify(Step::Session, &err);
         let mut builder = SmtpClientBuilder::new(self.relay.host.as_str(), self.relay.port)
             .map_err(|reason| SendError {
                 permanent: false,
@@ -181,20 +224,32 @@ impl Transport for SmtpRelay {
         }
         match self.relay.security {
             RelaySecurity::Plain => {
-                let mut client = builder
-                    .connect_plain()
-                    .await
-                    .map_err(|err| classify(&err))?;
-                client.send(message).await.map_err(|err| classify(&err))?;
+                let mut client = builder.connect_plain().await.map_err(session)?;
+                Self::hand_over(&mut client, mail).await?;
                 let _ = client.quit().await;
             }
             RelaySecurity::StartTls | RelaySecurity::Tls => {
-                let mut client = builder.connect().await.map_err(|err| classify(&err))?;
-                client.send(message).await.map_err(|err| classify(&err))?;
+                let mut client = builder.connect().await.map_err(session)?;
+                Self::hand_over(&mut client, mail).await?;
                 let _ = client.quit().await;
             }
         }
         Ok(())
+    }
+}
+
+impl Transport for SmtpRelay {
+    async fn send(&self, mail: &QueuedMail) -> Result<(), SendError> {
+        match tokio::time::timeout(self.time_limit, self.attempt(mail)).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(SendError {
+                permanent: false,
+                reason: format!(
+                    "the relay did not finish within {} seconds",
+                    self.time_limit.as_secs()
+                ),
+            }),
+        }
     }
 }
 

@@ -264,6 +264,9 @@ enum Command {
     },
     Close {
         conn: ConnId,
+        /// The one wavelet to close, or every wavelet the connection has
+        /// open.
+        only: Option<WaveletName>,
     },
 }
 
@@ -542,7 +545,16 @@ impl Hub {
 
     /// Ends a connection's subscriptions.
     pub(crate) fn close(&self, conn: ConnId) {
-        self.send(Command::Close { conn });
+        self.send(Command::Close { conn, only: None });
+    }
+
+    /// Ends a connection's subscription to one wavelet. It is no longer
+    /// sent the wavelet's changes, and no longer counts as having it open.
+    pub(crate) fn close_wavelet(&self, conn: ConnId, name: WaveletName) {
+        self.send(Command::Close {
+            conn,
+            only: Some(name),
+        });
     }
 
     fn send(&self, command: Command) {
@@ -607,7 +619,11 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
                 updates,
                 reply,
             } => {
-                let _ = reply.send(open(
+                let conversation = name
+                    .wavelet
+                    .starts_with(CONVERSATION_PREFIX)
+                    .then(|| name.wave.clone());
+                let opened = open(
                     store,
                     &mut open_wavelets,
                     conn,
@@ -615,7 +631,15 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
                     name,
                     version.as_deref(),
                     updates,
-                ));
+                );
+                // Having a conversation of a wave open is having been back
+                // to it: whatever mail they had about it, the next news is
+                // theirs to hear. The record is the mail agent's alone, so
+                // failing to make it does not fail the opening.
+                if let (Ok(_), Some(wave)) = (&opened, conversation) {
+                    let _ = store.visited(&address, &wave);
+                }
+                let _ = reply.send(opened);
             }
             Command::Submit {
                 conn,
@@ -757,8 +781,11 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
             } => {
                 let _ = reply.send(contacts(store, &address, change));
             }
-            Command::Close { conn } => {
+            Command::Close { conn, only } => {
                 open_wavelets.retain(|name, open| {
+                    if only.as_ref().is_some_and(|only| only != name) {
+                        return true;
+                    }
                     let had = open.subscribers.len();
                     let address = open
                         .subscribers

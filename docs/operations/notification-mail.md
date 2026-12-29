@@ -81,8 +81,10 @@ Under **Notifications** in the web client each person chooses never, as
 they happen, at most once an hour, or at most once a day.
 
 - **As they happen** means once the wave has been quiet for a minute, so
-  the mail does not carry half a sentence. After one mail about a wave
-  there is no other until they have been back to it.
+  the mail does not carry half a sentence, or after five minutes if it is
+  never quiet that long. After one mail about a wave there is no other
+  until they have been back to it: opened it, or marked something in it
+  read.
 - **Hourly** and **daily** put everything in one mail.
 - Nobody is mailed about their own change, a wave they have open, or
   anything they may not read.
@@ -98,6 +100,13 @@ toskr mail status --store toskr.sqlite --domain example.org
 
 Mail the relay does not take is tried again at growing intervals for about
 two days, then given up. The server's log says why each attempt failed.
+
+A mail is given up at once only when the relay refuses its recipient or
+the message itself. A refusal before that, at the greeting, at sign-in or
+of the sender, is taken to be about how this server is set up (a missing
+password, say), so the mail is kept and tried again once that is put right.
+An attempt that has not finished in three minutes is ended and counts as a
+failed try.
 
 ## The delivery check for G1.8
 

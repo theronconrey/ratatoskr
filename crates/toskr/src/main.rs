@@ -132,7 +132,7 @@ where
                     ),
                 },
             },
-            Some("status") => parse_options(words).map_or_else(Command::Invalid, |options| {
+            Some("status") => parse_store_options(words).map_or_else(Command::Invalid, |options| {
                 if !options.rest.is_empty() {
                     return Command::Invalid(format!("unexpected argument '{}'", options.rest[0]));
                 }
@@ -146,7 +146,7 @@ where
             )),
         },
         Some("account") => match words.next() {
-            Some("email") => parse_options(words).map_or_else(Command::Invalid, |options| {
+            Some("email") => parse_store_options(words).map_or_else(Command::Invalid, |options| {
                 match options.rest.as_slice() {
                     [address, email] => Command::AccountEmail {
                         store: options.store,
@@ -160,7 +160,7 @@ where
                     ),
                 }
             }),
-            Some("add") => parse_options(words).map_or_else(Command::Invalid, |options| {
+            Some("add") => parse_store_options(words).map_or_else(Command::Invalid, |options| {
                 match options.rest.as_slice() {
                     [address, name] => Command::AddAccount {
                         store: options.store,
@@ -178,14 +178,19 @@ where
             )),
         },
         Some("search") => match words.next() {
-            Some("rebuild") => parse_options(words).map_or_else(Command::Invalid, |options| {
-                if !options.rest.is_empty() {
-                    return Command::Invalid(format!("unexpected argument '{}'", options.rest[0]));
-                }
-                Command::RebuildSearch {
-                    store: options.store,
-                }
-            }),
+            Some("rebuild") => {
+                parse_store_options(words).map_or_else(Command::Invalid, |options| {
+                    if !options.rest.is_empty() {
+                        return Command::Invalid(format!(
+                            "unexpected argument '{}'",
+                            options.rest[0]
+                        ));
+                    }
+                    Command::RebuildSearch {
+                        store: options.store,
+                    }
+                })
+            }
             other => Command::Invalid(format!(
                 "unknown search command '{}'",
                 other.unwrap_or_default()
@@ -289,6 +294,17 @@ fn mail_args(raw: &mut Raw) -> Result<Option<MailArgs>, String> {
     }
 }
 
+/// Reads the options of a command that works on a store and sends no
+/// mail: the mail options are `serve`'s, and are refused here, not passed
+/// over.
+fn parse_store_options<'a>(words: impl Iterator<Item = &'a str>) -> Result<Options, String> {
+    let options = parse_options(words)?;
+    match options.mail {
+        Ok(None) => Ok(options),
+        _ => Err("the mail options are for serve".to_owned()),
+    }
+}
+
 /// Reads the options of a command that works on a store.
 fn parse_options<'a>(words: impl Iterator<Item = &'a str>) -> Result<Options, String> {
     let mut raw = parse_raw(words)?;
@@ -379,12 +395,18 @@ fn mail_setup(domain: &str, args: &MailArgs) -> Result<MailSetup<SmtpRelay>, Str
     let key =
         DkimKey::from_pem(&pem, signing_domain, &args.selector).map_err(|err| err.to_string())?;
     let mut transport = SmtpRelay::new(args.relay.clone(), domain);
-    match (
-        std::env::var(MAIL_USER_VARIABLE),
-        std::env::var(MAIL_PASSWORD_VARIABLE),
-    ) {
-        (Ok(user), Ok(password)) => transport = transport.with_credentials(&user, &password)?,
-        (Err(_), Err(_)) => {}
+    // Set and unreadable is not the same as not set: mail must not go
+    // out unsigned-in because a password could not be read.
+    let read = |name: &str| match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not readable text")),
+    };
+    match (read(MAIL_USER_VARIABLE)?, read(MAIL_PASSWORD_VARIABLE)?) {
+        (Some(user), Some(password)) => {
+            transport = transport.with_credentials(&user, &password)?;
+        }
+        (None, None) => {}
         _ => {
             return Err(format!(
                 "set both {MAIL_USER_VARIABLE} and {MAIL_PASSWORD_VARIABLE}, or neither"
@@ -785,6 +807,20 @@ mod tests {
         status.extend(STORE);
         assert_eq!(parse(args(&status)), Command::MailStatus { store: store() });
         assert!(matches!(parse(args(&["mail"])), Command::Invalid(_)));
+        // The mail options are serve's: elsewhere they are refused, not
+        // passed over.
+        for mut other in [
+            vec!["mail", "status"],
+            vec!["search", "rebuild"],
+            vec!["account", "add", "a@example.org", "A"],
+        ] {
+            other.extend(STORE);
+            other.extend(["--mail-relay", "smtp://localhost"]);
+            assert!(
+                matches!(parse(args(&other)), Command::Invalid(why) if why.contains("for serve")),
+                "{other:?}"
+            );
+        }
         assert!(matches!(
             parse(args(&["mail", "send"])),
             Command::Invalid(_)

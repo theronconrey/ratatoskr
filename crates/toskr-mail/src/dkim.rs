@@ -27,6 +27,9 @@ const SIGNED_HEADERS: [&str; 10] = [
     "Reply-To",
 ];
 
+/// The fields listed in a signature once more than they occur.
+const OVERSIGNED: [&str; 4] = ["From", "To", "Subject", "Reply-To"];
+
 /// Why a key could not be used, or a message could not be signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DkimError {
@@ -80,8 +83,14 @@ impl DkimKey {
     /// (`BEGIN PRIVATE KEY`) or PKCS#1 (`BEGIN RSA PRIVATE KEY`). It signs
     /// for `domain`, and its public half is published under `selector`.
     pub fn from_pem(pem: &str, domain: &str, selector: &str) -> Result<Self, DkimError> {
-        let label_ok =
-            |name: &str| !name.is_empty() && name.is_ascii() && !name.contains([';', ' ']);
+        // Both go into the signature's own tags, so only what a host name
+        // is made of is taken.
+        let label_ok = |name: &str| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        };
         if !label_ok(domain) || !label_ok(selector) || selector.contains('.') {
             return Err(DkimError::BadKey(
                 "the domain and the selector must be plain names".to_owned(),
@@ -93,13 +102,8 @@ impl DkimKey {
             PemKind::Pkcs1 => RsaKeyPair::from_der(&der),
         }
         .map_err(|err| DkimError::BadKey(err.to_string()))?;
-        if key.public().modulus_len() < 256 {
-            // Receivers ignore or fail signatures from keys under 1024
-            // bits, and many want 2048.
-            return Err(DkimError::BadKey(
-                "it is shorter than 2048 bits, which receivers do not trust".to_owned(),
-            ));
-        }
+        // (A key shorter than 2048 bits, which receivers do not trust, is
+        // refused by the lines above: the library does not load one.)
         Ok(Self {
             key,
             domain: domain.to_ascii_lowercase(),
@@ -135,6 +139,16 @@ impl DkimKey {
     /// `DKIM-Signature` header in front. `now` is the signing time, in
     /// seconds since 1970.
     pub fn sign(&self, message: &[u8], now: i64) -> Result<Vec<u8>, DkimError> {
+        // A line end other than CRLF is not one to a verifier, which would
+        // then hash other bytes than these.
+        let lone = message.iter().enumerate().any(|(at, byte)| match byte {
+            b'\n' => at == 0 || message[at - 1] != b'\r',
+            b'\r' => message.get(at + 1) != Some(&b'\n'),
+            _ => false,
+        });
+        if lone {
+            return Err(DkimError::BadMessage("its lines do not all end CRLF"));
+        }
         let (headers, body) = split_message(message).ok_or(DkimError::BadMessage(
             "there is no blank line after the headers",
         ))?;
@@ -154,10 +168,14 @@ impl DkimKey {
                 signed.push((name, Some(*whole)));
                 any = true;
             }
-            if name == "From" {
-                if !any {
-                    return Err(DkimError::BadMessage("it has no From header"));
-                }
+            if name == "From" && !any {
+                return Err(DkimError::BadMessage("it has no From header"));
+            }
+            // The fields a reader acts on are listed once more than they
+            // occur, so that another of the same name added on the way, a
+            // second From or Subject or a Reply-To where there was none,
+            // breaks the signature.
+            if OVERSIGNED.contains(&name) {
                 signed.push((name, None));
             }
         }

@@ -186,6 +186,17 @@
 //! account on this server. A list holds at most 2000; one more is refused
 //! with `limit-reached`.
 //!
+//! # Closing
+//!
+//! A wavelet stays open on a connection until the connection ends or the
+//! client sends `close` for it, which is answered with `closed`. After
+//! that its changes are not sent, an update for it is refused as for any
+//! wavelet that is not open, and the others who have it open are told the
+//! connection has gone from it, by a presence with nothing in it. Closing
+//! a wavelet that is not open is answered the same way and does nothing.
+//! A client closes a wave's wavelets when its user leaves the wave, so
+//! that the server knows they no longer have it in front of them.
+//!
 //! # Notifications
 //!
 //! An account can be told by email about changes to its waves: `never`,
@@ -200,6 +211,10 @@
 //! send mail to an address of its choosing. Until it is set, or on a
 //! server that does not send mail, a mode can be chosen and nothing is
 //! sent.
+//!
+//! Nobody is mailed about a wave while they have one of its conversations
+//! open on any connection, and opening one counts as having been back to
+//! the wave, after which they are told of its next news.
 //!
 //! # Limits
 //!
@@ -301,6 +316,14 @@ pub enum ClientMessage {
     },
     /// Remove a contact.
     RemoveContact { id: u32, address: String },
+    /// Stop having a wavelet open: no more of its changes are sent, and
+    /// the account no longer counts as having it open on this connection.
+    Close {
+        id: u32,
+        wave: String,
+        #[serde(default = "root_wavelet")]
+        wavelet: String,
+    },
     /// Ask how the signed-in account is told about changes by email.
     Notifications { id: u32 },
     /// Choose when to be told: `never`, `immediately`, `hourly` or
@@ -539,6 +562,13 @@ pub enum ServerMessage {
     Contacts {
         id: u32,
         contacts: Vec<ContactEntry>,
+    },
+    /// The wavelet is no longer open on this connection, whether or not it
+    /// was.
+    Closed {
+        id: u32,
+        wave: String,
+        wavelet: String,
     },
     /// How the signed-in account is told about changes by email: the mode,
     /// the address the mail goes to if whoever runs the server has set

@@ -7,7 +7,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::{Result, Store, StoreError, normalize_address, seq_from_sql, seq_to_sql};
+use crate::{KIND_UPDATE, Result, Store, StoreError, normalize_address, seq_from_sql, seq_to_sql};
 
 /// The longest address notifications can be sent to, in bytes: the longest
 /// an email address can be.
@@ -64,9 +64,14 @@ pub struct NotificationSetting {
 /// What a participant was last told about a wave.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Notified {
+    /// Whether they have had a mail about the wave and are not to have
+    /// another until they have been back to it: set when a mail is made
+    /// for someone told immediately, cleared by [`Store::visited`].
+    pub waiting: bool,
     /// The log position of the participant's own wavelet in the wave, which
     /// holds what they have read, when they were told. If it has moved on
-    /// since, they have been back to the wave.
+    /// since, they have read something there, which is also having been
+    /// back.
     pub read_seq: u64,
     /// For each conversation, the log position of the newest change they
     /// were told about.
@@ -218,15 +223,15 @@ impl Store {
     /// What `address` was last told about a wave, if anything.
     pub fn notified(&self, address: &str, wave_id: &str) -> Result<Option<Notified>> {
         let address = normalize_address(address)?;
-        let read_seq: Option<i64> = self
+        let found: Option<(bool, i64)> = self
             .conn
             .query_row(
-                "SELECT read_seq FROM notified_wave WHERE address = ?1 AND wave_id = ?2",
+                "SELECT waiting, read_seq FROM notified_wave WHERE address = ?1 AND wave_id = ?2",
                 params![address, wave_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some(read_seq) = read_seq else {
+        let Some((waiting, read_seq)) = found else {
             return Ok(None);
         };
         let mut query = self.conn.prepare(
@@ -237,6 +242,7 @@ impl Store {
             Ok((row.get::<_, String>(0)?, seq_from_sql(row.get(1)?)))
         })?;
         Ok(Some(Notified {
+            waiting,
             read_seq: seq_from_sql(read_seq),
             positions: rows.collect::<rusqlite::Result<_>>()?,
         }))
@@ -248,22 +254,84 @@ impl Store {
         let address = normalize_address(address)?;
         self.require_wave(wave_id)?;
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO notified_wave (address, wave_id, read_seq) VALUES (?1, ?2, ?3)
-             ON CONFLICT (address, wave_id) DO UPDATE SET read_seq = excluded.read_seq",
-            params![address, wave_id, seq_to_sql(told.read_seq)],
+        record_told(&tx, &address, wave_id, told)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records that `address` has been back to a wave: they had it open.
+    /// Whatever mail they had about it, the next news is theirs to hear.
+    pub fn visited(&self, address: &str, wave_id: &str) -> Result<()> {
+        let address = normalize_address(address)?;
+        self.conn.execute(
+            "UPDATE notified_wave SET waiting = 0 WHERE address = ?1 AND wave_id = ?2",
+            params![address, wave_id],
         )?;
-        for (wavelet, seq) in &told.positions {
+        Ok(())
+    }
+
+    /// When the first change to a wavelet's document after log position
+    /// `after` by someone other than `address` was logged, in seconds
+    /// since 1970, if there is one.
+    pub fn first_change_by_others_after(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        after: u64,
+        address: &str,
+    ) -> Result<Option<i64>> {
+        let address = normalize_address(address)?;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT recorded_at FROM wavelet_change
+                 WHERE wave_id = ?1 AND wavelet_id = ?2 AND seq > ?3 AND kind = ?4
+                   AND (author IS NULL OR author <> ?5)
+                 ORDER BY seq LIMIT 1",
+                params![wave_id, wavelet_id, seq_to_sql(after), KIND_UPDATE, address],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Puts a notification in the queue and records, with it or not at
+    /// all, what its reader has thereby been told: for each wave in
+    /// `told`, and with `digest` that their hourly or daily mail was made
+    /// at `now`. A mail is therefore never queued without the record that
+    /// stops it being made again, nor the record made without the mail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_notification(
+        &self,
+        sender: &str,
+        recipient: &str,
+        message: &[u8],
+        now: i64,
+        address: &str,
+        told: &[(String, Notified)],
+        digest: bool,
+    ) -> Result<i64> {
+        let address = self.local_account(address)?;
+        for (wave, _) in told {
+            self.require_wave(wave)?;
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO outbound_mail (sender, recipient, message, created_at, next_attempt_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![sender, recipient, message, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        for (wave, told) in told {
+            record_told(&tx, &address, wave, told)?;
+        }
+        if digest {
             tx.execute(
-                "INSERT INTO notified_wavelet (address, wave_id, wavelet_id, seq)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (address, wave_id, wavelet_id)
-                 DO UPDATE SET seq = max(seq, excluded.seq)",
-                params![address, wave_id, wavelet, seq_to_sql(*seq)],
+                "UPDATE notification_setting SET last_digest_at = ?2 WHERE address = ?1",
+                params![address, now],
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(id)
     }
 
     /// Puts a message in the queue to be sent. Returns its id.
@@ -370,4 +438,28 @@ impl Store {
             .optional()?
             .flatten())
     }
+}
+
+fn record_told(
+    tx: &rusqlite::Transaction<'_>,
+    address: &str,
+    wave_id: &str,
+    told: &Notified,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO notified_wave (address, wave_id, waiting, read_seq) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (address, wave_id)
+         DO UPDATE SET waiting = excluded.waiting, read_seq = excluded.read_seq",
+        params![address, wave_id, told.waiting, seq_to_sql(told.read_seq)],
+    )?;
+    for (wavelet, seq) in &told.positions {
+        tx.execute(
+            "INSERT INTO notified_wavelet (address, wave_id, wavelet_id, seq)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (address, wave_id, wavelet_id)
+             DO UPDATE SET seq = max(seq, excluded.seq)",
+            params![address, wave_id, wavelet, seq_to_sql(*seq)],
+        )?;
+    }
+    Ok(())
 }

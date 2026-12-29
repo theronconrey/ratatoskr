@@ -454,11 +454,23 @@ async function route() {
   await openWave(wave, null);
 }
 
+// Tells the server that a wave is no longer in front of the user, by
+// closing its wavelets on this connection. Until then the server takes
+// them to have it open, and sends no mail about it.
+function closeOnServer(open) {
+  const connection = state.connection;
+  if (!open || !connection || !state.user) return;
+  for (const wavelet of [ROOT, `user+${state.user.address}`]) {
+    connection.closeWavelet(open.wave, wavelet).catch(() => {});
+  }
+}
+
 function leaveWave() {
   closePlayback();
   if (state.open && state.connection) {
     state.connection.presence(state.open.wave, ROOT, null);
   }
+  closeOnServer(state.open);
   state.open = null;
   $("open-wave").hidden = true;
   $("no-wave").hidden = false;
@@ -498,6 +510,8 @@ async function openWave(wave, previous) {
   if (state.connection !== connection) return;
   // Whatever earlier state the wave open before was showing goes first.
   closePlayback();
+  // Another wave that was open is left: the server is told so.
+  if (state.open && state.open.wave !== wave) closeOnServer(state.open);
   state.open = {
     wave,
     root,

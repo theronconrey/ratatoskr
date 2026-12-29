@@ -47,22 +47,30 @@ impl MailConfig {
     }
 }
 
+/// A writer's name as the mail shows it: on one line, like everything
+/// that comes from an account or a wave, so that a name cannot add lines
+/// of its own to the mail.
+fn who(name: &str) -> String {
+    let name = one_line(name);
+    if name.is_empty() {
+        "Someone".to_owned()
+    } else {
+        name
+    }
+}
+
 /// The names of those who wrote, each once, in the order they appear.
 fn writers(wave: &WaveNotice) -> String {
-    let mut names: Vec<&str> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     for blip in &wave.blips {
-        let name = if blip.author_name.is_empty() {
-            "Someone"
-        } else {
-            &blip.author_name
-        };
+        let name = who(&blip.author_name);
         if !names.contains(&name) {
             names.push(name);
         }
     }
     match names.as_slice() {
         [] => "Someone".to_owned(),
-        [one] => (*one).to_owned(),
+        [one] => one.clone(),
         [first, second] => format!("{first} and {second}"),
         [first, rest @ ..] => format!("{first} and {} others", rest.len()),
     }
@@ -106,11 +114,7 @@ fn body(config: &MailConfig, notice: &Notice) -> String {
         }
         text.push('\n');
         for blip in &wave.blips {
-            let who = if blip.author_name.is_empty() {
-                "Someone"
-            } else {
-                &blip.author_name
-            };
+            let who = who(&blip.author_name);
             if blip.text.is_empty() {
                 text.push_str(&format!("  {who} changed a message.\n"));
             } else {
