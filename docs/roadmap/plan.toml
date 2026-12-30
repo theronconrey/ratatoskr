@@ -1347,6 +1347,9 @@ paths = ["crates", "Cargo.toml", "Cargo.lock", "scripts", "docs/roadmap/plan.tom
 # Work noticed along the way that belongs to no current goal.
 
 [[backlog]]
+note = "From the independent review of milestone one's code (R.4), left for later: (1) a subscriber dropped because the store could not say whether they still take part is not told, so its page shows a wave as live that is no longer sent to it (R4-12). (2) mail already queued about a wave is still sent, for as long as it is retried, after its reader is removed from the wave; the queue does not record which waves a mail quotes (R4-14). (3) a store's foreign keys are checked after its schema steps have been committed, so a failure is reported once and then passes (part of R4-9). (4) opening a wavelet now starts from a snapshot taken every 64 changes, but counts of unread messages are still worked out afresh for every wave at every listing, and the request limits count requests, not what they cost (rest of R4-8). (5) no test drives the web page clicking two waves in quick succession (R4-13); the rule is in app.js movedOn."
+
+[[backlog]]
 note = "Mutation script for the gate: remove each rule in turn and require the self-tests to fail."
 
 [[backlog]]
