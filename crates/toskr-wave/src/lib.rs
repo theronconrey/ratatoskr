@@ -59,6 +59,10 @@ pub const MARK_LINK: &str = "link";
 /// still hang from it.
 const DELETED: &str = "deleted";
 
+/// A wavelet's document is saved whole at every log position that is a
+/// multiple of this, so that opening it replays at most this many entries.
+pub const SNAPSHOT_EVERY: u64 = 64;
+
 /// Why a wave operation failed.
 #[derive(Debug)]
 pub enum WaveError {
@@ -1757,6 +1761,19 @@ impl<'s> Wavelet<'s> {
         Ok(added)
     }
 
+    /// Adds a participant with a role, on behalf of `by`, who must be a
+    /// participant with full access. One step: the newcomer never has more
+    /// than `role`. Returns whether the address was new; someone already
+    /// there keeps the role they have.
+    pub fn add_participant_as(&mut self, by: &str, address: &str, role: Role) -> Result<bool> {
+        let by = self.require_full(by)?;
+        let added =
+            self.store
+                .add_participant_as(&self.wave, &self.id, address, role, Some(&by))?;
+        self.refresh()?;
+        Ok(added)
+    }
+
     /// Removes a participant, on behalf of `by`, who must be a participant
     /// with full access; they may remove themselves. Returns whether the
     /// address was a participant. From then on the address cannot open,
@@ -2231,6 +2248,17 @@ impl<'s> Wavelet<'s> {
         let level = seq == self.seq + 1;
         if level {
             self.seq = seq;
+        }
+        // Every so often the document is saved whole, so that opening the
+        // wavelet, which the server does for every list of waves and count
+        // of unread messages, does not replay its whole log. Whether that
+        // works changes nothing about the change, which is logged.
+        if level && seq.is_multiple_of(SNAPSHOT_EVERY) {
+            let _ = self.document.export_snapshot().and_then(|bytes| {
+                Ok(self
+                    .store
+                    .save_snapshot(&self.wave, &self.id, seq, &bytes)?)
+            });
         }
         // The change is logged whatever becomes of the search index, which
         // holds nothing the log does not. If indexing fails the index is
@@ -3147,6 +3175,56 @@ mod tests {
         let before = forger.oplog_vv();
         forger.import_json_updates(json.as_str()).unwrap();
         forger.export(ExportMode::updates(&before)).unwrap()
+    }
+
+    #[test]
+    fn a_long_wavelet_is_opened_from_a_snapshot_not_its_whole_log() {
+        let store = store();
+        let mut live = wave(&store);
+        let wave_id = live.wave_id().to_owned();
+        let blip = live.add_blip(ADA, "").unwrap();
+        assert!(
+            store
+                .latest_snapshot(&wave_id, ROOT_WAVELET)
+                .unwrap()
+                .is_none()
+        );
+        // Changes made here and changes from a replica, past two snapshots.
+        let mut bob = replica(&live, BOB);
+        let mut typed = 0;
+        while live.head().unwrap().seq < 2 * SNAPSHOT_EVERY + 5 {
+            if typed % 2 == 0 {
+                live.edit_blip(blip, ADA, typed, 0, "a").unwrap();
+            } else {
+                bob.import(&live.catch_up(&bob.version()).unwrap().unwrap())
+                    .unwrap();
+                bob.edit_blip(blip, typed, 0, "b").unwrap();
+                live.apply_update(BOB, &bob.take_update().unwrap().unwrap())
+                    .unwrap();
+            }
+            typed += 1;
+        }
+        // One snapshot is kept, the newest, at the last multiple passed.
+        let snapshot = store
+            .latest_snapshot(&wave_id, ROOT_WAVELET)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.seq, 2 * SNAPSHOT_EVERY);
+        // Opened from it and the few entries after, the wavelet is what the
+        // live one is and what replaying the whole log gives.
+        let opened = Wavelet::open(&store, &wave_id, ROOT_WAVELET).unwrap();
+        assert_eq!(opened.seq(), live.seq());
+        assert_eq!(opened.content(), live.content());
+        let replayed = Wavelet::at(&store, &wave_id, ROOT_WAVELET, live.seq()).unwrap();
+        assert_eq!(
+            replayed.blip(blip).unwrap().text,
+            opened.blip(blip).unwrap().text
+        );
+        // And goes on taking changes.
+        let mut opened = opened;
+        opened.edit_blip(blip, ADA, 0, 0, "Start: ").unwrap();
+        let again = Wavelet::open(&store, &wave_id, ROOT_WAVELET).unwrap();
+        assert_eq!(again.content(), opened.content());
     }
 
     #[test]

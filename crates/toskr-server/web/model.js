@@ -579,6 +579,42 @@ export class Conversation {
   }
 }
 
+// What turns the text `was` into `now` as one replacement: where it starts,
+// how much of `was` it takes out and what it puts in, all in UTF-16 units.
+// A character that takes two units is never cut in half, which the engine
+// would refuse: replacing one emoji by another that shares its first half
+// replaces the whole character.
+export function changedSpan(was, now) {
+  const high = (text, at) => {
+    const unit = text.charCodeAt(at);
+    return unit >= 0xd800 && unit <= 0xdbff;
+  };
+  const low = (text, at) => {
+    const unit = text.charCodeAt(at);
+    return unit >= 0xdc00 && unit <= 0xdfff;
+  };
+  const shortest = Math.min(was.length, now.length);
+  let prefix = 0;
+  while (prefix < shortest && was[prefix] === now[prefix]) prefix += 1;
+  // The unchanged start must not end on the first half of a pair.
+  if (prefix > 0 && high(was, prefix - 1)) prefix -= 1;
+  let suffix = 0;
+  while (
+    suffix < shortest - prefix &&
+    was[was.length - 1 - suffix] === now[now.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  // Nor the unchanged end begin on the second half of one.
+  if (suffix > 0 && low(was, was.length - suffix)) suffix -= 1;
+  return {
+    start: prefix,
+    removed: was.length - prefix - suffix,
+    inserted: now.slice(prefix, now.length - suffix),
+    suffix,
+  };
+}
+
 function sameVersion(a, b) {
   const left = a.toJSON();
   const right = b.toJSON();

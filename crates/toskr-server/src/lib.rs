@@ -1001,7 +1001,6 @@ impl Session {
         }
     }
 
-    /// Handles a binary frame, which from a client can only be an update.
     /// Counts a frame if it is an update this server would take, and says
     /// when to take it. Anything else can be taken at once.
     fn take_at(&mut self, bytes: &[u8]) -> Instant {
@@ -1017,6 +1016,8 @@ impl Session {
         }
     }
 
+    /// Handles a binary frame, which from a client can only be an update or
+    /// a presence.
     async fn binary(&mut self, bytes: &[u8]) -> Answer {
         let Some(frame) = Frame::decode(bytes) else {
             let about = About::request(0);

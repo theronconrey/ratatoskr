@@ -73,6 +73,24 @@ fn web_assets_are_embedded_in_the_binary_and_served_from_an_empty_directory() {
         command
     };
 
+    // Before there is a store, commands that only look at one or change
+    // what is in it say so and do not make one: a mistyped path would
+    // otherwise read as an empty store.
+    for args in [
+        &["mail", "status"][..],
+        &["search", "rebuild"][..],
+        &["account", "email", "ada@example.org", "none"][..],
+    ] {
+        let refused = toskr(args).output().unwrap();
+        assert!(!refused.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("there is no store at store.sqlite"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(!directory.join("store.sqlite").exists(), "{args:?}");
+    }
+
     // An account, with its password from the environment and then from
     // standard input. A second account at the same address is refused.
     let added = toskr(&["account", "add", "ada@example.org", "Ada"])

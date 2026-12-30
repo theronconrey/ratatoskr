@@ -485,6 +485,19 @@ fn open(store: &StoreAt) -> Result<Store, String> {
     })
 }
 
+/// Opens a store that must be there already. Commands that only look at a
+/// store, or change what is in one, do not make a new one: a mistyped path
+/// would otherwise read as an empty store.
+fn open_existing(store: &StoreAt) -> Result<Store, String> {
+    if !store.path.exists() {
+        return Err(format!(
+            "there is no store at {}: check --store",
+            store.path.display()
+        ));
+    }
+    open(store)
+}
+
 /// Reads the key and makes ready to send mail as the options say.
 fn mail_setup(domain: &str, args: &MailArgs) -> Result<MailSetup<SmtpRelay>, String> {
     let pem = std::fs::read_to_string(&args.key)
@@ -601,7 +614,7 @@ fn add_account(store: &StoreAt, address: &str, name: &str) -> Result<(), String>
 }
 
 fn account_email(store: &StoreAt, address: &str, email: Option<&str>) -> Result<(), String> {
-    let store = open(store)?;
+    let store = open_existing(store)?;
     store
         .set_notification_email(address, email)
         .map_err(|err| format!("could not set the address: {err}"))?;
@@ -639,7 +652,9 @@ fn mail_dns(domain: &str, key: &std::path::Path, selector: &str) -> Result<(), S
 }
 
 fn mail_status(store: &StoreAt) -> Result<(), String> {
-    let counts = open(store)?.mail_counts().map_err(|err| err.to_string())?;
+    let counts = open_existing(store)?
+        .mail_counts()
+        .map_err(|err| err.to_string())?;
     println!(
         "{NAME}: mail queue: {} waiting, {} sent, {} given up, {} withheld by the daily limit",
         counts.waiting, counts.sent, counts.failed, counts.withheld
@@ -648,7 +663,7 @@ fn mail_status(store: &StoreAt) -> Result<(), String> {
 }
 
 fn rebuild_search(store: &StoreAt) -> Result<(), String> {
-    let indexed = toskr_wave::rebuild_search_index(&open(store)?)
+    let indexed = toskr_wave::rebuild_search_index(&open_existing(store)?)
         .map_err(|err| format!("could not rebuild the search index: {err}"))?;
     println!("{NAME}: rebuilt the search index: {indexed} conversations");
     Ok(())

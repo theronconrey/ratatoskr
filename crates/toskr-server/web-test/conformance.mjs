@@ -10,7 +10,7 @@
 // one `history` answer carries.
 
 import { readFileSync } from "node:fs";
-import { Conversation, loadEngine } from "../web/model.js";
+import { Conversation, changedSpan, loadEngine } from "../web/model.js";
 import { Connection, ServerError, Session } from "../web/net.js";
 
 const [url, ADA, BOB, PASSWORD, LONG] = process.argv.slice(2);
@@ -395,6 +395,32 @@ check(
   same(await bob.connection.removeContact(ADA), [{ address: "zed@elsewhere.example", name: "" }]),
   "a contact is removed",
 );
+
+// What an input method changed is applied without cutting a character
+// that takes two units in half, which the engine refuses.
+{
+  const cases = [
+    // One emoji for another that shares its first half.
+    ["a😀b", "a😁b", { start: 1, removed: 2, inserted: "😁" }],
+    ["😀", "😁", { start: 0, removed: 2, inserted: "😁" }],
+    // An emoji put in before one that shares its second half.
+    ["a😀", "a🤀😀", { start: 1, removed: 0, inserted: "🤀" }],
+    ["abc", "abXc", { start: 2, removed: 0, inserted: "X" }],
+    ["abc", "ac", { start: 1, removed: 1, inserted: "" }],
+    ["aa", "aaa", { start: 2, removed: 0, inserted: "a" }],
+  ];
+  const scratch = new Conversation();
+  for (const [was, now, expected] of cases) {
+    const span = changedSpan(was, now);
+    check(
+      span.start === expected.start && span.removed === expected.removed && span.inserted === expected.inserted,
+      `the change from ${JSON.stringify(was)} to ${JSON.stringify(now)} is one whole replacement`,
+    );
+    const blip = scratch.addBlip(was);
+    scratch.editBlip(blip, span.start, span.removed, span.inserted);
+    check(scratch.blip(blip).text === now, `and applying it gives ${JSON.stringify(now)}`);
+  }
+}
 
 // What is written while the connection is down is sent once there is a
 // connection again, with the same replica, as the page does it.

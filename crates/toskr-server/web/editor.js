@@ -7,6 +7,8 @@
 // composing, after which the element's text is compared with the replica
 // and the difference applied.
 
+import { changedSpan } from "./model.js";
+
 // Draws a blip's runs into `element`. `carets` are other people's
 // positions to show: [{ offset, label, color }]. `anchors` are the offsets
 // of inline replies, shown as small markers.
@@ -311,23 +313,9 @@ export class Editor {
       this.remember();
       return;
     }
-    let prefix = 0;
-    const shortest = Math.min(was.length, now.length);
-    while (prefix < shortest && was[prefix] === now[prefix]) prefix += 1;
-    let suffix = 0;
-    while (
-      suffix < shortest - prefix &&
-      was[was.length - 1 - suffix] === now[now.length - 1 - suffix]
-    ) {
-      suffix += 1;
-    }
+    const { start, removed, inserted, suffix } = changedSpan(was, now);
     const selection = selectionIn(this.element);
-    this.conversation.editBlip(
-      this.blip,
-      prefix,
-      was.length - prefix - suffix,
-      now.slice(prefix, now.length - suffix),
-    );
+    this.conversation.editBlip(this.blip, start, removed, inserted);
     this.conversation.doc.commit();
     const caret = selection ? selection.focus : now.length - suffix;
     this.redraw({ anchor: caret, focus: caret });

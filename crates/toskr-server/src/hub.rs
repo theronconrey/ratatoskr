@@ -914,9 +914,6 @@ fn credentials(store: &Store, address: &str) -> Option<Credentials> {
     })
 }
 
-/// Whether `address`, a signed-in account's address as stored, may open the
-/// wavelet. A wave or wavelet that does not exist is simply not allowed, so
-/// the answer does not reveal what exists.
 /// Counts a participant's unread blips in a wave, from the store: the
 /// conversations' logs and the participant's own read positions. A wave
 /// that does not exist and one the participant is not in are refused alike.
@@ -1020,6 +1017,8 @@ fn presence(
 /// wavelet, who no longer take part in the wave. The store is asked, so a
 /// removal counts however it was made.
 fn prune(store: &Store, name: &WaveletName, open: &mut OpenWavelet<'_>) {
+    // If the store cannot say, they are dropped too: sending a wave's
+    // changes to someone who may have been shut out is the worse mistake.
     open.subscribers
         .retain(|subscriber| may_open(store, &subscriber.address, name).unwrap_or(false));
 }
@@ -1054,10 +1053,10 @@ fn membership<'s>(
             address: added,
             role,
         } => {
-            // Someone already there keeps the role they have.
-            if wavelet.add_participant(address, &added)? && role != Role::Full {
-                wavelet.set_role(address, &added, role)?;
-            }
+            // Someone already there keeps the role they have. Added and
+            // given the role in one step, so that nothing going wrong in
+            // between leaves a reader able to write.
+            wavelet.add_participant_as(address, &added, role)?;
         }
         MembershipChange::Remove { address: removed } => {
             wavelet.remove_participant(address, &removed)?;
@@ -1086,6 +1085,9 @@ fn membership<'s>(
     Ok(members)
 }
 
+/// Whether `address`, a signed-in account's address as stored, may open the
+/// wavelet. A wave or wavelet that does not exist is simply not allowed, so
+/// the answer does not reveal what exists.
 fn may_open(store: &Store, address: &str, name: &WaveletName) -> Result<bool, Refusal> {
     if let Some(owner) = name.wavelet.strip_prefix(USER_DATA_PREFIX) {
         // A participant's own wavelet: theirs alone, and only while they

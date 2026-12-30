@@ -482,6 +482,14 @@ function leaveWave() {
   drawContacts();
 }
 
+// Whether the address has moved to another wave while `wave` was being
+// opened. A reconnection opens what was open, wherever the address points.
+function movedOn(wave, previous) {
+  if (previous) return false;
+  const routed = routedWave();
+  return routed !== null && routed !== wave;
+}
+
 // Opens a wave: its main conversation, and this participant's own wavelet
 // in it, where what they have read is kept. `previous` is the wave as it
 // was open before a reconnection, whose replicas are caught up instead of
@@ -500,6 +508,10 @@ async function openWave(wave, previous) {
     unread = await connection.unread(wave);
   } catch (error) {
     if (state.connection !== connection) return;
+    if (movedOn(wave, previous)) {
+      closeOnServer({ wave });
+      return;
+    }
     closePlayback();
     // Neither the wave that was open before nor whatever part of this one
     // did open is in front of the user now.
@@ -515,6 +527,12 @@ async function openWave(wave, previous) {
     return;
   }
   if (state.connection !== connection) return;
+  // Of two waves asked for in quick succession, the one whose answers come
+  // last must not end up on screen under the other's address.
+  if (movedOn(wave, previous)) {
+    closeOnServer({ wave });
+    return;
+  }
   // Whatever earlier state the wave open before was showing goes first.
   closePlayback();
   // Another wave that was open is left: the server is told so.

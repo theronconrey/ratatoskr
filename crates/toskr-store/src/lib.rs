@@ -1045,6 +1045,17 @@ impl Store {
     fn prepare(conn: Connection, domain: &str, index: Option<&Path>) -> Result<Self> {
         let domain = normalize_domain(domain)?;
         let found = read_schema_version(&conn)?;
+        // Before anything is changed: bringing an older store up to date
+        // writes the domain into it, and a mistyped one must not get that
+        // far.
+        if let Some(stored) = stored_domain(&conn)?
+            && stored != domain
+        {
+            return Err(StoreError::DomainMismatch {
+                stored,
+                given: domain,
+            });
+        }
         if found > SCHEMA_VERSION {
             return Err(StoreError::NewerSchema {
                 found,
@@ -1485,6 +1496,68 @@ impl Store {
                 bytes: address.as_bytes(),
             },
         )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Adds a participant to a wavelet with a role, as one step: there is no
+    /// moment, and no failure, that leaves them with more than `role`.
+    /// Returns whether the address was new; someone already there keeps the
+    /// role they have. In the change log it is the adding of a participant
+    /// followed, unless the role is full access, by the setting of a role.
+    pub fn add_participant_as(
+        &self,
+        wave_id: &str,
+        wavelet_id: &str,
+        address: &str,
+        role: Role,
+        by: Option<&str>,
+    ) -> Result<bool> {
+        let address = normalize_address(address)?;
+        let by = by.map(normalize_address).transpose()?;
+        self.require_wavelet(wave_id, wavelet_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let known: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM wavelet_participant
+                 WHERE wave_id = ?1 AND wavelet_id = ?2 AND address = ?3",
+                params![wave_id, wavelet_id, address],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if known.is_some() {
+            return Ok(false);
+        }
+        append_participant(
+            &tx,
+            &self.domain,
+            wave_id,
+            wavelet_id,
+            &address,
+            by.as_deref(),
+            now(),
+        )?;
+        if role != Role::Full {
+            tx.execute(
+                "UPDATE wavelet_participant SET role = ?4
+                 WHERE wave_id = ?1 AND wavelet_id = ?2 AND address = ?3",
+                params![wave_id, wavelet_id, address, role.as_str()],
+            )?;
+            append_entry(
+                &tx,
+                wave_id,
+                wavelet_id,
+                &Entry {
+                    kind: KIND_SET_PARTICIPANT_ROLE,
+                    author: by.as_deref(),
+                    origin: &self.domain,
+                    engine: MEMBERSHIP_ENGINE,
+                    encoding: MEMBERSHIP_ENCODING,
+                    recorded_at: now(),
+                    bytes: format!("{} {address}", role.as_str()).as_bytes(),
+                },
+            )?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -2013,11 +2086,19 @@ impl Store {
         bytes: &[u8],
     ) -> Result<()> {
         self.require_wavelet(wave_id, wavelet_id)?;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO wavelet_snapshot (wave_id, wavelet_id, seq, bytes, recorded_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![wave_id, wavelet_id, seq_to_sql(seq), bytes, now()],
         )?;
+        // Only the newest is ever read. The log, not the snapshots, is the
+        // history.
+        tx.execute(
+            "DELETE FROM wavelet_snapshot WHERE wave_id = ?1 AND wavelet_id = ?2 AND seq < ?3",
+            params![wave_id, wavelet_id, seq_to_sql(seq)],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2350,6 +2431,23 @@ fn read_head(conn: &Connection, wave_id: &str, wavelet_id: &str) -> Result<Head>
     })
 }
 
+/// The domain a store's file records, if it is new enough to record one.
+fn stored_domain(conn: &Connection) -> Result<Option<String>> {
+    let recorded: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'server'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if recorded.is_none() {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row("SELECT domain FROM server", [], |row| row.get(0))
+        .optional()?)
+}
+
 fn read_schema_version(conn: &Connection) -> Result<u32> {
     Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
@@ -2653,6 +2751,36 @@ mod tests {
             file.open().unwrap().schema_version().unwrap(),
             SCHEMA_VERSION
         );
+    }
+
+    #[test]
+    fn a_mistyped_domain_changes_nothing_in_an_older_store() {
+        // A store as schema version 3 left it, which is when the domain
+        // was first recorded.
+        let file = TempStore::new();
+        {
+            let conn = Connection::open(&file.0).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            migrate_to_v3(&conn, "example.org").unwrap();
+            assert_eq!(read_schema_version(&conn).unwrap(), 3);
+        }
+        let before = std::fs::read(&file.0).unwrap();
+        match Store::open(&file.0, "exmaple.org") {
+            Err(StoreError::DomainMismatch { stored, given }) => {
+                assert_eq!(
+                    (stored.as_str(), given.as_str()),
+                    ("example.org", "exmaple.org")
+                );
+            }
+            Err(other) => panic!("expected DomainMismatch, got {other}"),
+            Ok(_) => panic!("a store was opened under another server's domain"),
+        }
+        // Nothing was brought up to date under the wrong name.
+        assert_eq!(std::fs::read(&file.0).unwrap(), before);
+        // Under the right one it is.
+        let store = Store::open(&file.0, "example.org").unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     }
 
     #[test]
@@ -4198,6 +4326,78 @@ mod tests {
             store.item_changes(&w, "conv+none"),
             Err(StoreError::UnknownWavelet { .. })
         ));
+    }
+
+    #[test]
+    fn a_participant_is_added_with_a_role_in_one_step() {
+        let store = store_with_account();
+        let w = store.create_wave("Plan", "ada@example.org").unwrap().id;
+        let (ada, zed) = ("ada@example.org", "zed@elsewhere.example");
+        let head = store.head(&w, ROOT_WAVELET).unwrap().seq;
+        assert!(
+            store
+                .add_participant_as(&w, ROOT_WAVELET, zed, Role::ReadOnly, Some(ada))
+                .unwrap()
+        );
+        assert_eq!(
+            store.participant_role(&w, ROOT_WAVELET, zed).unwrap(),
+            Some(Role::ReadOnly)
+        );
+        // In the log: added, then the role set. Replaying it to either
+        // entry gives what the store holds, and at no entry is Zed there
+        // with nothing said about a role to follow.
+        assert_eq!(store.head(&w, ROOT_WAVELET).unwrap().seq, head + 2);
+        assert_eq!(
+            store
+                .participant_roles_at(&w, ROOT_WAVELET, head + 2)
+                .unwrap(),
+            store.participant_roles(&w, ROOT_WAVELET).unwrap()
+        );
+        // Someone already there keeps the role they have, and nothing is
+        // logged.
+        assert!(
+            !store
+                .add_participant_as(&w, ROOT_WAVELET, zed, Role::Full, Some(ada))
+                .unwrap()
+        );
+        assert_eq!(
+            store.participant_role(&w, ROOT_WAVELET, zed).unwrap(),
+            Some(Role::ReadOnly)
+        );
+        assert_eq!(store.head(&w, ROOT_WAVELET).unwrap().seq, head + 2);
+        // With full access it is one entry.
+        assert!(
+            store
+                .add_participant_as(&w, ROOT_WAVELET, "bob@example.org", Role::Full, Some(ada))
+                .unwrap()
+        );
+        assert_eq!(store.head(&w, ROOT_WAVELET).unwrap().seq, head + 3);
+        // If the second half cannot be written, the first is not kept.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER no_roles BEFORE UPDATE OF role ON wavelet_participant
+                 BEGIN SELECT RAISE(ABORT, 'no roles today'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .add_participant_as(
+                    &w,
+                    ROOT_WAVELET,
+                    "eve@example.org",
+                    Role::ReadOnly,
+                    Some(ada)
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .participant_role(&w, ROOT_WAVELET, "eve@example.org")
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.head(&w, ROOT_WAVELET).unwrap().seq, head + 3);
     }
 
     #[test]
