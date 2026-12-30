@@ -95,6 +95,11 @@ pub enum WaveError {
     Forged(String),
     /// The wavelet's log has no such position: it ends at `head`.
     NoSuchPosition { seq: u64, head: u64 },
+    /// A change was made in this handle's document that could not be
+    /// logged, and the document could not be put back to what the log
+    /// holds. Nothing is read from it or written through it until it can
+    /// be, which is tried again at the next change or refresh.
+    Unlogged,
 }
 
 impl fmt::Display for WaveError {
@@ -129,6 +134,9 @@ impl fmt::Display for WaveError {
             Self::NoSuchPosition { seq, head } => write!(
                 f,
                 "there is no position {seq} in this wavelet's history, which ends at {head}"
+            ),
+            Self::Unlogged => f.write_str(
+                "a change could not be logged and has not yet been taken back out of the document",
             ),
         }
     }
@@ -1507,6 +1515,9 @@ pub struct Wavelet<'s> {
     seq: u64,
     /// The writer id this handle makes each participant's changes under.
     writers: HashMap<String, u64>,
+    /// Whether the document may hold a change the log does not: see
+    /// [`WaveError::Unlogged`].
+    unlogged: bool,
 }
 
 impl<'s> Wavelet<'s> {
@@ -1652,6 +1663,7 @@ impl<'s> Wavelet<'s> {
             document,
             seq,
             writers: HashMap::new(),
+            unlogged: false,
         }
     }
 
@@ -1703,6 +1715,7 @@ impl<'s> Wavelet<'s> {
     /// Brings in changes that other writers have logged since this wave was
     /// opened or last refreshed.
     pub fn refresh(&mut self) -> Result<()> {
+        self.level()?;
         self.seq = Self::import_changes(
             self.store,
             &self.wave,
@@ -1904,6 +1917,7 @@ impl<'s> Wavelet<'s> {
     /// blip's id: see [`Document::import_from`]. A refused update leaves
     /// nothing behind, in the document or in the log.
     pub fn apply_update(&mut self, author: &str, bytes: &[u8]) -> Result<Option<(u64, Vec<u8>)>> {
+        self.level()?;
         let author = self.require_full(author)?;
         let (store, wave, id) = (self.store, self.wave.as_str(), self.id.as_str());
         let mut owns = |writer: u64| -> Result<bool> {
@@ -1917,9 +1931,7 @@ impl<'s> Wavelet<'s> {
                 if self.document.tainted {
                     // Drop whatever the engine buffered or applied by
                     // rebuilding the document from the log.
-                    let rebuilt = Self::open(self.store, &self.wave, &self.id)?;
-                    self.document = rebuilt.document;
-                    self.seq = rebuilt.seq;
+                    self.restore();
                 }
                 return Err(err);
             }
@@ -1929,21 +1941,71 @@ impl<'s> Wavelet<'s> {
         // and passed on. An accepted update was applied whole: one that
         // could not be is refused above. It may repeat changes the log
         // already has, which do no harm when the log is replayed.
-        let touched = self
+        //
+        // The document has the change by now. If it cannot be logged, the
+        // document must not keep it: a sender who tried again would be
+        // told the wave already has it, others would build on it, and the
+        // log, which is what lasts, would never hold what they built on.
+        let after = self.document.doc.oplog_vv();
+        let logged = self
             .document
-            .touched(&before, &self.document.doc.oplog_vv())?;
-        let seq = self.append(bytes, &author, &touched)?;
-        Ok(Some((seq, bytes.to_vec())))
+            .touched(&before, &after)
+            .and_then(|touched| self.append(bytes, &author, &touched));
+        match logged {
+            Ok(seq) => Ok(Some((seq, bytes.to_vec()))),
+            Err(err) => {
+                self.restore();
+                Err(err)
+            }
+        }
+    }
+
+    /// Puts the document back to what the log holds, after a change was
+    /// made in it that the log does not have. If that cannot be done now,
+    /// the handle refuses to be read or written until it can.
+    fn restore(&mut self) {
+        match Self::open(self.store, &self.wave, &self.id) {
+            Ok(rebuilt) => {
+                self.document = rebuilt.document;
+                self.seq = rebuilt.seq;
+                self.unlogged = false;
+            }
+            Err(_) => self.unlogged = true,
+        }
+    }
+
+    /// Makes sure the document holds nothing the log does not, before it
+    /// is changed or brought up to date.
+    fn level(&mut self) -> Result<()> {
+        if self.unlogged {
+            self.restore();
+        }
+        if self.unlogged {
+            return Err(WaveError::Unlogged);
+        }
+        Ok(())
+    }
+
+    /// Whether the document holds only what the log does. False after a
+    /// change that could not be logged and could not yet be taken back.
+    pub fn is_level(&self) -> bool {
+        !self.unlogged
     }
 
     /// The whole document, for a replica to start from.
     pub fn export_snapshot(&self) -> Result<Vec<u8>> {
+        if self.unlogged {
+            return Err(WaveError::Unlogged);
+        }
         self.document.export_snapshot()
     }
 
     /// What a replica at `version` lacks of this wavelet's document, as one
     /// update, or `None` if it lacks nothing.
     pub fn catch_up(&self, version: &[u8]) -> Result<Option<Vec<u8>>> {
+        if self.unlogged {
+            return Err(WaveError::Unlogged);
+        }
         self.document.catch_up(version)
     }
 
@@ -2124,6 +2186,15 @@ impl<'s> Wavelet<'s> {
     /// Appends what has changed in the document since the last call to the
     /// wave's change log.
     fn log(&mut self, author: &str) -> Result<()> {
+        let logged = self.log_change(author);
+        if logged.is_err() {
+            // The change was made in the document and is not in the log.
+            self.restore();
+        }
+        logged
+    }
+
+    fn log_change(&mut self, author: &str) -> Result<()> {
         let before = self.document.synced.clone();
         if let Some(bytes) = self.document.take_update()? {
             let touched = self.document.touched(&before, &self.document.synced)?;
@@ -2558,6 +2629,85 @@ mod tests {
         assert!(ada.import(&from_bob).unwrap().is_none());
         assert!(ada.take_update().unwrap().is_none());
         assert!(bob.take_update().unwrap().is_none());
+    }
+
+    /// Holds a store's file so that nothing can be written to it, as another
+    /// process in the middle of a long write would, until dropped.
+    fn locked(path: &std::path::Path) -> rusqlite::Connection {
+        let other = rusqlite::Connection::open(path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        other
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_logged_is_not_kept() {
+        // A store in a file, which something else can hold locked.
+        let path =
+            std::env::temp_dir().join(format!("toskr-wave-unlogged-{}.sqlite", std::process::id()));
+        let cleanup = || {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(Store::search_index_path(&path));
+        };
+        cleanup();
+        let store = Store::open(&path, "example.org").unwrap();
+        store.create_account(ADA, "Ada", "correct horse").unwrap();
+        store.create_account(BOB, "Bob", "correct horse").unwrap();
+        // The handle a server keeps for as long as the wave is open.
+        let mut live = Wave::create(&store, "Plans", ADA).unwrap().root().unwrap();
+        live.add_participant(ADA, BOB).unwrap();
+        let wave_id = live.wave_id().to_owned();
+        let first = live.add_blip(ADA, "Before").unwrap();
+        let head = live.head().unwrap().seq;
+
+        let mut ada = replica(&live, ADA);
+        ada.add_blip("Written while the store was busy").unwrap();
+        let update = ada.take_update().unwrap().unwrap();
+
+        // The store cannot be written to: the update is refused, and the
+        // wave is as it was, in the log and in the live document.
+        let lock = locked(&path);
+        assert!(matches!(
+            live.apply_update(ADA, &update),
+            Err(WaveError::Store(_))
+        ));
+        drop(lock);
+        assert!(live.is_level());
+        assert_eq!(live.head().unwrap().seq, head);
+        assert_eq!(live.all_blips(), [first]);
+
+        // So when the sender tries again it is taken, not answered "the
+        // wave already has that".
+        let (seq, _) = live.apply_update(ADA, &update).unwrap().unwrap();
+        assert_eq!(seq, head + 1);
+        assert_eq!(live.all_blips().len(), 2);
+
+        // Others build on it, and the wave still opens from the store.
+        let mut bob = replica(&live, BOB);
+        let written = bob.all_blips()[1];
+        bob.reply(written, "A reply to it").unwrap();
+        live.apply_update(BOB, &bob.take_update().unwrap().unwrap())
+            .unwrap()
+            .unwrap();
+        let reopened = Wavelet::open(&store, &wave_id, ROOT_WAVELET).unwrap();
+        assert_eq!(reopened.all_blips().len(), 3);
+        assert_eq!(reopened.content(), live.content());
+
+        // The same holds for a change the server makes itself.
+        let lock = locked(&path);
+        assert!(matches!(
+            live.add_blip(ADA, "Not kept"),
+            Err(WaveError::Store(_))
+        ));
+        drop(lock);
+        assert!(live.is_level());
+        assert_eq!(live.all_blips().len(), 3);
+        live.add_blip(ADA, "Kept").unwrap();
+        let reopened = Wavelet::open(&store, &wave_id, ROOT_WAVELET).unwrap();
+        assert_eq!(reopened.content(), live.content());
+        drop(reopened);
+        drop(live);
+        drop(store);
+        cleanup();
     }
 
     #[test]

@@ -416,9 +416,12 @@ export class Session {
   // there was nothing to send.
   push() {
     const run = async () => {
-      const update = this.conversation.takeUpdate();
-      if (!update) return null;
-      let answer = await this.connection.submit(this.wave, this.wavelet, update);
+      // The change counts as sent only when the server says it has it. If
+      // the connection drops first, or the server refuses, it is still
+      // pending and goes out with the next push.
+      const pending = this.conversation.pendingUpdate();
+      if (!pending) return null;
+      let answer = await this.connection.submit(this.wave, this.wavelet, pending.bytes);
       if (answer.type === "missing-dependencies") {
         // The server lacks something this update builds on: send it
         // everything since the version it has.
@@ -426,6 +429,7 @@ export class Session {
         answer = await this.connection.submit(this.wave, this.wavelet, everything);
       }
       if (answer.type === "submitted") {
+        this.conversation.markSent(pending.upTo);
         this.seq = Math.max(this.seq, answer.seq);
         if (answer.seq >= this.seq) this.hash = answer.hash;
       }

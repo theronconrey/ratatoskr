@@ -396,6 +396,49 @@ check(
   "a contact is removed",
 );
 
+// What is written while the connection is down is sent once there is a
+// connection again, with the same replica, as the page does it.
+{
+  const signIn = async () => {
+    const connection = new Connection(url);
+    await connection.connect();
+    await connection.authenticate(ADA, PASSWORD);
+    return connection;
+  };
+  const make = () => new Conversation();
+  let connection = await signIn();
+  const lossy = (await connection.createWave("Lossy line")).wave;
+  let session = await Session.open(connection, lossy, ROOT, make, ADA);
+  session.conversation.addBlip("written on line");
+  check((await session.push()).logged === true, "a blip written on line is logged");
+  connection.close();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  session.conversation.addBlip("written while the connection was down");
+  const failed = await session.push().then(
+    () => false,
+    () => true,
+  );
+  check(failed, "a push without a connection fails");
+  // Nothing more is written before the line is back: a later change would
+  // bring this one along with it, and here it must go by itself.
+  connection = await signIn();
+  session = await Session.open(connection, lossy, ROOT, make, ADA, session.conversation);
+  const sent = await session.push();
+  check(sent !== null && sent.logged === true, "what was written while down is sent on reconnecting");
+  check((await session.push()) === null, "and then nothing is left to send");
+  const elsewhere = await signIn();
+  const seen = await Session.open(elsewhere, lossy, ROOT, make, ADA);
+  check(
+    same(
+      seen.conversation.blipsIn(null).map((blip) => blip.text),
+      ["written on line", "written while the connection was down"],
+    ),
+    "the server has everything that is on the screen",
+  );
+  connection.close();
+  elsewhere.close();
+}
+
 process.stdout.write(
   `${JSON.stringify({
     wave,

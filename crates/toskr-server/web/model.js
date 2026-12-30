@@ -147,14 +147,34 @@ export class Conversation {
     return this.doc.export({ mode: "update", from: VersionVector.decode(version) });
   }
 
-  // The changes made here since the last call, or null if there are none.
-  takeUpdate() {
+  // The changes made here that have not been marked as sent, with the
+  // version they bring a replica to, or null if there are none. Nothing is
+  // marked: whoever sends them calls markSent(upTo) once the other side
+  // has them, so that what was written while a connection was down, or was
+  // on its way when it dropped, is still to be sent afterwards.
+  pendingUpdate() {
     this.doc.commit();
     const now = this.doc.oplogVersion();
     if (sameVersion(now, this.synced)) return null;
-    const bytes = this.doc.export({ mode: "update", from: this.synced });
-    this.synced = now;
-    return bytes;
+    return { bytes: this.doc.export({ mode: "update", from: this.synced }), upTo: now };
+  }
+
+  // Records that the other side has everything up to `version`.
+  markSent(version) {
+    const synced = this.synced.toJSON();
+    for (const [peer, counter] of version.toJSON()) {
+      if (!(synced.get(peer) >= counter)) synced.set(peer, counter);
+    }
+    this.synced = new VersionVector(synced);
+  }
+
+  // The changes made here since the last call, or null if there are none,
+  // marked as sent at once: for a caller that cannot fail to deliver them.
+  takeUpdate() {
+    const pending = this.pendingUpdate();
+    if (!pending) return null;
+    this.markSent(pending.upTo);
+    return pending.bytes;
   }
 
   exportSnapshot() {

@@ -14,4 +14,6 @@ loro = { workspace = true }
 toskr-store = { path = "../toskr-store" }
 
 [dev-dependencies]
+# To hold the store's file locked in one test, as another process would.
+rusqlite = { workspace = true }
 serde_json.workspace = true
