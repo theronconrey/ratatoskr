@@ -12,12 +12,15 @@ fetched.
     python3 scripts/gate.py status [-v] [--milestone M0]
     python3 scripts/gate.py next
     python3 scripts/gate.py show G0.1
+    python3 scripts/gate.py start G0.1 --by NAME  (who is doing the work)
     python3 scripts/gate.py check G0.1            (or: check --milestone M0)
     python3 scripts/gate.py attest G0.4 owner --evidence "..."
     python3 scripts/gate.py review G0.2 --base SHA --verdict approve --findings f.json
     python3 scripts/gate.py close G0.1
     python3 scripts/gate.py verify --milestone M0 [--exclude G0.GATE]
     python3 scripts/gate.py lint [--no-drafts-in M1]
+    python3 scripts/gate.py audit
+    python3 scripts/gate.py import-receipts downloaded/G0.1.jsonl
 
 Exit codes: 0 success, 1 a check or verification failed, 2 the request could
 not be carried out (bad plan, dirty tree, rule refused).
@@ -31,8 +34,10 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -43,14 +48,26 @@ from pathlib import Path
 PLAN = "docs/roadmap/plan.toml"
 RECEIPTS = "docs/roadmap/receipts"
 TAIL_LINES = 40
+TAIL_BYTES = 64 * 1024
 DEFAULT_TIMEOUT = 900
 KILL_GRACE = 5
+# How long output is still read after a check's own process has ended. Only
+# something it left running can keep the output open that long.
+DRAIN_GRACE = 2
+# Not passed on to checks: either could make a check pass without running.
+SCRUBBED_ENV = ("BASH_ENV", "ENV", "GATE_PY_UNDER_TEST")
+RECEIPT_TYPES = ("start", "check", "attest", "review", "close")
+SHA_RE = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+PLAN_KEYS = ("meta", "milestone", "goal", "backlog")
+MILESTONE_KEYS = ("id", "title", "status")
+GOAL_KEYS = ("id", "milestone", "title", "outcome", "review", "depends", "paths", "check", "dropped")
+CHECK_KEYS = ("id", "desc", "kind", "run", "expect_exit", "timeout", "by")
 MILESTONE_STATUS = ("planned", "active", "done", "parked")
 REVIEW_MODES = ("independent", "none")
 SEVERITIES = ("critical", "high", "medium", "low", "nit")
 RESOLUTIONS = ("open", "fixed", "waived", "deferred")
 MUST_FIX = ("critical", "high")
-ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 WORKABLE = ("todo", "in-progress", "stale", "ready")
 
 
@@ -62,10 +79,19 @@ class GateError(Exception):
 
 
 def git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    # Bytes that are not UTF-8 (a file name, a diff of a binary) come through
+    # as they are and go back to the same bytes with _raw().
+    proc = subprocess.run(
+        ["git", *args], cwd=root, capture_output=True,
+        encoding="utf-8", errors="surrogateescape",
+    )
     if check and proc.returncode != 0:
         raise GateError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc
+
+
+def _raw(text: str) -> bytes:
+    return text.encode("utf-8", "surrogateescape")
 
 
 def repo_root() -> Path:
@@ -85,17 +111,33 @@ def head_commit(root: Path) -> str:
 
 
 def uncommitted(root: Path) -> list[str]:
-    """Changed or untracked paths, leaving out the receipts directory."""
-    out = git(root, "status", "--porcelain", "--untracked-files=all").stdout
+    """Changed or untracked paths, leaving out the receipts directory.
+
+    Both names of a renamed file count, so that moving a file into the
+    receipts directory is still a change. So does a file that git has been
+    told not to look at.
+    """
+    out = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout
+    entries = out.split("\0")
     paths = []
-    for line in out.splitlines():
-        path = line[3:]
-        if " -> " in path:
-            path = path.split(" -> ", 1)[1]
-        path = path.strip('"')
-        if path.startswith(RECEIPTS + "/"):
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if len(entry) < 4:
             continue
-        paths.append(path)
+        names = [entry[3:]]
+        if entry[0] in "RC" or entry[1] in "RC":
+            if index < len(entries):
+                names.append(entries[index])
+                index += 1
+        paths.extend(n for n in names if not n.startswith(RECEIPTS + "/"))
+    for entry in git(root, "ls-files", "-v", "-z").stdout.split("\0"):
+        # A lower-case tag is "assume unchanged"; S is "skip worktree".
+        if len(entry) > 2 and (entry[0].islower() or entry[0] == "S"):
+            name = entry[2:]
+            if not name.startswith(RECEIPTS + "/"):
+                paths.append(f"{name} (hidden from git status)")
     return paths
 
 
@@ -137,10 +179,36 @@ def load_plan(root: Path) -> dict:
         text = (root / PLAN).read_text(encoding="utf-8")
     except FileNotFoundError:
         raise GateError(f"{PLAN} not found") from None
+    except UnicodeDecodeError:
+        raise GateError(f"{PLAN} is not UTF-8 text") from None
     try:
         return tomllib.loads(text)
     except tomllib.TOMLDecodeError as err:
         raise GateError(f"{PLAN} is not valid TOML: {err}") from None
+
+
+def goal_def(goal: dict) -> str:
+    """A digest of what a goal asks for: its paths, its checks and whether it
+    needs a review. A receipt carries the digest of the goal it was recorded
+    for, and stops counting when the plan asks for something else."""
+    checks = []
+    for check in goal.get("check", []):
+        kind = check.get("kind", "cmd")
+        entry = {"id": check.get("id"), "kind": kind}
+        if kind == "cmd":
+            entry["run"] = check.get("run")
+            entry["expect_exit"] = check.get("expect_exit", 0)
+        else:
+            entry["desc"] = check.get("desc")
+            entry["by"] = check.get("by")
+        checks.append(entry)
+    asked = {
+        "paths": sorted(str(p) for p in goal.get("paths", [])),
+        "review": goal.get("review", "independent"),
+        "checks": checks,
+    }
+    text = json.dumps(asked, sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _tables(plan: dict, key: str) -> list[dict] | None:
@@ -184,8 +252,21 @@ def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def lint(root: Path, plan: dict, no_drafts_in: str | None = None) -> list[str]:
-    """Every problem found in the plan, as readable lines. Empty means valid."""
+def _unknown(table: dict, known: tuple[str, ...], where: str) -> list[str]:
+    return [f"{where}: unknown key {key!r}" for key in table if key not in known]
+
+
+def lint(
+    root: Path,
+    plan: dict,
+    no_drafts_in: str | None = None,
+    warnings: list[str] | None = None,
+) -> list[str]:
+    """Every problem found in the plan, as readable lines. Empty means valid.
+
+    What is worth saying but does not make the plan invalid goes to
+    `warnings`, if a list is given for them.
+    """
     milestones = _tables(plan, "milestone")
     goals = _tables(plan, "goal")
     if milestones is None:
@@ -193,11 +274,11 @@ def lint(root: Path, plan: dict, no_drafts_in: str | None = None) -> list[str]:
     if goals is None:
         return ["[[goal]] entries must be an array of tables"]
 
-    problems: list[str] = []
+    problems: list[str] = _unknown(plan, PLAN_KEYS, "plan")
     milestone_ids: set[str] = set()
     for m in milestones:
         mid = m.get("id")
-        if not isinstance(mid, str) or not ID_RE.match(mid):
+        if not isinstance(mid, str) or not ID_RE.fullmatch(mid):
             problems.append(f"milestone id {mid!r} is missing or malformed")
             continue
         if mid in milestone_ids:
@@ -205,13 +286,15 @@ def lint(root: Path, plan: dict, no_drafts_in: str | None = None) -> list[str]:
         milestone_ids.add(mid)
         if not _text(m.get("title")):
             problems.append(f"milestone {mid} has no title")
-        if m.get("status") not in MILESTONE_STATUS:
+        status = m.get("status")
+        if not isinstance(status, str) or status not in MILESTONE_STATUS:
             problems.append(f"milestone {mid}: status must be one of {', '.join(MILESTONE_STATUS)}")
+        problems.extend(_unknown(m, MILESTONE_KEYS, f"milestone {mid}"))
 
     by_id: dict[str, dict] = {}
     for g in goals:
         gid = g.get("id")
-        if not isinstance(gid, str) or not ID_RE.match(gid):
+        if not isinstance(gid, str) or not ID_RE.fullmatch(gid):
             problems.append(f"goal id {gid!r} is missing or malformed")
             continue
         if gid in by_id:
@@ -219,12 +302,14 @@ def lint(root: Path, plan: dict, no_drafts_in: str | None = None) -> list[str]:
         by_id[gid] = g
 
     for gid, g in by_id.items():
-        if g.get("milestone") not in milestone_ids:
+        problems.extend(_unknown(g, GOAL_KEYS, gid))
+        if not isinstance(g.get("milestone"), str) or g["milestone"] not in milestone_ids:
             problems.append(f"{gid}: milestone {g.get('milestone')!r} is not defined")
         for key in ("title", "outcome"):
             if not _text(g.get(key)):
                 problems.append(f"{gid}: {key} is missing")
-        if g.get("review", "independent") not in REVIEW_MODES:
+        review = g.get("review", "independent")
+        if not isinstance(review, str) or review not in REVIEW_MODES:
             problems.append(f"{gid}: review must be one of {', '.join(REVIEW_MODES)}")
         if is_dropped(g) and not _text(g["dropped"]):
             problems.append(f"{gid}: dropped needs a reason")
@@ -248,12 +333,13 @@ def lint(root: Path, plan: dict, no_drafts_in: str | None = None) -> list[str]:
         seen: set[str] = set()
         for c in checks:
             cid = c.get("id")
-            if not isinstance(cid, str) or not ID_RE.match(cid):
+            if not isinstance(cid, str) or not ID_RE.fullmatch(cid):
                 problems.append(f"{gid}: check id {cid!r} is missing or malformed")
                 continue
             if cid in seen:
                 problems.append(f"{gid}: check {cid} is defined twice")
             seen.add(cid)
+            problems.extend(_unknown(c, CHECK_KEYS, f"{gid}/{cid}"))
             if not _text(c.get("desc")):
                 problems.append(f"{gid}/{cid}: desc is missing")
             kind = c.get("kind", "cmd")
@@ -264,11 +350,20 @@ def lint(root: Path, plan: dict, no_drafts_in: str | None = None) -> list[str]:
                 if isinstance(expect, bool) or not isinstance(expect, int):
                     problems.append(f"{gid}/{cid}: expect_exit must be an integer")
                 timeout = c.get("timeout", DEFAULT_TIMEOUT)
-                if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+                if (
+                    isinstance(timeout, bool)
+                    or not isinstance(timeout, (int, float))
+                    or not math.isfinite(timeout)
+                    or timeout <= 0
+                ):
                     problems.append(f"{gid}/{cid}: timeout must be a positive number of seconds")
+                if "by" in c:
+                    problems.append(f"{gid}/{cid}: only a manual check says who attests it")
             elif kind == "manual":
                 if "run" in c:
                     problems.append(f"{gid}/{cid}: a manual check has no run")
+                if "by" in c and not _text(c["by"]):
+                    problems.append(f"{gid}/{cid}: by must name who may attest it")
             else:
                 problems.append(f"{gid}/{cid}: kind must be cmd or manual")
 
@@ -278,11 +373,25 @@ def lint(root: Path, plan: dict, no_drafts_in: str | None = None) -> list[str]:
                 problems.append(f"{gid}: paths must be a non-empty list of path strings")
                 g["paths"] = []
             elif not _closed(root, gid):
+                # A path may be named before anything exists there, so that
+                # a goal can list what it is about to create.
                 for path in paths:
-                    if not is_tracked(root, path):
-                        problems.append(f"{gid}: path {path!r} matches no tracked file")
+                    if warnings is not None and not is_tracked(root, path):
+                        warnings.append(f"{gid}: path {path!r} matches no tracked file yet")
 
     problems.extend(_cycles(by_id))
+
+    if not problems:
+        for m in milestones:
+            if m.get("status") != "done":
+                continue
+            for gid, g in by_id.items():
+                if g.get("milestone") != m["id"] or is_dropped(g):
+                    continue
+                if is_draft(g):
+                    problems.append(f"milestone {m['id']} is marked done but {gid} is a draft")
+                elif not _closed(root, gid):
+                    problems.append(f"milestone {m['id']} is marked done but {gid} is not closed")
 
     if no_drafts_in is not None:
         if no_drafts_in not in milestone_ids:
@@ -322,20 +431,61 @@ def receipts_path(root: Path, gid: str) -> Path:
     return root / RECEIPTS / f"{gid}.jsonl"
 
 
+def _is_sha(value: object) -> bool:
+    return isinstance(value, str) and bool(SHA_RE.fullmatch(value))
+
+
+def receipt_problem(gid: str, receipt: object) -> str:
+    """Empty if a receipt is one this tool could have written for the goal."""
+    if not isinstance(receipt, dict):
+        return "is not a JSON object"
+    kind = receipt.get("type")
+    if kind not in RECEIPT_TYPES:
+        return f"has unknown type {kind!r}"
+    if receipt.get("goal") != gid:
+        return f"is for goal {receipt.get('goal')!r}, not {gid}"
+    if not _text(receipt.get("actor")):
+        return "names no actor"
+    commits = ("base", "head") if kind == "review" else ("sha",)
+    for key in commits:
+        if not _is_sha(receipt.get(key)):
+            return f"{key} is not a full commit hash"
+    if kind == "check":
+        checks = receipt.get("checks")
+        if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
+            return "checks is not a list of results"
+        if not isinstance(receipt.get("pass"), bool):
+            return "pass is not true or false"
+    if kind == "attest" and not _text(receipt.get("check")):
+        return "names no check"
+    if kind == "review":
+        if receipt.get("verdict") not in ("approve", "changes"):
+            return "verdict is not approve or changes"
+        findings = receipt.get("findings")
+        if not isinstance(findings, list) or not all(isinstance(f, dict) for f in findings):
+            return "findings is not a list of findings"
+    return ""
+
+
 def read_receipts(root: Path, gid: str) -> list[dict]:
     path = receipts_path(root, gid)
     if not path.exists():
         return []
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        raise GateError(f"{path.name} is not UTF-8 text") from None
     receipts = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         try:
             receipt = json.loads(line)
         except json.JSONDecodeError:
             raise GateError(f"{path.name}: line {number} is not valid JSON") from None
-        if not isinstance(receipt, dict):
-            raise GateError(f"{path.name}: line {number} is not a JSON object")
+        problem = receipt_problem(gid, receipt)
+        if problem:
+            raise GateError(f"{path.name}: line {number} {problem}")
         receipts.append(receipt)
     return receipts
 
@@ -343,6 +493,11 @@ def read_receipts(root: Path, gid: str) -> list[dict]:
 def append_receipt(root: Path, gid: str, receipt: dict) -> None:
     path = receipts_path(root, gid)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        existing = path.read_bytes()
+        if existing and not existing.endswith(b"\n"):
+            # Appending would join two records into one unreadable line.
+            raise GateError(f"{path.name} does not end with a newline: repair it first")
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(receipt, sort_keys=True) + "\n")
 
@@ -372,16 +527,113 @@ def same_person(name: object) -> str:
 def freshness(root: Path, receipt: dict, goal: dict, head: str, key: str = "sha") -> str:
     """Empty if the receipt still counts at HEAD, otherwise why it does not."""
     if receipt.get("dirty"):
+        if receipt.get("moved"):
+            return "the commit or the files changed while it was being recorded"
         return "it was recorded with uncommitted changes"
     sha = receipt.get(key)
     if not descends(root, sha, head):
         return "HEAD does not descend from the commit it was recorded at"
     if paths_changed(root, sha, head, goal):
         return "the goal's paths have changed since"
+    if redefined(receipt, goal):
+        return REDEFINED
     return ""
 
 
+REDEFINED = "the plan asks something else of the goal than when it was recorded"
+
+
+def redefined(receipt: dict, goal: dict) -> bool:
+    # Receipts from before definitions were recorded carry none.
+    return "def" in receipt and receipt["def"] != goal_def(goal)
+
+
+def implementers(receipts: list[dict]) -> set[str]:
+    """Everyone who may not review a goal: whoever declared they were doing
+    its work, and whoever ran its checks."""
+    return {
+        same_person(r.get("actor")) for r in receipts if r.get("type") in ("start", "check")
+    }
+
+
+def carried_forward(earlier: list[dict], findings: list[dict]) -> list[str]:
+    """What stops `findings` from settling the findings of earlier rounds.
+
+    An approval answers for every finding any round raised: each must be
+    listed again with how it ended, and none may be listed as less severe
+    than it was first recorded, which would let a must-fix finding be waived.
+    """
+    worst: dict[str, int] = {}
+    for review in earlier:
+        for finding in review.get("findings") or []:
+            fid, severity = finding.get("id"), finding.get("severity")
+            if isinstance(fid, str) and severity in SEVERITIES:
+                rank = SEVERITIES.index(severity)
+                worst[fid] = min(rank, worst.get(fid, rank))
+    listed = {f.get("id"): f for f in findings if isinstance(f, dict)}
+    problems = []
+    for fid, rank in worst.items():
+        now = listed.get(fid)
+        if now is None:
+            problems.append(f"{fid}: raised in an earlier round and not listed")
+        elif now.get("resolution") == "open":
+            problems.append(f"{fid}: still open")
+        elif now.get("severity") not in SEVERITIES or SEVERITIES.index(now["severity"]) > rank:
+            problems.append(f"{fid}: was {SEVERITIES[rank]} and cannot be listed as less")
+    return problems
+
+
 # ------------------------------------------------------------------ state
+
+
+def check_run_state(root: Path, goal: dict, receipts: list[dict], head: str) -> tuple[bool, list[str]]:
+    """Whether the latest run of a goal's command checks is stale, and what
+    is wrong with it. Nothing wrong means every check as the plan has it now
+    passed, on a clean tree, at a commit that still counts."""
+    cmd_checks = checks_of(goal, "cmd")
+    runs = [r for r in receipts if r.get("type") == "check"]
+    if not cmd_checks:
+        return False, []
+    if not runs:
+        return False, ["checks have not been run"]
+    last = runs[-1]
+    why = freshness(root, last, goal, head)
+    if why and why != REDEFINED:
+        return True, [f"the last check run is stale: {why}"]
+    stale = False
+    reasons = []
+    recorded = {c.get("id"): c for c in last["checks"]}
+    for check in cmd_checks:
+        got = recorded.get(check["id"])
+        if (
+            got is None
+            or got.get("run") != check["run"]
+            or got.get("expect_exit") != check.get("expect_exit", 0)
+        ):
+            stale = True
+            reasons.append(f"check {check['id']} was added or changed since the last run")
+        elif got.get("pass") is not True:
+            reasons.append(f"check {check['id']} failed")
+    if why and not stale:
+        # Its paths or its manual checks changed, not a command.
+        return True, [f"the last check run is stale: {why}"]
+    return stale, reasons
+
+
+def close_counts(goal: dict, receipts: list[dict], index: int) -> bool:
+    """Whether the close receipt at `index` has before it what closing needs:
+    a passing run of the checks and, where a review is needed, an approval.
+    A close line typed into the file by hand has neither."""
+    before = receipts[:index]
+    if checks_of(goal, "cmd") and not any(
+        r.get("type") == "check" and r.get("pass") is True and not r.get("dirty") for r in before
+    ):
+        return False
+    if needs_review(goal) and not any(
+        r.get("type") == "review" and r.get("verdict") == "approve" for r in before
+    ):
+        return False
+    return True
 
 
 def evaluate(root: Path, plan: dict, gid: str, head: str, _seen: dict | None = None) -> dict:
@@ -400,39 +652,18 @@ def evaluate(root: Path, plan: dict, gid: str, head: str, _seen: dict | None = N
     if is_draft(goal):
         result["state"] = "draft"
         return result
-    if any(r.get("type") == "close" and descends(root, r.get("sha"), head) for r in receipts):
-        result["state"] = "done"
-        return result
+    for index, receipt in enumerate(receipts):
+        if (
+            receipt.get("type") == "close"
+            and descends(root, receipt.get("sha"), head)
+            and close_counts(goal, receipts, index)
+        ):
+            result["state"] = "done"
+            return result
 
     reasons: list[str] = result["reasons"]
-    stale = False
-    check_receipts = [r for r in receipts if r.get("type") == "check"]
-
-    cmd_checks = checks_of(goal, "cmd")
-    if cmd_checks:
-        if not check_receipts:
-            reasons.append("checks have not been run")
-        else:
-            last = check_receipts[-1]
-            why = freshness(root, last, goal, head)
-            if why:
-                stale = True
-                reasons.append(f"the last check run is stale: {why}")
-            else:
-                recorded = {
-                    c.get("id"): c for c in last.get("checks", []) if isinstance(c, dict)
-                }
-                for check in cmd_checks:
-                    got = recorded.get(check["id"])
-                    if (
-                        got is None
-                        or got.get("run") != check["run"]
-                        or got.get("expect_exit") != check.get("expect_exit", 0)
-                    ):
-                        stale = True
-                        reasons.append(f"check {check['id']} was added or changed since the last run")
-                    elif not got.get("pass"):
-                        reasons.append(f"check {check['id']} failed")
+    stale, problems = check_run_state(root, goal, receipts, head)
+    reasons.extend(problems)
 
     for check in checks_of(goal, "manual"):
         attests = [
@@ -445,14 +676,17 @@ def evaluate(root: Path, plan: dict, gid: str, head: str, _seen: dict | None = N
         if why:
             stale = True
             reasons.append(f"the attestation of {check['id']} is stale: {why}")
+        elif not may_attest(check, attests[-1].get("actor")):
+            reasons.append(f"manual check {check['id']} is for {check['by']} to attest")
 
     if needs_review(goal):
         reviews = [r for r in receipts if r.get("type") == "review"]
+        if not any(r.get("type") == "start" for r in receipts):
+            reasons.append("nobody has said they are doing the work: run gate.py start")
         if not reviews:
             reasons.append("no review recorded")
         else:
             last = reviews[-1]
-            checkers = {same_person(r.get("actor")) for r in check_receipts}
             if last.get("verdict") != "approve":
                 reasons.append("the latest review asks for changes")
             else:
@@ -460,10 +694,13 @@ def evaluate(root: Path, plan: dict, gid: str, head: str, _seen: dict | None = N
                 if why:
                     stale = True
                     reasons.append(f"the approving review is stale: {why}")
-                if same_person(last.get("actor")) in checkers:
-                    reasons.append("the reviewer also ran this goal's checks")
+                if same_person(last.get("actor")) in implementers(receipts):
+                    reasons.append("the reviewer also did this goal's work or ran its checks")
+                for problem in carried_forward(reviews[:-1], last["findings"]):
+                    reasons.append(f"the approving review does not settle {problem}")
 
     for dep in goal.get("depends", []):
+        # A dropped goal asks for nothing, so it holds nothing up.
         if evaluate(root, plan, dep, head, cache)["state"] not in ("done", "dropped"):
             result["blocked_by"].append(dep)
 
@@ -488,8 +725,16 @@ def _stop(proc: subprocess.Popen, sig: int) -> None:
         pass
 
 
-def run_command(root: Path, command: str, timeout: float) -> tuple[int, str, bool]:
-    """Run one check in its own process group. Returns exit code, output, timed out."""
+def run_command(root: Path, command: str, timeout: float) -> tuple[int, str, str, bool]:
+    """Run one check in its own process group.
+
+    Returns its exit code, the end of its output, the SHA-256 of all of its
+    output, and whether it ran out of time. Output is read as it comes and
+    only its end is kept, so a check cannot fill memory or the receipt.
+    Whatever the check leaves running in its group is stopped, however this
+    ends; something that has left the group cannot be, and is not waited for.
+    """
+    env = {k: v for k, v in os.environ.items() if k not in SCRUBBED_ENV}
     proc = subprocess.Popen(
         ["bash", "-c", command],
         cwd=root,
@@ -497,34 +742,83 @@ def run_command(root: Path, command: str, timeout: float) -> tuple[int, str, boo
         stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL,
         start_new_session=True,
+        env=env,
     )
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    digest = hashlib.sha256()
+    tail = b""
+    deadline = time.monotonic() + timeout
+    ended_at: float | None = None
     timed_out = False
     try:
-        raw, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+        while True:
+            now = time.monotonic()
+            if ended_at is None and proc.poll() is not None:
+                ended_at = now
+            if ended_at is not None and now - ended_at > DRAIN_GRACE:
+                break
+            if ended_at is None and now >= deadline:
+                timed_out = True
+                break
+            if select.select([fd], [], [], 0.2)[0]:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                tail = (tail + chunk)[-TAIL_BYTES:]
+        if not timed_out and proc.poll() is None:
+            # It closed its output and is still running.
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+    finally:
         _stop(proc, signal.SIGTERM)
         try:
-            raw, _ = proc.communicate(timeout=KILL_GRACE)
+            proc.wait(timeout=KILL_GRACE)
         except subprocess.TimeoutExpired:
-            _stop(proc, signal.SIGKILL)
-            raw, _ = proc.communicate()
-    return proc.returncode, raw.decode("utf-8", "replace"), timed_out
+            pass
+        _stop(proc, signal.SIGKILL)
+        proc.wait()
+        proc.stdout.close()
+    lines = tail.decode("utf-8", "replace").splitlines()
+    return proc.returncode, "\n".join(lines[-TAIL_LINES:]), digest.hexdigest(), timed_out
 
 
 def run_goal_checks(root: Path, goal: dict, who: str, allow_dirty: bool) -> dict:
+    # The commit is read before the checks, not after: a receipt vouches for
+    # what was there when they began.
+    head = head_commit(root)
     dirty = bool(uncommitted(root))
     if dirty and not allow_dirty:
         require_clean(root)
     results = []
+    interrupted = False
     for check in checks_of(goal, "cmd"):
         expect = check.get("expect_exit", 0)
         started = time.monotonic()
-        code, output, timed_out = run_command(
-            root, check["run"], check.get("timeout", DEFAULT_TIMEOUT)
-        )
+        try:
+            code, tail, digest, timed_out = run_command(
+                root, check["run"], check.get("timeout", DEFAULT_TIMEOUT)
+            )
+        except KeyboardInterrupt:
+            interrupted = True
+            results.append(
+                {
+                    "id": check["id"],
+                    "run": check["run"],
+                    "expect_exit": expect,
+                    "exit": None,
+                    "timed_out": False,
+                    "interrupted": True,
+                    "pass": False,
+                    "seconds": round(time.monotonic() - started, 2),
+                }
+            )
+            print(f"  FAIL  {check['id']}  (interrupted)")
+            break
         passed = (code == expect) and not timed_out
-        lines = output.splitlines()
         results.append(
             {
                 "id": check["id"],
@@ -534,25 +828,35 @@ def run_goal_checks(root: Path, goal: dict, who: str, allow_dirty: bool) -> dict
                 "timed_out": timed_out,
                 "pass": passed,
                 "seconds": round(time.monotonic() - started, 2),
-                "output_sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
-                "tail": "\n".join(lines[-TAIL_LINES:]),
+                "output_sha256": digest,
+                "tail": tail,
             }
         )
         note = "timed out" if timed_out else f"exit {code}"
         print(f"  {'pass' if passed else 'FAIL'}  {check['id']}  ({note})")
-        if not passed and lines:
-            print("        " + "\n        ".join(lines[-8:]))
+        if not passed and tail:
+            print("        " + "\n        ".join(tail.splitlines()[-8:]))
+    # If a commit was made, or a file changed, while the checks ran, nobody
+    # can say what they ran against: the run is kept and does not count.
+    moved = head_commit(root) != head or (not dirty and bool(uncommitted(root)))
     receipt = {
         "type": "check",
         "goal": goal["id"],
         "actor": who,
-        "sha": head_commit(root),
-        "dirty": dirty,
+        "sha": head,
+        "dirty": dirty or moved,
+        "def": goal_def(goal),
         "ts": timestamp(),
-        "pass": all(r["pass"] for r in results),
+        "pass": not interrupted and all(r["pass"] for r in results),
         "checks": results,
     }
+    if moved:
+        receipt["moved"] = True
+    if interrupted:
+        receipt["interrupted"] = True
     append_receipt(root, goal["id"], receipt)
+    if interrupted:
+        raise KeyboardInterrupt
     return receipt
 
 
@@ -563,9 +867,37 @@ def _runnable(goal: dict) -> None:
         raise GateError(f"{goal['id']} is a draft: give it checks before working on it")
 
 
+def cmd_start(root: Path, plan: dict, args: argparse.Namespace) -> int:
+    goal = get_goal(plan, args.goal)
+    _runnable(goal)
+    who = actor_name(root, args.by)
+    receipts = read_receipts(root, goal["id"])
+    if any(r.get("type") == "close" for r in receipts):
+        raise GateError(f"{goal['id']} is already closed")
+    reviewers = {same_person(r.get("actor")) for r in receipts if r.get("type") == "review"}
+    if same_person(who) in reviewers:
+        raise GateError(f"{who} has reviewed this goal and cannot also do its work")
+    append_receipt(
+        root,
+        goal["id"],
+        {
+            "type": "start",
+            "goal": goal["id"],
+            "actor": who,
+            "sha": head_commit(root),
+            "ts": timestamp(),
+        },
+    )
+    print(f"{goal['id']}: {who} is doing the work")
+    return 0
+
+
 def cmd_check(root: Path, plan: dict, args: argparse.Namespace) -> int:
     who = actor_name(root, args.by)
+    if args.milestone and args.goal:
+        raise GateError("name a goal or pass --milestone, not both")
     if args.milestone:
+        _selected(plan, args.milestone)
         goals = [
             g
             for g in plan.get("goal", [])
@@ -589,19 +921,39 @@ def cmd_check(root: Path, plan: dict, args: argparse.Namespace) -> int:
         print(f"{goal['id']}: {goal['title']}")
         receipt = run_goal_checks(root, goal, who, args.allow_dirty)
         failed = failed or not receipt["pass"]
-        if receipt["dirty"]:
+        if receipt.get("moved"):
+            print("  note: the commit or the files changed while the checks ran, so this run does not count")
+            failed = True
+        elif receipt["dirty"]:
             print("  note: recorded with uncommitted changes, so this run does not count")
     return 1 if failed else 0
+
+
+def may_attest(check: dict, actor: object) -> bool:
+    """A manual check that says `by` is attested only under that name, or
+    under it followed by a colon and who exactly ("owner:theron")."""
+    by = check.get("by")
+    if not _text(by):
+        return True
+    name, wanted = same_person(actor), same_person(by)
+    return name == wanted or name.startswith(wanted + ":")
 
 
 def cmd_attest(root: Path, plan: dict, args: argparse.Namespace) -> int:
     goal = get_goal(plan, args.goal)
     _runnable(goal)
-    manual = {c["id"] for c in checks_of(goal, "manual")}
+    manual = {c["id"]: c for c in checks_of(goal, "manual")}
     if args.check not in manual:
         raise GateError(f"{args.goal} has no manual check named {args.check}")
     if not _text(args.evidence):
         raise GateError("evidence is required: say what was observed")
+    who = actor_name(root, args.by)
+    if not may_attest(manual[args.check], who):
+        by = manual[args.check]["by"]
+        raise GateError(
+            f"{args.check} is for {by} to attest: record it with --by {by} or --by {by}:NAME, "
+            "and only if it is theirs"
+        )
     require_clean(root)
     append_receipt(
         root,
@@ -610,10 +962,11 @@ def cmd_attest(root: Path, plan: dict, args: argparse.Namespace) -> int:
             "type": "attest",
             "goal": goal["id"],
             "check": args.check,
-            "actor": actor_name(root, args.by),
+            "actor": who,
             "evidence": args.evidence.strip(),
             "sha": head_commit(root),
             "dirty": False,
+            "def": goal_def(goal),
             "ts": timestamp(),
         },
     )
@@ -668,6 +1021,18 @@ def cmd_review(root: Path, plan: dict, args: argparse.Namespace) -> int:
     require_clean(root)
     head = head_commit(root)
     who = actor_name(root, args.by)
+    receipts = read_receipts(root, goal["id"])
+    if evaluate(root, plan, goal["id"], head)["state"] == "done":
+        # A review of closed work would change nothing and be seen by nobody.
+        raise GateError(f"{goal['id']} is closed: what a later review finds needs a goal of its own")
+    starts = [r for r in receipts if r.get("type") == "start"]
+    if not starts:
+        raise GateError(
+            f"nobody has said they are doing {goal['id']}'s work, so a reviewer cannot be told "
+            "from its implementer: the implementer runs gate.py start first"
+        )
+    if same_person(who) in implementers(receipts):
+        raise GateError(f"{who} did this goal's work or ran its checks and cannot also review it")
 
     resolved = git(root, "rev-parse", "--verify", f"{args.base}^{{commit}}", check=False)
     if resolved.returncode != 0:
@@ -675,27 +1040,26 @@ def cmd_review(root: Path, plan: dict, args: argparse.Namespace) -> int:
     base = resolved.stdout.strip()
     if not descends(root, base, head):
         raise GateError("--base must be an ancestor of HEAD")
-    diff = git(root, "diff", base, head).stdout
-    if not diff.strip():
-        raise GateError("there is nothing to review: the diff from --base to HEAD is empty")
-
-    checkers = {
-        same_person(r.get("actor"))
-        for r in read_receipts(root, goal["id"])
-        if r.get("type") == "check"
-    }
-    if same_person(who) in checkers:
-        raise GateError(f"{who} ran this goal's checks and cannot also review it")
+    if not paths_changed(root, base, head, goal):
+        raise GateError(
+            "there is nothing to review: nothing in the goal's paths differs between --base and HEAD"
+        )
+    if not descends(root, base, starts[0]["sha"]):
+        raise GateError("--base is later than where the work began, so it would leave work out")
+    diff = _raw(git(root, "diff", base, head).stdout)
 
     findings: object = []
     if args.findings:
         try:
-            findings = json.loads(Path(args.findings).read_text(encoding="utf-8"))
+            findings = json.loads(Path(args.findings).read_bytes().decode("utf-8"))
         except FileNotFoundError:
             raise GateError(f"findings file {args.findings} not found") from None
-        except json.JSONDecodeError as err:
+        except (json.JSONDecodeError, UnicodeDecodeError) as err:
             raise GateError(f"findings file is not valid JSON: {err}") from None
     problems = validate_findings(findings, args.verdict)
+    if not problems and args.verdict == "approve":
+        earlier = [r for r in receipts if r.get("type") == "review"]
+        problems = carried_forward(earlier, findings)
     if problems:
         raise GateError("findings rejected:\n  " + "\n  ".join(problems))
 
@@ -710,10 +1074,11 @@ def cmd_review(root: Path, plan: dict, args: argparse.Namespace) -> int:
             "base": base,
             "head": head,
             "diffstat": git(root, "diff", "--shortstat", base, head).stdout.strip(),
-            "diff_sha256": hashlib.sha256(diff.encode("utf-8")).hexdigest(),
+            "diff_sha256": hashlib.sha256(diff).hexdigest(),
             "findings": findings,
             "method": args.method or "",
             "dirty": False,
+            "def": goal_def(goal),
             "ts": timestamp(),
         },
     )
@@ -744,6 +1109,7 @@ def cmd_close(root: Path, plan: dict, args: argparse.Namespace) -> int:
             "goal": goal["id"],
             "actor": actor_name(root, args.by),
             "sha": head,
+            "def": goal_def(goal),
             "ts": timestamp(),
         },
     )
@@ -813,7 +1179,8 @@ def cmd_show(root: Path, plan: dict, args: argparse.Namespace) -> int:
         print(f"dropped:   {goal['dropped']}")
     for check in checks_of(goal):
         kind = check.get("kind", "cmd")
-        print(f"check {check['id']} ({kind}): {check['desc']}")
+        who = f", attested by {check['by']}" if check.get("by") else ""
+        print(f"check {check['id']} ({kind}{who}): {check['desc']}")
         if kind == "cmd":
             print(f"    $ {check['run']}")
     for reason in result["reasons"]:
@@ -828,7 +1195,9 @@ def cmd_show(root: Path, plan: dict, args: argparse.Namespace) -> int:
         detail = ""
         if kind == "check":
             detail = "pass" if r.get("pass") else "FAIL"
-            if r.get("dirty"):
+            if r.get("moved"):
+                detail += " (the tree changed during the run)"
+            elif r.get("dirty"):
                 detail += " (uncommitted changes)"
         elif kind == "attest":
             detail = f"{r.get('check')}: {r.get('evidence')}"
@@ -840,10 +1209,15 @@ def cmd_show(root: Path, plan: dict, args: argparse.Namespace) -> int:
 
 
 def cmd_verify(root: Path, plan: dict, args: argparse.Namespace) -> int:
+    """Exit 0 only if every goal asked about is closed and, at this commit,
+    has a clean passing run of its checks as the plan has them now. Closing
+    a goal once does not show that it still holds: run `check --milestone`
+    at the commit to be verified first."""
     head = head_commit(root)
     excluded = set(args.exclude or [])
     cache: dict = {}
     failures: list[str] = []
+    counted = 0
     for goal in _selected(plan, args.milestone):
         gid = goal["id"]
         if gid in excluded:
@@ -853,12 +1227,19 @@ def cmd_verify(root: Path, plan: dict, args: argparse.Namespace) -> int:
         state = evaluate(root, plan, gid, head, cache)["state"]
         if state == "dropped":
             continue
+        counted += 1
         if state != "done":
             failures.append(f"{gid} is {state}, not done")
             continue
-        runs = [r for r in read_receipts(root, gid) if r.get("type") == "check"]
-        if runs and not runs[-1].get("pass"):
-            failures.append(f"{gid} is closed but its latest check run failed")
+        receipts = read_receipts(root, gid)
+        _, problems = check_run_state(root, goal, receipts, head)
+        for problem in problems:
+            failures.append(f"{gid} is closed but {problem}: run its checks at this commit")
+        reviews = [r for r in receipts if r.get("type") == "review"]
+        if needs_review(goal) and reviews and reviews[-1].get("verdict") != "approve":
+            failures.append(f"{gid} is closed but its latest review asks for changes")
+    if not counted:
+        failures.append("there are no goals to verify")
     for line in failures:
         print(line)
     if failures:
@@ -868,12 +1249,97 @@ def cmd_verify(root: Path, plan: dict, args: argparse.Namespace) -> int:
 
 
 def cmd_lint(root: Path, plan: dict, args: argparse.Namespace) -> int:
-    problems = lint(root, plan, args.no_drafts_in)
+    warnings: list[str] = []
+    problems = lint(root, plan, args.no_drafts_in, warnings)
+    for line in warnings:
+        print(f"warning: {line}", file=sys.stderr)
     for line in problems:
         print(line, file=sys.stderr)
     if problems:
         return 2
     print("plan is valid")
+    return 0
+
+
+# ------------------------------------------------------------------ receipts as files
+
+
+def receipt_files(root: Path) -> list[str]:
+    out = git(root, "ls-files", "-z", "--", RECEIPTS).stdout
+    return [name for name in out.split("\0") if name.endswith(".jsonl")]
+
+
+def cmd_audit(root: Path, plan: dict, args: argparse.Namespace) -> int:
+    """Exit 0 only if no receipt was ever edited or removed: through the
+    whole history, every version of every receipt file begins with the
+    version before it, and each file holds receipts for its own goal."""
+    head = head_commit(root)
+    failures: list[str] = []
+    listed = git(root, "log", "--format=%H", "--name-only", "--diff-filter=D", head, "--", RECEIPTS)
+    for line in listed.stdout.splitlines():
+        if line.endswith(".jsonl"):
+            failures.append(f"{line} was deleted at some point in the history")
+    for name in receipt_files(root):
+        commits = git(root, "log", "--format=%H", "--reverse", head, "--", name).stdout.split()
+        previous = b""
+        for commit in commits:
+            shown = git(root, "show", f"{commit}:{name}", check=False)
+            if shown.returncode != 0:
+                continue
+            content = _raw(shown.stdout)
+            if not content.startswith(previous):
+                failures.append(f"{name}: commit {commit[:10]} changes or removes earlier receipts")
+            previous = content
+        path = root / name
+        if not path.exists():
+            failures.append(f"{name} is missing from the working tree")
+        elif not path.read_bytes().startswith(previous):
+            failures.append(f"{name}: the working copy changes or removes committed receipts")
+    for path in sorted((root / RECEIPTS).glob("*.jsonl")):
+        try:
+            read_receipts(root, path.stem)
+        except GateError as err:
+            failures.append(str(err))
+    for line in failures:
+        print(line)
+    if failures:
+        return 1
+    print("receipts are append-only and well formed")
+    return 0
+
+
+def cmd_import_receipts(root: Path, plan: dict, args: argparse.Namespace) -> int:
+    """Take in receipts recorded elsewhere (the hosted run's artifact) without
+    losing any recorded here since: lines not yet present are appended."""
+    goals = goals_by_id(plan)
+    added = 0
+    for given in args.files:
+        source = Path(given)
+        gid = source.stem
+        if gid not in goals:
+            raise GateError(f"{source.name}: no goal named {gid}")
+        try:
+            lines = source.read_bytes().decode("utf-8").splitlines()
+        except FileNotFoundError:
+            raise GateError(f"{given} not found") from None
+        except UnicodeDecodeError:
+            raise GateError(f"{given} is not UTF-8 text") from None
+        target = receipts_path(root, gid)
+        have = set(target.read_bytes().decode("utf-8").splitlines()) if target.exists() else set()
+        for number, line in enumerate(lines, 1):
+            if not line.strip() or line in have:
+                continue
+            try:
+                receipt = json.loads(line)
+            except json.JSONDecodeError:
+                raise GateError(f"{source.name}: line {number} is not valid JSON") from None
+            problem = receipt_problem(gid, receipt)
+            if problem:
+                raise GateError(f"{source.name}: line {number} {problem}")
+            append_receipt(root, gid, receipt)
+            have.add(line)
+            added += 1
+    print(f"{added} receipt(s) added")
     return 0
 
 
@@ -895,6 +1361,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("show", help="a goal's definition and receipts")
     p.add_argument("goal")
     p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser("start", help="say who is doing a goal's work, so they cannot review it")
+    p.add_argument("goal")
+    p.add_argument("--by")
+    p.set_defaults(func=cmd_start)
 
     p = sub.add_parser("check", help="run a goal's command checks and record the result")
     p.add_argument("goal", nargs="?")
@@ -924,7 +1395,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--by")
     p.set_defaults(func=cmd_close)
 
-    p = sub.add_parser("verify", help="exit 0 only if the goals are done and none regressed")
+    p = sub.add_parser("verify", help="exit 0 only if the goals are done and still pass at this commit")
     p.add_argument("--milestone")
     p.add_argument("--exclude", action="append")
     p.set_defaults(func=cmd_verify)
@@ -932,6 +1403,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("lint", help="validate the plan")
     p.add_argument("--no-drafts-in", metavar="MILESTONE")
     p.set_defaults(func=cmd_lint)
+
+    p = sub.add_parser("audit", help="exit 0 only if no receipt was ever edited or removed")
+    p.set_defaults(func=cmd_audit)
+
+    p = sub.add_parser("import-receipts", help="add receipts recorded elsewhere, losing none")
+    p.add_argument("files", nargs="+", metavar="GOAL.jsonl")
+    p.set_defaults(func=cmd_import_receipts)
     return parser
 
 
@@ -949,6 +1427,9 @@ def main(argv: list[str] | None = None) -> int:
     except GateError as err:
         print(f"gate: {err}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("gate: interrupted", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
