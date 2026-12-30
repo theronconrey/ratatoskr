@@ -237,6 +237,10 @@ struct Raw {
 /// The longest a window for failed sign-ins can be, in minutes: a day.
 const MAX_SIGN_IN_WINDOW: u32 = 24 * 60;
 
+/// The longest a connection can be let stay without signing in, in seconds:
+/// an hour.
+const MAX_SIGN_IN_TIME: u32 = 3600;
+
 /// The most any limit can be set to.
 const MAX_LIMIT: u32 = 100_000;
 
@@ -265,6 +269,9 @@ fn parse_raw<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<Raw, String
                 | "--account-sign-in-attempts"
                 | "--sign-in-window"
                 | "--requests-per-minute"
+                | "--updates-per-minute"
+                | "--connections-per-address"
+                | "--sign-in-time"
                 | "--trusted-proxy"
         );
         match word {
@@ -296,6 +303,16 @@ fn parse_raw<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<Raw, String
             }
             "--requests-per-minute" => {
                 raw.limits.requests_per_minute = number(word, &value(word)?, MAX_LIMIT)?;
+            }
+            "--updates-per-minute" => {
+                raw.limits.updates_per_minute = number(word, &value(word)?, MAX_LIMIT)?;
+            }
+            "--connections-per-address" => {
+                raw.limits.connections_per_address = number(word, &value(word)?, MAX_LIMIT)?;
+            }
+            "--sign-in-time" => {
+                let seconds = number(word, &value(word)?, MAX_SIGN_IN_TIME)?;
+                raw.limits.sign_in_time = Duration::from_secs(u64::from(seconds));
             }
             "--trusted-proxy" => {
                 let given = value(word)?;
@@ -405,7 +422,8 @@ fn usage() -> String {
          [--mail-relay URL --mail-from ADDRESS --dkim-key FILE --dkim-selector NAME\n         \
          [--public-url URL] [--mail-per-day N]]\n        \
          [--sign-in-attempts N] [--account-sign-in-attempts N] [--sign-in-window MINUTES]\n        \
-         [--requests-per-minute N] [--trusted-proxy ADDRESS]\n  \
+         [--requests-per-minute N] [--updates-per-minute N] [--connections-per-address N]\n        \
+         [--sign-in-time SECONDS] [--trusted-proxy ADDRESS]\n  \
          {NAME} account email --store FILE --domain DOMAIN ADDRESS MAILBOX|none\n  \
          {NAME} mail dns --domain DOMAIN --dkim-key FILE --dkim-selector NAME\n  \
          {NAME} mail status --store FILE --domain DOMAIN\n  \
@@ -435,9 +453,13 @@ fn usage() -> String {
          in each --sign-in-window (unless told otherwise, {} in {} minutes), and\n\
          --account-sign-in-attempts how many for one account ({}).\n\
          --requests-per-minute is how many requests one connection may make ({}), and\n\
-         --mail-per-day how many mails may go to one recipient in a day ({}). Behind a\n\
-         reverse proxy, name the address it connects from with --trusted-proxy:\n\
-         otherwise everyone who comes through it counts as one address.\n\n\
+         --updates-per-minute how many changes it may send ({}) before it is slowed\n\
+         down. --connections-per-address is how many connections one address may have\n\
+         ({}), and --sign-in-time how many seconds one may stay without signing in\n\
+         ({}). --mail-per-day is how many mails may go to one recipient in a day ({}).\n\
+         Behind a reverse proxy, name the address it connects from with\n\
+         --trusted-proxy: otherwise everyone who comes through it counts as one\n\
+         address.\n\n\
          account email says where an account's notification mail goes, or with none\n\
          that it goes nowhere. People choose for themselves when to be told; where\n\
          is set here, by whoever runs the server, so that nobody can have mail sent\n\
@@ -447,6 +469,9 @@ fn usage() -> String {
         limits.sign_in_window.as_secs() / 60,
         limits.sign_ins_per_account,
         limits.requests_per_minute,
+        limits.updates_per_minute,
+        limits.connections_per_address,
+        limits.sign_in_time.as_secs(),
         Timing::default().per_day,
     )
 }
@@ -525,7 +550,7 @@ fn serve(
         eprintln!(
             "{NAME}: if people reach this server through a reverse proxy, name it with \
              --trusted-proxy: until then they all count as one address, and one person's \
-             failed sign-ins can shut everyone out for a time"
+             failed sign-ins or many connections can shut everyone out"
         );
     }
     let mail = match mail {
@@ -862,6 +887,9 @@ mod tests {
             ("--account-sign-in-attempts", "25"),
             ("--sign-in-window", "30"),
             ("--requests-per-minute", "60"),
+            ("--updates-per-minute", "90"),
+            ("--connections-per-address", "12"),
+            ("--sign-in-time", "20"),
             ("--trusted-proxy", "127.0.0.1"),
         ];
         let mut given = vec!["serve"];
@@ -878,6 +906,9 @@ mod tests {
                 sign_ins_per_account: 25,
                 sign_in_window: Duration::from_secs(30 * 60),
                 requests_per_minute: 60,
+                updates_per_minute: 90,
+                connections_per_address: 12,
+                sign_in_time: Duration::from_secs(20),
                 trusted_proxy: Some("127.0.0.1".parse().unwrap()),
             }
         );

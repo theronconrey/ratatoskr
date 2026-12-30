@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
@@ -31,6 +31,14 @@ pub struct Limits {
     /// account's connections together may make [`ACCOUNT_SHARE`] times as
     /// many.
     pub requests_per_minute: u32,
+    /// How many updates and presences one connection may send a minute, and
+    /// again [`ACCOUNT_SHARE`] times as many for all of an account's. An
+    /// update counts once for every [`UPDATE_UNIT`] bytes or part of them.
+    pub updates_per_minute: u32,
+    /// How many connections one address may have at a time.
+    pub connections_per_address: u32,
+    /// How long a connection may stay without being signed in.
+    pub sign_in_time: Duration,
     /// The reverse proxy in front of the server, which is believed when it
     /// says, in `X-Forwarded-For`, which address a connection is from.
     pub trusted_proxy: Option<IpAddr>,
@@ -43,14 +51,24 @@ impl Default for Limits {
             sign_ins_per_account: 50,
             sign_in_window: Duration::from_secs(15 * 60),
             requests_per_minute: 300,
+            updates_per_minute: 1200,
+            connections_per_address: 200,
+            sign_in_time: Duration::from_secs(30),
             trusted_proxy: None,
         }
     }
 }
 
-/// How many times one connection's requests an account may make over all
-/// its connections.
+/// How many times what one connection may ask for and send an account may
+/// over all its connections.
 pub const ACCOUNT_SHARE: u32 = 4;
+
+/// The bytes of an update that count as one update.
+pub const UPDATE_UNIT: usize = 4096;
+
+/// The longest to sleep before looking at the clock again. The tests move
+/// theirs.
+const LOOK_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 60_000 });
 
 /// How long an address an account has signed in from is remembered as its
 /// owner's.
@@ -101,6 +119,15 @@ impl Used {
             }
         }
     }
+
+    /// Uses `count` whether or not they are free, and says how long to wait
+    /// before acting on it: until one would have been allowed. What is
+    /// booked next waits behind it, so no more than the rate is acted on.
+    fn book(&mut self, rate: Rate, now: Instant, count: u32) -> Duration {
+        let wait = self.wait(rate, now).unwrap_or_default();
+        self.until = self.until.max(now) + rate.interval * count;
+        wait
+    }
 }
 
 /// One rate, counted for each of many keys. Only a hash of a key is kept, so
@@ -127,14 +154,20 @@ impl Counted {
     }
 
     fn take(&self, key: impl Hash, now: Instant) -> Result<(), Duration> {
+        self.with(key, now, |used| used.take(self.rate, now))
+    }
+
+    fn book(&self, key: impl Hash, now: Instant, count: u32) -> Duration {
+        self.with(key, now, |used| used.book(self.rate, now, count))
+    }
+
+    fn with<T>(&self, key: impl Hash, now: Instant, act: impl FnOnce(&mut Used) -> T) -> T {
         let key = self.hasher.hash_one(key);
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
         if used.len() >= MAX_KEYS && !used.contains_key(&key) {
             make_room(&mut used, now);
         }
-        used.entry(key)
-            .or_insert(Used { until: now })
-            .take(self.rate, now)
+        act(used.entry(key).or_insert(Used { until: now }))
     }
 
     /// Gives back one that was taken.
@@ -177,8 +210,13 @@ pub(crate) struct Guard {
     known: Counted,
     per_connection: Rate,
     per_account: Counted,
+    updates_per_connection: Rate,
+    updates_per_account: Counted,
+    connections_per_address: u32,
+    connections: Mutex<HashMap<IpAddr, u32>>,
+    pub(crate) sign_in_time: Duration,
     /// One for each password that may be checked at the same time.
-    checks: Semaphore,
+    pub(crate) checks: Semaphore,
     pub(crate) checker: Checker,
     pub(crate) clock: Clock,
 }
@@ -207,6 +245,14 @@ impl Guard {
                 limits.requests_per_minute.saturating_mul(ACCOUNT_SHARE),
                 minute,
             ),
+            updates_per_connection: Rate::new(limits.updates_per_minute, minute),
+            updates_per_account: Counted::new(
+                limits.updates_per_minute.saturating_mul(ACCOUNT_SHARE),
+                minute,
+            ),
+            connections_per_address: limits.connections_per_address,
+            connections: Mutex::new(HashMap::new()),
+            sign_in_time: limits.sign_in_time,
             checks: Semaphore::new(processors.saturating_sub(1).max(1)),
             checker: Arc::new(|check, password| check.verify(password).unwrap_or(false)),
             clock: Box::new(Instant::now),
@@ -232,7 +278,7 @@ impl Guard {
         network(named.map_or(peer, |ip| ip.to_canonical()))
     }
 
-    /// What a new connection has used of its requests: nothing.
+    /// What a new connection has used of a rate: nothing.
     pub(crate) fn new_connection(&self) -> Used {
         Used {
             until: (self.clock)(),
@@ -247,9 +293,83 @@ impl Guard {
         self.per_account.take(account, now)
     }
 
+    /// Counts an update of `bytes` bytes from `account` on a connection,
+    /// and says when to take it. Updates are never refused: a client would
+    /// have to keep and send again what was, so it is slowed down instead.
+    pub(crate) fn update(&self, connection: &mut Used, account: &str, bytes: usize) -> Instant {
+        let now = (self.clock)();
+        let count = u32::try_from(bytes.div_ceil(UPDATE_UNIT).max(1)).unwrap_or(u32::MAX);
+        let wait = connection.book(self.updates_per_connection, now, count);
+        now + wait.max(self.updates_per_account.book(account, now, count))
+    }
+
+    /// Counts a presence with the updates, if there is room for it.
+    pub(crate) fn presence(&self, connection: &mut Used, account: &str) -> bool {
+        let now = (self.clock)();
+        connection.take(self.updates_per_connection, now).is_ok()
+            && self.updates_per_account.take(account, now).is_ok()
+    }
+
+    /// A place for one more connection from an address, unless it has as
+    /// many as it may.
+    pub(crate) fn connect(self: &Arc<Self>, from: IpAddr) -> Option<Place> {
+        let mut held = self.held();
+        let count = held.entry(from).or_insert(0);
+        if *count >= self.connections_per_address {
+            return None;
+        }
+        *count += 1;
+        Some(Place {
+            guard: Arc::clone(self),
+            from,
+        })
+    }
+
+    fn held(&self) -> MutexGuard<'_, HashMap<IpAddr, u32>> {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until a moment has come, by the guard's clock.
+    pub(crate) async fn until(&self, moment: Instant) {
+        loop {
+            let left = moment.saturating_duration_since((self.clock)());
+            if left.is_zero() {
+                return;
+            }
+            tokio::time::sleep(left.min(LOOK_AGAIN)).await;
+        }
+    }
+
     /// Waits for a turn to check a password.
     pub(crate) async fn turn(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
         self.checks.acquire().await.ok()
+    }
+
+    /// How long until an attempt to sign in is allowed, if none is now.
+    /// Nothing is counted: this is asked before waiting for a turn, so that
+    /// what is sure to be refused does not wait.
+    pub(crate) fn no_attempt(&self, from: IpAddr, address: &str) -> Option<Duration> {
+        let now = (self.clock)();
+        let account = account_key(address);
+        // Signing in counts as a request once it has succeeded; an account
+        // that has made too many does not have its password checked.
+        self.per_account
+            .wait(account.as_str(), now)
+            .or_else(|| self.failed_by_address.wait(from, now))
+            .or_else(|| {
+                self.failed_by_account
+                    .wait(account.as_str(), now)
+                    .filter(|_| !self.is_known(&account, from, now))
+            })
+    }
+
+    /// Whether an account's owner has signed in from an address. From
+    /// there, it is held only to the address's own limit: failures
+    /// elsewhere do not shut them out.
+    fn is_known(&self, account: &String, from: IpAddr, now: Instant) -> bool {
+        self.known.wait((account, from), now).is_some()
     }
 
     /// Counts an attempt to sign in as failed, before it is known whether it
@@ -260,17 +380,12 @@ impl Guard {
     /// that being refused does not tell which accounts exist.
     pub(crate) fn attempt(&self, from: IpAddr, address: &str) -> Result<Attempt, Duration> {
         let now = (self.clock)();
-        // As the store compares addresses.
-        let account = address.trim().to_lowercase();
-        // Signing in counts as a request once it has succeeded; an account
-        // that has made too many does not have its password checked.
+        let account = account_key(address);
         if let Some(wait) = self.per_account.wait(account.as_str(), now) {
             return Err(wait);
         }
         self.failed_by_address.take(from, now)?;
-        // Where its owner has signed in from, an account is held only to
-        // the address's own limit: failures elsewhere do not shut them out.
-        let counted = self.known.wait((&account, from), now).is_none();
+        let counted = !self.is_known(&account, from, now);
         if counted && let Err(wait) = self.failed_by_account.take(account.as_str(), now) {
             self.failed_by_address.give_back(from);
             return Err(wait);
@@ -292,6 +407,38 @@ impl Guard {
         let _ = self.known.take((&attempt.account, attempt.from), now);
         let _ = self.per_account.take(attempt.account.as_str(), now);
     }
+}
+
+/// One of the connections an address may have, for as long as this is kept.
+/// It goes with whatever serves the connection, so that however that ends,
+/// the place is free again.
+pub(crate) struct Place {
+    guard: Arc<Guard>,
+    from: IpAddr,
+}
+
+impl Place {
+    /// The address it is counted for.
+    pub(crate) fn from(&self) -> IpAddr {
+        self.from
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut held = self.guard.held();
+        if let Some(count) = held.get_mut(&self.from) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.from);
+            }
+        }
+    }
+}
+
+/// An account's address as the store compares them.
+fn account_key(address: &str) -> String {
+    address.trim().to_lowercase()
 }
 
 /// What an address is counted as: itself, or for IPv6 the /64 it is in,
@@ -339,6 +486,26 @@ mod tests {
         }
         assert!(counted.used.lock().unwrap().len() <= MAX_KEYS);
         assert!(counted.take("guessed at", now).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_place_is_free_again_when_its_task_is_dropped() {
+        let guard = Arc::new(Guard::new(&Limits {
+            connections_per_address: 1,
+            ..Limits::default()
+        }));
+        let from = IpAddr::from([192, 0, 2, 1]);
+        let place = guard.connect(from).unwrap();
+        assert!(guard.connect(from).is_none());
+        let task = tokio::spawn(async move {
+            let _place = place;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(guard.connect(from).is_some());
+        // Nothing is kept for an address that has no connection.
+        assert!(guard.held().is_empty());
     }
 
     #[test]

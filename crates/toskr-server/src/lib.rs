@@ -16,13 +16,13 @@ pub mod web;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -34,8 +34,8 @@ use crate::hub::{
     CaughtUp, ConnId, ContactChange, MembershipChange, Refusal, SignIn, Updates, WaveletName,
 };
 pub use crate::hub::{Hub, MailAgent};
-use crate::limits::Used;
-pub use crate::limits::{ACCOUNT_SHARE, Limits};
+pub use crate::limits::{ACCOUNT_SHARE, Limits, UPDATE_UNIT};
+use crate::limits::{Guard, Place, Used};
 use crate::protocol::{
     CatchUp, ClientMessage, ContactEntry, ErrorCode, Frame, FrameKind, HistoryItem,
     MAX_HISTORY_ENTRIES, MAX_MESSAGE_BYTES, MAX_PRESENCE_BYTES, PROTOCOL_VERSION, Participant,
@@ -146,13 +146,20 @@ async fn upgrade(
     State(hub): State<Hub>,
 ) -> Response {
     let from = hub.guard.address(peer, &headers);
+    let Some(place) = hub.guard.connect(from) else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many connections from this address",
+        )
+            .into_response();
+    };
     // A message up to twice the limit is read so that it can be refused
     // with an answer. A longer one is not read at all: the connection is
     // closed.
     upgrade
         .max_message_size(2 * MAX_MESSAGE_BYTES)
         .max_frame_size(2 * MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| connection(socket, hub, from))
+        .on_upgrade(move |socket| connection(socket, hub, place))
 }
 
 /// What to send back for a message, and whether to close the connection
@@ -178,50 +185,122 @@ impl Answer {
     }
 }
 
-/// One client connection, from upgrade to close.
-async fn connection(mut socket: WebSocket, hub: Hub, from: IpAddr) {
+/// How often a connection is asked whether it is still there. One that has
+/// said nothing since it was last asked is closed: a machine that went away
+/// without a word would otherwise count as connected for good.
+const PING_EVERY: Duration = Duration::from_secs(45);
+
+/// How long one message may take to send. A client that takes nothing has
+/// what is meant for it kept in memory meanwhile.
+const SEND_TIME: Duration = Duration::from_secs(120);
+
+/// One client connection, from upgrade to close. It has its `place` for as
+/// long as it lasts.
+async fn connection(mut socket: WebSocket, hub: Hub, place: Place) {
+    let guard = Arc::clone(&hub.guard);
+    let now = || (guard.clock)();
     let mut session = Session {
         conn: hub.new_connection(),
-        from,
-        requests: hub.guard.new_connection(),
+        from: place.from(),
+        requests: guard.new_connection(),
+        updates: guard.new_connection(),
         hub,
         greeted: false,
         user: None,
     };
     let (updates, mut outgoing) = mpsc::unbounded_channel::<Arc<Frame>>();
+    // When the connection is closed if it is not signed in.
+    let mut sign_in_by = now() + guard.sign_in_time;
+    // An update that came too soon, and when to take it. While there is one
+    // nothing is read, so what the client sends meanwhile stays with the
+    // network, which holds only so much, and then with the client.
+    let mut held: Option<(Message, Instant)> = None;
+    let mut ping_at = now() + PING_EVERY;
+    let mut pinged = false;
 
     'connection: loop {
-        tokio::select! {
-            incoming = socket.recv() => {
+        let signed_in = session.user.is_some();
+        let take_at = held.as_ref().map_or(ping_at, |(_, at)| *at);
+        let message = tokio::select! {
+            incoming = socket.recv(), if held.is_none() => {
                 let Some(Ok(message)) = incoming else { break };
-                let answer = match message {
-                    Message::Text(text) => session.text(text.as_str(), &updates).await,
-                    Message::Binary(bytes) => session.binary(&bytes).await,
-                    Message::Close(_) => break,
-                    Message::Ping(_) | Message::Pong(_) => continue,
-                };
-                // Replies go out before any update that arrives meanwhile, so
-                // what brings a client level always reaches it ahead of the
-                // updates that follow.
-                for reply in answer.replies {
-                    if socket.send(reply).await.is_err() {
-                        break 'connection;
+                pinged = false;
+                if let Message::Binary(bytes) = &message {
+                    let at = session.take_at(bytes);
+                    if at > now() {
+                        held = Some((message, at));
+                        continue;
                     }
                 }
-                if answer.close {
-                    break;
-                }
+                message
+            }
+            () = guard.until(take_at), if held.is_some() => {
+                let Some((message, _)) = held.take() else { continue };
+                // It could not be heard from while it was held up.
+                pinged = false;
+                message
             }
             Some(frame) = outgoing.recv() => {
                 if let Some(bytes) = frame.encode()
-                    && socket.send(Message::Binary(bytes.into())).await.is_err()
+                    && !send(&mut socket, Message::Binary(bytes.into()), &guard, None).await
                 {
                     break;
                 }
+                continue;
             }
+            () = guard.until(sign_in_by), if !signed_in => break,
+            () = guard.until(ping_at) => {
+                if pinged && held.is_none() {
+                    break;
+                }
+                pinged = true;
+                ping_at = now() + PING_EVERY;
+                if !send(&mut socket, Message::Ping(Vec::new().into()), &guard, None).await {
+                    break;
+                }
+                continue;
+            }
+        };
+        let answer = match message {
+            Message::Text(text) => session.text(text.as_str(), &updates).await,
+            Message::Binary(bytes) => session.binary(&bytes).await,
+            Message::Close(_) => break,
+            Message::Ping(_) | Message::Pong(_) => continue,
+        };
+        if signed_in && session.user.is_none() {
+            sign_in_by = now() + guard.sign_in_time;
+        }
+        // One that is not signed in is not waited for beyond its time.
+        let by = session.user.is_none().then_some(sign_in_by);
+        // Replies go out before any update that arrives meanwhile, so
+        // what brings a client level always reaches it ahead of the
+        // updates that follow.
+        for reply in answer.replies {
+            if !send(&mut socket, reply, &guard, by).await {
+                break 'connection;
+            }
+        }
+        if answer.close {
+            break;
         }
     }
     session.hub.close(session.conn);
+}
+
+/// Sends a message. Returns false if the connection has gone, or if it does
+/// not take the message by the moment given or in [`SEND_TIME`].
+async fn send(
+    socket: &mut WebSocket,
+    message: Message,
+    guard: &Guard,
+    by: Option<Instant>,
+) -> bool {
+    let by = by.unwrap_or_else(|| (guard.clock)() + SEND_TIME);
+    tokio::select! {
+        biased;
+        sent = socket.send(message) => sent.is_ok(),
+        () = guard.until(by) => false,
+    }
 }
 
 /// What the server knows about one connection.
@@ -232,6 +311,8 @@ struct Session {
     from: IpAddr,
     /// What the connection has used of the requests it may make.
     requests: Used,
+    /// What it has used of the updates and presences it may send.
+    updates: Used,
     /// Whether the client has said hello with a version the server speaks.
     greeted: bool,
     /// The signed-in address, once `authenticate` has succeeded.
@@ -910,7 +991,22 @@ impl Session {
     }
 
     /// Handles a binary frame, which from a client can only be an update.
-    async fn binary(&self, bytes: &[u8]) -> Answer {
+    /// Counts a frame if it is an update this server would take, and says
+    /// when to take it. Anything else can be taken at once.
+    fn take_at(&mut self, bytes: &[u8]) -> Instant {
+        let guard = &self.hub.guard;
+        match (&self.user, bytes.first()) {
+            (Some(user), Some(kind))
+                if FrameKind::from_number(*kind) == FrameKind::Update
+                    && bytes.len() <= MAX_MESSAGE_BYTES =>
+            {
+                guard.update(&mut self.updates, user, bytes.len())
+            }
+            _ => (guard.clock)(),
+        }
+    }
+
+    async fn binary(&mut self, bytes: &[u8]) -> Answer {
         let Some(frame) = Frame::decode(bytes) else {
             let about = About::request(0);
             if !self.greeted {
@@ -931,6 +1027,14 @@ impl Session {
         if frame.kind == FrameKind::Presence {
             if frame.payload.len() > MAX_PRESENCE_BYTES {
                 return Answer::one(about.refuse(ErrorCode::TooLarge, "the presence is too long"));
+            }
+            // One too many is dropped: where someone is now is soon out of
+            // date, and what they say next takes its place.
+            if !self.hub.guard.presence(&mut self.updates, &user) {
+                return Answer {
+                    replies: Vec::new(),
+                    close: false,
+                };
             }
             let name = WaveletName {
                 wave: frame.wave.clone(),

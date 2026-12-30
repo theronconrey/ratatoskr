@@ -349,6 +349,11 @@ impl Hub {
         address: String,
         password: String,
     ) -> SignIn {
+        if let Some(wait) = self.guard.no_attempt(from, &address) {
+            return SignIn::Limited(wait);
+        }
+        // Counted only when its turn comes, so that many people signing in
+        // at once are not taken for as many failures.
         let _turn = self.guard.turn().await;
         let attempt = match self.guard.attempt(from, &address) {
             Ok(attempt) => attempt,

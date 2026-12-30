@@ -71,6 +71,12 @@ impl TestServer {
     /// until the test moves it on. It takes this machine for its reverse
     /// proxy, so that a client can say which address it is from.
     async fn start_limited(limits: Limits) -> (Self, TestClock) {
+        let (guard, clock) = Self::limited(limits);
+        (Self::start_inner(false, guard).await, clock)
+    }
+
+    /// The guard of such a server, and its clock.
+    fn limited(limits: Limits) -> (Guard, TestClock) {
         let clock = TestClock::default();
         let mut guard = Guard::new(&Limits {
             trusted_proxy: Some([127, 0, 0, 1].into()),
@@ -78,7 +84,7 @@ impl TestServer {
         });
         let (start, moved) = (Instant::now(), Arc::clone(&clock.0));
         guard.clock = Box::new(move || start + *moved.lock().unwrap());
-        (Self::start_inner(false, guard).await, clock)
+        (guard, clock)
     }
 
     /// A server that also sends notification mail, with no waiting for a
@@ -250,6 +256,14 @@ impl Client {
 
     /// Connects as a reverse proxy would on behalf of a client at `from`.
     async fn connect_raw_from(server: &TestServer, from: Option<&str>) -> Self {
+        match Self::try_connect(server, from).await {
+            Ok(client) => client,
+            Err(status) => panic!("the connection was refused with {status}"),
+        }
+    }
+
+    /// Connects, or says which HTTP status that was refused with.
+    async fn try_connect(server: &TestServer, from: Option<&str>) -> Result<Self, u16> {
         let mut request = format!("ws://{}/ws", server.address)
             .into_client_request()
             .unwrap();
@@ -258,12 +272,18 @@ impl Client {
                 .headers_mut()
                 .insert("x-forwarded-for", from.parse().unwrap());
         }
-        let (socket, _) = connect_async(request).await.unwrap();
-        Self {
+        let socket = match connect_async(request).await {
+            Ok((socket, _)) => socket,
+            Err(tokio_tungstenite::tungstenite::Error::Http(refusal)) => {
+                return Err(refusal.status().as_u16());
+            }
+            Err(other) => panic!("could not connect: {other}"),
+        };
+        Ok(Self {
             socket,
             last_id: 0,
             keep_presence: false,
-        }
+        })
     }
 
     /// Connects and says hello.
@@ -636,6 +656,16 @@ impl Client {
             }
             other => panic!("expected an unread count, got {other:?}"),
         }
+    }
+
+    /// Waits for the server to ask whether the client is still there. The
+    /// next thing the client does sends the answer.
+    async fn expect_ping(&mut self) {
+        let next = tokio::time::timeout(PATIENCE, self.socket.next()).await;
+        assert!(
+            matches!(next, Ok(Some(Ok(WsMessage::Ping(_))))),
+            "expected a ping, got {next:?}"
+        );
     }
 
     /// Waits for the server to close the connection.
@@ -4210,4 +4240,320 @@ async fn password_check_does_not_hold_up_waves() {
         matches!(&answer, ServerMessage::Authenticated { address, .. } if address == EVE),
         "{answer:?}"
     );
+}
+
+#[tokio::test]
+async fn sign_in_attempts_are_limited_before_they_wait_their_turn() {
+    // One password is checked at a time, and each check waits to be let go.
+    let (mut guard, _clock) = TestServer::limited(Limits {
+        sign_ins_per_address: 3,
+        ..Limits::default()
+    });
+    let (begun, mut has_begun) = tokio::sync::mpsc::unbounded_channel();
+    let (let_go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    guard.checks = tokio::sync::Semaphore::new(1);
+    guard.checker = Arc::new(move |_, _| {
+        begun.send(()).unwrap();
+        let _ = wait.lock().unwrap().recv_timeout(3 * PATIENCE);
+        false
+    });
+    let server = TestServer::start_inner(false, guard).await;
+    let ask = |from: &'static str, account: &'static str| {
+        let server = &server;
+        async move {
+            let mut client = Client::connect_raw_from(server, Some(from))
+                .await
+                .greeted()
+                .await;
+            let id = client.next_id();
+            client
+                .send(&ClientMessage::Authenticate {
+                    id,
+                    address: account.to_owned(),
+                    password: "a guess".to_owned(),
+                })
+                .await;
+            client
+        }
+    };
+    let code = |answer: ServerMessage| match answer {
+        ServerMessage::Error { code, .. } => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    // An address uses up its attempts, on no account, which needs no check.
+    for _ in 0..3 {
+        let mut client = ask("198.51.100.1", "nobody@example.org").await;
+        assert_eq!(code(client.next_control().await), ErrorCode::BadCredentials);
+    }
+    // Someone else's password is being checked, and that takes its time.
+    let mut slow = ask("198.51.100.2", EVE).await;
+    has_begun.recv().await.unwrap();
+    // One more from the first address is refused without waiting for it.
+    let mut client = ask("198.51.100.1", ADA).await;
+    assert_eq!(code(client.next_control().await), ErrorCode::RateLimited);
+
+    // Six made at once from another address are all under the limit when
+    // they are made, and have to wait. No more than three are checked.
+    let mut waiting = Vec::new();
+    for _ in 0..6 {
+        waiting.push(ask("198.51.100.3", ADA).await);
+    }
+    for client in &mut waiting {
+        let early = tokio::time::timeout(Duration::from_millis(20), client.socket.next()).await;
+        assert!(early.is_err(), "{early:?}");
+    }
+    for _ in 0..7 {
+        let_go.send(()).unwrap();
+    }
+    assert_eq!(code(slow.next_control().await), ErrorCode::BadCredentials);
+    let mut wrong = 0;
+    for client in &mut waiting {
+        match code(client.next_control().await) {
+            ErrorCode::BadCredentials => wrong += 1,
+            other => assert_eq!(other, ErrorCode::RateLimited),
+        }
+    }
+    assert_eq!(wrong, 3);
+    for _ in 0..3 {
+        has_begun.try_recv().unwrap();
+    }
+    assert!(has_begun.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn updates_are_limited() {
+    const LIMIT: u32 = 6;
+    let (server, clock) = TestServer::start_limited(Limits {
+        updates_per_minute: LIMIT,
+        ..Limits::default()
+    })
+    .await;
+    let wave = server.wave.clone();
+    let store = server.store();
+    let logged = || store.head(&wave, ROOT_WAVELET).unwrap().seq;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let mut adas = ada.open(&wave).await;
+    let mut bobs = bob.open(&wave).await;
+
+    // Within the rate, each is taken as it comes.
+    let start = logged();
+    for n in 0..LIMIT {
+        adas.add_blip(&format!("Within {n}")).unwrap();
+        assert!(ada.submit(&wave, &mut adas).await.is_some());
+    }
+    assert_eq!(logged(), start + u64::from(LIMIT));
+
+    // Ten more, sent without waiting, do not grow the wave, however long
+    // the client goes on.
+    for n in 0..10 {
+        adas.add_blip(&format!("Over {n}")).unwrap();
+        let update = adas.take_update().unwrap().unwrap();
+        ada.send_update(&wave, update).await;
+    }
+    ada.expect_silence().await;
+    assert_eq!(logged(), start + u64::from(LIMIT));
+    // Meanwhile she is still sent what others write.
+    let bobs_blip = bobs.add_blip("From Bob").unwrap();
+    bob.send_update(&wave, bobs.take_update().unwrap().unwrap())
+        .await;
+    match ada.next().await {
+        Incoming::Frame(frame) if frame.kind == FrameKind::Update => {
+            adas.import(&frame.payload).unwrap();
+        }
+        other => panic!("expected Bob's change, got {other:?}"),
+    }
+    assert_eq!(adas.blip(bobs_blip).unwrap().text, "From Bob");
+
+    // They are taken one at a time as there is room, and none is lost.
+    let before = logged();
+    for taken in 1..=10 {
+        clock.advance(Duration::from_secs(9));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(logged(), before + taken - 1);
+        clock.advance(Duration::from_secs(1));
+        let answer = ada.next_answer().await;
+        assert!(
+            matches!(answer, ServerMessage::Submitted { logged: true, .. }),
+            "{answer:?}"
+        );
+        assert_eq!(logged(), before + taken);
+    }
+    server.assert_log_matches(&adas);
+
+    // A long update counts for as many as its length is worth: after one,
+    // the next has to wait for them all.
+    clock.advance(Duration::from_secs(60));
+    adas.add_blip(&"long ".repeat(8 * 4096 / 5)).unwrap();
+    ada.submit(&wave, &mut adas).await.unwrap();
+    let before = logged();
+    adas.add_blip("Next").unwrap();
+    ada.send_update(&wave, adas.take_update().unwrap().unwrap())
+        .await;
+    clock.advance(Duration::from_secs(20));
+    ada.expect_silence().await;
+    assert_eq!(logged(), before);
+    clock.advance(Duration::from_secs(30));
+    ada.next_answer().await;
+    assert_eq!(logged(), before + 1);
+
+    // Presence counts too. One that comes too soon is dropped, and one
+    // that comes later is passed on.
+    let mut watcher = Client::signed_in(&server, BOB).await;
+    watcher.open(&wave).await;
+    watcher.keep_presence = true;
+    clock.advance(Duration::from_secs(80));
+    let presence = |n: u32| Frame {
+        kind: FrameKind::Presence,
+        id: 0,
+        wave: wave.clone(),
+        wavelet: ROOT_WAVELET.to_owned(),
+        header: Vec::new(),
+        payload: n.to_string().into_bytes(),
+    };
+    let mut sender = Client::signed_in(&server, ADA).await;
+    sender.open(&wave).await;
+    for n in 0..LIMIT + 3 {
+        sender.send_frame(&presence(n)).await;
+    }
+    for n in 0..LIMIT {
+        match watcher.next().await {
+            Incoming::Frame(frame) => assert_eq!(frame.payload, n.to_string().into_bytes()),
+            other => panic!("expected presence, got {other:?}"),
+        }
+    }
+    watcher.expect_silence().await;
+    clock.advance(Duration::from_secs(10));
+    sender.send_frame(&presence(100)).await;
+    match watcher.next().await {
+        Incoming::Frame(frame) => assert_eq!(frame.payload, b"100"),
+        other => panic!("expected presence, got {other:?}"),
+    }
+
+    // More connections do not make for more without end. Eve may not write
+    // here, but what she sends is work all the same.
+    let mut taken = 0;
+    for _ in 0..ACCOUNT_SHARE + 2 {
+        let mut client = Client::signed_in(&server, EVE).await;
+        for _ in 0..LIMIT {
+            client.send_update(&wave, b"anything".to_vec()).await;
+        }
+        while let Ok(Some(Ok(answer))) =
+            tokio::time::timeout(Duration::from_millis(300), client.socket.next()).await
+        {
+            assert!(matches!(answer, WsMessage::Text(_)), "{answer:?}");
+            taken += 1;
+        }
+    }
+    assert_eq!(taken, ACCOUNT_SHARE * LIMIT);
+}
+
+#[tokio::test]
+async fn connections_are_limited() {
+    const OFFICE: Option<&str> = Some("192.0.2.1");
+    let (server, clock) = TestServer::start_limited(Limits {
+        connections_per_address: 2,
+        ..Limits::default()
+    })
+    .await;
+    /// Waits until the address has a place again, and takes it.
+    async fn freed(server: &TestServer) -> Client {
+        for _ in 0..200 {
+            match Client::try_connect(server, OFFICE).await {
+                Ok(client) => return client,
+                Err(status) => assert_eq!(status, 429),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the connection that ended still counts");
+    }
+    let refused = async || Client::try_connect(&server, OFFICE).await.err() == Some(429);
+
+    let first = Client::connect_raw_from(&server, OFFICE).await;
+    let mut kept = Client::connect_raw_from(&server, OFFICE)
+        .await
+        .greeted()
+        .await;
+    kept.authenticate(ADA, PASSWORD).await;
+    assert!(refused().await);
+    // Being refused takes no place, and another address has its own.
+    assert!(refused().await);
+    Client::connect_raw_from(&server, Some("192.0.2.2")).await;
+
+    // However a connection ends, its place is free again. The client
+    // closes it:
+    let mut first = first;
+    first.socket.close(None).await.unwrap();
+    let second = freed(&server).await;
+    assert!(refused().await);
+    // the client is cut off:
+    drop(second);
+    let mut third = freed(&server).await;
+    assert!(refused().await);
+    // the server closes it, for not saying hello first:
+    let id = third.next_id();
+    third.send(&ClientMessage::Waves { id }).await;
+    let fourth = freed(&server).await;
+    assert!(refused().await);
+    // it is not signed in in time:
+    clock.advance(Limits::default().sign_in_time);
+    let mut fifth = freed(&server).await.greeted().await;
+    fifth.authenticate(ADA, PASSWORD).await;
+    drop(fourth);
+    assert!(refused().await);
+    // or its machine is gone without a word: nothing answers when the
+    // server asks. The one that does answer is kept.
+    for _ in 0..2 {
+        clock.advance(crate::PING_EVERY);
+        kept.expect_ping().await;
+        kept.waves().await;
+    }
+    let _sixth = freed(&server).await;
+    assert!(refused().await);
+    kept.waves().await;
+}
+
+#[tokio::test]
+async fn unsigned_connections_are_closed() {
+    let second = Duration::from_secs(1);
+    let (server, clock) = TestServer::start_limited(Limits {
+        sign_in_time: 20 * second,
+        ..Limits::default()
+    })
+    .await;
+    let mut signed_in = Client::signed_in(&server, ADA).await;
+    let mut silent = Client::connect_raw(&server).await;
+    let mut busy = Client::connect(&server).await;
+    clock.advance(19 * second);
+    // Asking for things, or failing to sign in, does not win more time.
+    let answer = busy.authenticate(BOB, "a guess").await;
+    assert!(
+        matches!(
+            answer,
+            ServerMessage::Error {
+                code: ErrorCode::BadCredentials,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    silent.expect_silence().await;
+    busy.expect_silence().await;
+    clock.advance(second);
+    silent.expect_closed().await;
+    busy.expect_closed().await;
+
+    // One that has signed in stays.
+    signed_in.waves().await;
+    clock.advance(20 * second);
+    signed_in.waves().await;
+    // If it then fails to, it has the same time again, and no more.
+    signed_in.authenticate(ADA, "a guess").await;
+    clock.advance(19 * second);
+    signed_in.expect_ping().await;
+    signed_in.expect_silence().await;
+    clock.advance(second);
+    signed_in.expect_closed().await;
 }

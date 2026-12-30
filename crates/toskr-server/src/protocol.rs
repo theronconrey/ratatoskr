@@ -230,7 +230,24 @@
 //! message other than `authenticate` and `close`, on a connection and over
 //! all of an account's connections. A refused `authenticate`, like a failed
 //! one, leaves the connection signed out. Whoever runs the server sets how
-//! many.
+//! many, here and below.
+//!
+//! Updates are limited too, on a connection and over all of an account's,
+//! but are not refused. One that comes too soon is taken when its time
+//! comes, and until then nothing more is read from the connection, which
+//! goes on being sent others' changes. A client that waits for `submitted`
+//! before it sends what has changed since then sends fewer and larger
+//! updates, and loses nothing. A long update counts as several, one for
+//! every 4096 bytes. Presence is counted with the updates, and one that
+//! comes too soon is dropped without an answer: the next says where the
+//! user is by then.
+//!
+//! A connection over the number one address may have is refused with HTTP
+//! status 429 in place of the upgrade. One that is not signed in is closed
+//! after a time, counted from when it was made or was last signed in. The
+//! server sends a WebSocket ping now and then, and closes a connection that
+//! has sent nothing, a pong included, by the time of the next, or that does
+//! not take what it is sent.
 
 use std::collections::BTreeMap;
 
@@ -698,7 +715,7 @@ impl FrameKind {
         }
     }
 
-    fn from_number(number: u8) -> Self {
+    pub(crate) fn from_number(number: u8) -> Self {
         match number {
             1 => Self::Snapshot,
             2 => Self::Update,
