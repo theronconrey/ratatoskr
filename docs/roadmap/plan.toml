@@ -16,7 +16,7 @@
 
 [meta]
 version = 1
-updated = "2026-12-30"  # paths name what checks read; owner checks marked; R.GATE added
+updated = "2026-12-30"  # G1.10 moved ahead of the email-participant goals
 context = "docs/foundations.md"
 
 # ============================================================== milestones
@@ -1128,7 +1128,7 @@ milestone = "M1"
 title = "Runs on Fedora 45"
 outcome = "On Fedora Server 45, one setup command with a domain argument writes the configuration, and the server runs from a container under a Podman Quadlet unit with its data in one directory."
 review = "none"
-depends = ["G1.5", "G1.9d"]
+depends = ["G1.5"]
 paths = ["crates", "Cargo.toml", "Cargo.lock", "deploy"]
 
   [[goal.check]]
