@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -539,15 +540,27 @@ class RunTests(GateTest):
         self.assertFalse(result["pass"])
 
     def test_what_a_check_leaves_running_is_stopped_and_not_waited_for(self):
-        marker = "gate-test-left-running-" + str(os.getpid())
-        repo = self.slow(f"(exec -a {marker} sleep 300) & setsid sleep 20 & echo started")
+        repo = self.repo(BASIC_PLAN)
+        # Outside the repository, so that writing it does not change the tree.
+        pidfile = repo.root.parent / f"gate-test-left-running-{os.getpid()}.pid"
+        self.addCleanup(lambda: pidfile.unlink(missing_ok=True))
+        run = f"sleep 300 & echo $! > {pidfile}; setsid sleep 20 & echo started"
+        repo.write("docs/roadmap/plan.toml", plan_with('run = "grep -q ok file.txt"', f'run = "{run}"'))
+        repo.commit("plan: a check that leaves things running")
         started = time.monotonic()
         self.assertEqual(repo.gate("check", "G0.1").returncode, 0)
         # Not the 20 seconds of the process that left the group.
         self.assertLess(time.monotonic() - started, 12)
-        time.sleep(0.3)
-        found = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True)
-        self.assertEqual(found.stdout.strip(), "", "a process of the check's group is still running")
+        left = int(pidfile.read_text())
+        for _ in range(20):
+            try:
+                os.kill(left, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(left, signal.SIGKILL)
+            self.fail("a process of the check's group is still running")
 
     def test_output_is_kept_only_at_its_end_and_hashed_whole(self):
         repo = self.slow("head -c 3000000 /dev/zero | tr '\\\\0' 'x'; echo; echo the end")
