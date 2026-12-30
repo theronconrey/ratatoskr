@@ -35,7 +35,8 @@ milestone `MR` (release readiness) closes:
   add AGPL or other copyleft dependencies.
 - Nothing is published or released.
 
-The deferred work is goals `R.1` to `R.4` in `docs/roadmap/plan.toml`.
+The deferred work is goals `R.1` to `R.4` in `docs/roadmap/plan.toml`. The same
+milestone holds `R.5` (limits on work and mail) and its exit gate `R.GATE`.
 
 ## Owner decisions
 

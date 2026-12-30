@@ -171,7 +171,8 @@ On 2026-12-17 the owner chose speed over ceremony until the first release:
 independent reviews and the owner's sign-off on the licence and the editing
 engine are deferred. Goals carry `review = "none"`, the two decisions are
 `provisional`, and the deferred work is collected in milestone `MR` (goals
-`R.1` to `R.4`), which must close before anything is released. Command checks
+`R.1` to `R.4`, with `R.5` for limits and the exit gate `R.GATE`), which must
+close before anything is released. Command checks
 and manual checks are not relaxed.
 
 To end the override, remove `review = "none"` from goals not yet closed.
