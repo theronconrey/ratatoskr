@@ -97,6 +97,9 @@ jobs:
       - name: Plan lint
         run: python3 scripts/gate.py lint
 
+      - name: Receipts were never edited or removed
+        run: python3 scripts/gate.py audit
+
       - name: Gate self-tests
         run: python3 -m unittest discover -s scripts -p 'test_gate.py'
 

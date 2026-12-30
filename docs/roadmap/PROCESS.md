@@ -37,10 +37,12 @@ Regressions are caught by re-running checks at the milestone gate.
 
 - **Owner**: approves plan changes, makes the decisions recorded under
   `decisions/`, and attests the manual checks only a person can do.
-- **Implementer**: whoever writes the change for a goal.
+- **Implementer**: whoever writes the change for a goal. They say so with
+  `gate.py start` before the work begins.
 - **Reviewer**: a different person or agent with fresh context, given the diff
   and the goal, not the implementer's explanation. The gate rejects a reviewer
-  whose name matches anyone who ran that goal's checks. Names are compared
+  whose name matches anyone who started that goal's work or ran its checks,
+  and takes no review of a goal nobody has started. Names are compared
   ignoring case and spacing.
 
 Identify yourself with `--by` or the `GATE_ACTOR` environment variable, for
@@ -50,8 +52,10 @@ example `GATE_ACTOR=claude:implementer`.
 
 1. **Pick.** `python3 scripts/gate.py next` names the next goal.
    `python3 scripts/gate.py show <goal>` prints its outcome, checks and
-   history. Note the current commit as the review base:
-   `BASE=$(git rev-parse HEAD)`.
+   history. Say that the work is yours, which also records where it began:
+   `GATE_ACTOR=<you> python3 scripts/gate.py start <goal>`. Note the current
+   commit as the review base: `BASE=$(git rev-parse HEAD)`. A review's base
+   may be that commit or an earlier one, not a later one.
 2. **Read the checks first.** They are the spec. If a check names a test that
    does not exist, write that test first and watch it fail.
 3. **Implement.** Commit in small steps, each subject starting with the goal
@@ -59,10 +63,14 @@ example `GATE_ACTOR=claude:implementer`.
 4. **Check.** With everything committed:
    `GATE_ACTOR=<you> python3 scripts/gate.py check <goal>`. Each run appends a
    receipt with the commit, exit codes, the last lines of output and a hash of
-   the full output. Failed runs stay in the log.
+   the full output. Failed runs stay in the log. A run vouches for the commit
+   it began at: if a commit is made or a file changes while the checks run,
+   the run is recorded and does not count.
 5. **Attest manual checks**, or ask the owner to:
    `python3 scripts/gate.py attest <goal> <check> --evidence "what was seen"`.
-   Evidence says what was observed, with a time, a URL or a log line.
+   Evidence says what was observed, with a time, a URL or a log line. A
+   manual check that says `by = "owner"` is attested only under that name
+   (`--by owner` or `--by owner:<who>`), by them or at their word.
 6. **Review.** Give a fresh reviewer the goal id and `git diff $BASE..HEAD`.
    The reviewer writes findings to a JSON file and records them:
 
@@ -72,12 +80,23 @@ example `GATE_ACTOR=claude:implementer`.
    ```
 
    Fix, re-run step 4, and repeat until the verdict is `approve`. Every round
-   is its own receipt.
+   is its own receipt. An approval answers for every finding any earlier
+   round raised: it lists each again with how it ended, and none as less
+   severe than it was first recorded. A closed goal takes no more reviews;
+   what is found later needs a goal of its own.
 7. **Close.** `python3 scripts/gate.py close <goal>`, then commit the
    receipts: `git add docs/roadmap/receipts && git commit -m "G1.3: receipts"`.
 
 Files under `docs/roadmap/receipts/` do not count as uncommitted changes, so
 recording a receipt never invalidates it.
+
+Every receipt carries a digest of what the plan asked of the goal when it was
+recorded: its paths, its checks and whether it needs a review. Change any of
+those and the receipts from before stop counting, so the checks are run, the
+manual checks attested and the work reviewed again. `gate.py audit` fails if
+any receipt was ever edited or removed, anywhere in the history; the hosted
+run does this on every push. A `close` line with no passing run before it,
+or no approval where one is needed, closes nothing.
 
 ## Findings
 
@@ -115,8 +134,11 @@ python3 scripts/gate.py check --milestone M1      # regression sweep
 python3 scripts/gate.py verify --milestone M1 --exclude G1.GATE
 ```
 
-`verify` fails if a goal is not closed, or if a closed goal's latest check run
-failed.
+`verify` fails if a goal is not closed, or if a closed goal has no clean,
+passing run of its checks, as the plan has them now, that still counts at the
+commit being verified. So the sweep comes first, at that commit, with nothing
+uncommitted. `verify` of a milestone with no goals fails, and a milestone
+cannot be marked `done` in the plan while one of its goals is open.
 
 ## Rolling the plan
 
@@ -129,7 +151,12 @@ Only the active milestone is fully specified. Later milestones hold drafts.
   current goal.
 - Changing a check is a plan change: its own commit, the reason in the
   message, owner approval. Never weaken a check to make code pass.
-- To drop a goal, set `dropped = "<reason>"`. Its receipts stay.
+- To drop a goal, set `dropped = "<reason>"`. Its receipts stay. A dropped
+  goal asks for nothing, so goals that depend on it are not held up by it.
+- A goal's `paths` name every file its checks read, so that a change to any
+  of them makes its receipts stale. A path may be named before it exists.
+- The plan takes only the keys the tool knows. A misspelt one is refused, not
+  ignored.
 
 ## Decisions
 
@@ -159,9 +186,10 @@ hosted workflow in `.github/workflows/ci.yml` can record them instead:
   commit's subject (`G1.1: ...`), runs `gate.py check` for that goal as actor
   `ci:github-actions`, and offers the goal's receipt file as an artifact named
   `receipts-<goal>`. Subjects ending in `: receipts` are skipped.
-- Whoever closes the goal downloads that file over
-  `docs/roadmap/receipts/<goal>.jsonl`
-  (`gh run download <run> -n receipts-<goal> -D docs/roadmap/receipts`),
+- Whoever closes the goal downloads that file to somewhere else and adds its
+  receipts to the goal's own, which keeps any recorded here since
+  (`gh run download <run> -n receipts-<goal> -D /tmp/from-ci` then
+  `gate.py import-receipts /tmp/from-ci/<goal>.jsonl`),
   runs `gate.py close`, and commits the receipts. The receipt is tied to the
   commit the job ran at, so it goes stale like any other.
 - When `Cargo.lock` is out of date, the `lockfile` job writes it, offers it as
@@ -186,25 +214,37 @@ the one for the last commit of that goal.
 python3 scripts/gate.py status [-v] [--milestone M0]
 python3 scripts/gate.py next
 python3 scripts/gate.py show <goal>
+python3 scripts/gate.py start <goal> [--by NAME]
 python3 scripts/gate.py check <goal> | --milestone M0   [--by NAME] [--allow-dirty]
 python3 scripts/gate.py attest <goal> <check> --evidence TEXT [--by NAME]
 python3 scripts/gate.py review <goal> --base SHA --verdict approve|changes [--findings FILE] [--method TEXT] [--by NAME]
 python3 scripts/gate.py close <goal> [--by NAME]
 python3 scripts/gate.py verify [--milestone M0] [--exclude GOAL]
 python3 scripts/gate.py lint [--no-drafts-in M1]
+python3 scripts/gate.py audit
+python3 scripts/gate.py import-receipts <file>...
 ```
 
 `--allow-dirty` is for quick iteration; a run recorded that way never counts.
 The plan is validated before every command. Exit codes: 0 success, 1 a check
-or verification failed, 2 the request was refused.
+or verification failed, 2 the request was refused, 130 interrupted (a run
+that was interrupted is recorded as failed). Checks are run without the
+caller's `BASH_ENV` and `ENV`.
 
 The tool uses only the Python standard library (3.11 or later). Its tests:
 `python3 -m unittest discover -s scripts -p 'test_gate.py'`.
 
 ## Known limits
 
-- `review --base` may be any ancestor of HEAD. An older base only widens the
-  diff under review; the resolved base is stored in the receipt.
-- There is no mutation test of the gate's own rules yet. It is in the backlog.
+- `review --base` may be any commit up to where the work was started. An
+  older base only widens the diff under review; the resolved base is stored
+  in the receipt.
+- The mutation test of the gate's own rules is run by hand, not by a check.
 - Actor names are self-declared. The independence rule stops an honest
-  mistake, not someone set on reviewing their own work under another name.
+  mistake, not someone set on reviewing their own work under another name;
+  the same holds for who attests an owner's check.
+- A process that a check starts in a session of its own cannot be stopped by
+  the gate. It is not waited for.
+- Goals closed before 2026-12-30 have receipts without a digest of their
+  definition; for those, only a changed command is noticed, as before.
+- A finding's `ref` is not looked up.
