@@ -462,8 +462,48 @@ check(
     ),
     "the server has everything that is on the screen",
   );
+
+  // The same when somebody else's change arrives before the push: after
+  // reopening, the replica writes under a new id, and what was written
+  // under the old one is still to be sent. And when the line drops a
+  // second time before anything could be sent.
+  const wired = (conn, get) => {
+    conn.onUpdate = (update) => get().receive(update);
+  };
+  let other = seen;
+  wired(elsewhere, () => other);
+  connection.close();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  session.conversation.addBlip("written down, then others wrote");
+  await session.push().catch(() => {});
+  connection = await signIn();
+  wired(connection, () => session);
+  session = await Session.open(connection, lossy, ROOT, make, ADA, session.conversation);
+  // The line drops again before the push.
+  connection.close();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  other.conversation.addBlip("from elsewhere, meanwhile");
+  check((await other.push()).logged === true, "someone else writes meanwhile");
+  connection = await signIn();
+  wired(connection, () => session);
+  session = await Session.open(connection, lossy, ROOT, make, ADA, session.conversation);
+  other.conversation.addBlip("from elsewhere, again");
+  check((await other.push()).logged === true, "and again");
+  await until(
+    () => session.conversation.blipsIn(null).some((blip) => blip.text === "from elsewhere, again"),
+    "the other's change arrives before the push",
+  );
+  const late = await session.push();
+  check(late !== null && late.logged === true, "what was written while down is still sent after others' changes arrive");
+  const third = await signIn();
+  const fresh = await Session.open(third, lossy, ROOT, make, ADA);
+  check(
+    fresh.conversation.blipsIn(null).some((blip) => blip.text === "written down, then others wrote"),
+    "and the server has it",
+  );
   connection.close();
   elsewhere.close();
+  third.close();
 }
 
 process.stdout.write(

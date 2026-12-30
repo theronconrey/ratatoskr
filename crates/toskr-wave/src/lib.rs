@@ -1536,14 +1536,28 @@ impl<'s> Wavelet<'s> {
     /// Opens a wavelet from its newest snapshot and the changes logged after
     /// it.
     pub fn open(store: &'s Store, wave: &str, id: &str) -> Result<Self> {
+        let Some(snapshot) = store.latest_snapshot(wave, id)? else {
+            return Self::replay(store, wave, id);
+        };
         let mut document = Document::new();
-        let mut seq = 0;
-        if let Some(snapshot) = store.latest_snapshot(wave, id)? {
-            document.import(&snapshot.bytes)?;
-            seq = snapshot.seq;
+        let from_snapshot = document
+            .import(&snapshot.bytes)
+            .and_then(|_| Self::import_changes(store, wave, id, &mut document, snapshot.seq));
+        match from_snapshot {
+            Ok(seq) => Ok(Self::from_parts(store, wave, id, document, seq)),
+            Err(_) => {
+                // A snapshot only saves time. The log is what the wavelet
+                // is, so when the snapshot will not load, or what was
+                // logged after it does not fit it, the log is replayed and
+                // the snapshot replaced by one of what the log gives.
+                let rebuilt = Self::replay(store, wave, id)?;
+                let _ = rebuilt
+                    .document
+                    .export_snapshot()
+                    .and_then(|bytes| Ok(store.save_snapshot(wave, id, rebuilt.seq, &bytes)?));
+                Ok(rebuilt)
+            }
         }
-        let seq = Self::import_changes(store, wave, id, &mut document, seq)?;
-        Ok(Self::from_parts(store, wave, id, document, seq))
     }
 
     /// Rebuilds a wavelet from its whole change log, ignoring snapshots.
@@ -3225,6 +3239,51 @@ mod tests {
         opened.edit_blip(blip, ADA, 0, 0, "Start: ").unwrap();
         let again = Wavelet::open(&store, &wave_id, ROOT_WAVELET).unwrap();
         assert_eq!(again.content(), opened.content());
+    }
+
+    #[test]
+    fn a_snapshot_that_will_not_load_does_not_close_a_wave_whose_log_is_whole() {
+        let store = store();
+        let mut live = wave(&store);
+        let wave_id = live.wave_id().to_owned();
+        let blip = live.add_blip(ADA, "Kept in the log").unwrap();
+        let seq = live.snapshot().unwrap();
+        live.edit_blip(blip, ADA, 0, 0, "Still: ").unwrap();
+        // The snapshot is damaged: one bit, then all of it.
+        let good = store
+            .latest_snapshot(&wave_id, ROOT_WAVELET)
+            .unwrap()
+            .unwrap();
+        let mut flipped = good.bytes.clone();
+        let middle = flipped.len() / 2;
+        flipped[middle] ^= 1;
+        for damaged in [flipped, b"not a snapshot".to_vec()] {
+            store
+                .save_snapshot(&wave_id, ROOT_WAVELET, seq, &damaged)
+                .unwrap();
+            let opened = Wavelet::open(&store, &wave_id, ROOT_WAVELET).unwrap();
+            assert_eq!(opened.content(), live.content());
+            assert_eq!(opened.seq(), live.seq());
+            // And the snapshot has been replaced by one that loads.
+            let replaced = store
+                .latest_snapshot(&wave_id, ROOT_WAVELET)
+                .unwrap()
+                .unwrap();
+            assert_eq!(replaced.seq, live.seq());
+            assert_ne!(replaced.bytes, damaged);
+            let again = Wavelet::open(&store, &wave_id, ROOT_WAVELET).unwrap();
+            assert_eq!(again.content(), live.content());
+        }
+        // A snapshot of some other document, which loads but which the log
+        // after it does not fit, is passed over the same way.
+        let other = Wave::create(&store, "Other", ADA).unwrap().root().unwrap();
+        let foreign = other.export_snapshot().unwrap();
+        live.edit_blip(blip, ADA, 0, 0, "And ").unwrap();
+        store
+            .save_snapshot(&wave_id, ROOT_WAVELET, live.seq() - 1, &foreign)
+            .unwrap();
+        let opened = Wavelet::open(&store, &wave_id, ROOT_WAVELET).unwrap();
+        assert_eq!(opened.content(), live.content());
     }
 
     #[test]

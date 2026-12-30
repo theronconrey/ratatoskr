@@ -108,6 +108,7 @@ export class Conversation {
   // server.
   import(bytes) {
     this.doc.commit();
+    const before = this.doc.oplogVersion().toJSON();
     const touched = new Set();
     this.touched = touched;
     let status;
@@ -123,12 +124,17 @@ export class Conversation {
       // arrives. The caller catches up from the server, which brings it.
       throw new Error("the update builds on changes this replica does not have");
     }
-    // What came from elsewhere need not be sent back.
-    const own = this.doc.peerIdStr;
+    // What this import brought need not be sent back. Only that: changes
+    // made here that have not been sent may sit under a writer id this
+    // replica no longer writes with, since each time a wavelet is opened
+    // it is given a new one, and they must not be taken for the server's
+    // because somebody else's change arrived.
     const now = this.doc.oplogVersion().toJSON();
     const synced = this.synced.toJSON();
     for (const [peer, counter] of now) {
-      if (peer !== own) synced.set(peer, counter);
+      if (counter > (before.get(peer) ?? 0) && !(synced.get(peer) >= counter)) {
+        synced.set(peer, counter);
+      }
     }
     this.synced = new VersionVector(synced);
     return [...touched];
