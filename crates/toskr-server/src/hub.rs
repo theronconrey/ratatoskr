@@ -176,6 +176,24 @@ pub(crate) struct Submitted {
     pub head: Head,
 }
 
+/// Ends the process if the hub's thread stops on a fault. Without the hub
+/// nothing can be served, and a process that stays up answering every
+/// request with a refusal looks healthy to whatever would restart it.
+struct EndWithHub;
+
+impl Drop for EndWithHub {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!("toskr-server: the hub stopped on a fault; ending, to be started again");
+            // Tests run many servers in one process and look at what the
+            // others then do.
+            if !cfg!(test) {
+                std::process::exit(70);
+            }
+        }
+    }
+}
+
 /// What came of an attempt to sign in.
 pub(crate) enum SignIn {
     /// Signed in, to the account with this address as stored and this
@@ -186,6 +204,9 @@ pub(crate) enum SignIn {
     /// Too many attempts have failed. The password was not checked. Another
     /// attempt is allowed after this long.
     Limited(Duration),
+    /// The server could not look the account up. Nothing is known about the
+    /// password.
+    Unavailable,
 }
 
 /// What signing in to an account needs from the store.
@@ -327,7 +348,10 @@ impl Hub {
         let (commands, inbox) = channel();
         thread::Builder::new()
             .name("toskr-hub".to_owned())
-            .spawn(move || run(&store, &inbox, mail.as_ref()))?;
+            .spawn(move || {
+                let _end = EndWithHub;
+                run(&store, &inbox, mail.as_ref());
+            })?;
         Ok(Self {
             commands,
             next_conn: Arc::new(AtomicU64::new(1)),
@@ -361,8 +385,11 @@ impl Hub {
         };
         let (reply, answer) = oneshot::channel();
         self.send(Command::Credentials { address, reply });
-        let Ok(Some(account)) = answer.await else {
-            return SignIn::Wrong;
+        let account = match answer.await {
+            Ok(Some(account)) => account,
+            Ok(None) => return SignIn::Wrong,
+            // The hub has stopped: that is not a wrong password.
+            Err(_) => return SignIn::Unavailable,
         };
         let Credentials {
             check,
@@ -743,6 +770,12 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
                 title,
                 reply,
             } => {
+                // For the test of what happens when this thread stops.
+                #[cfg(test)]
+                assert!(
+                    title != crate::tests::FAULT_TITLE,
+                    "a fault a test asked for"
+                );
                 let _ = reply.send(create_wave(store, &address, &title));
             }
             Command::Presence {
@@ -905,8 +938,17 @@ fn waves(store: &Store, address: &str) -> Result<Vec<WaveSummary>, Refusal> {
         .map_err(internal)?
         .into_iter()
         .map(|wave| {
+            // A wave that cannot be read is still listed, so that one of
+            // them does not take the whole list away; it counts nothing
+            // unread, and the fault is in the server's log.
+            let unread = Wave::open(store, &wave.id)
+                .and_then(|open| open.unread_count(address))
+                .unwrap_or_else(|err| {
+                    eprintln!("toskr-server: wave {} could not be read: {err}", wave.id);
+                    0
+                });
             Ok(WaveSummary {
-                unread: Wave::open(store, &wave.id)?.unread_count(address)?,
+                unread,
                 id: wave.id,
                 title: wave.title,
                 updated_at: wave.updated_at,

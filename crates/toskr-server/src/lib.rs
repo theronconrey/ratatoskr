@@ -533,23 +533,15 @@ impl Session {
                 id,
                 address,
                 password,
-            } => match self.hub.authenticate(self.from, address, password).await {
-                SignIn::Done { address, name } => {
-                    self.user = Some(address.clone());
-                    Answer::one(control(&ServerMessage::Authenticated { id, address, name }))
+            } => {
+                // Whatever the connection had open, it had as whoever it
+                // was signed in as. It is not kept for someone else, nor
+                // for nobody.
+                if self.user.take().is_some() {
+                    self.hub.close(self.conn);
                 }
-                SignIn::Wrong => {
-                    self.user = None;
-                    Answer::one(About::request(id).refuse(
-                        ErrorCode::BadCredentials,
-                        "the address or password is wrong",
-                    ))
-                }
-                SignIn::Limited(wait) => {
-                    self.user = None;
-                    Answer::one(About::request(id).limited("sign-in attempts", wait))
-                }
-            },
+                self.authenticate(id, address, password).await
+            }
             ClientMessage::Open {
                 id,
                 wave,
@@ -988,6 +980,25 @@ impl Session {
             }),
             Message::Binary(frame.into()),
         ]
+    }
+
+    async fn authenticate(&mut self, id: u32, address: String, password: String) -> Answer {
+        match self.hub.authenticate(self.from, address, password).await {
+            SignIn::Done { address, name } => {
+                self.user = Some(address.clone());
+                Answer::one(control(&ServerMessage::Authenticated { id, address, name }))
+            }
+            SignIn::Wrong => Answer::one(About::request(id).refuse(
+                ErrorCode::BadCredentials,
+                "the address or password is wrong",
+            )),
+            SignIn::Limited(wait) => {
+                Answer::one(About::request(id).limited("sign-in attempts", wait))
+            }
+            SignIn::Unavailable => Answer::one(
+                About::request(id).refuse(ErrorCode::Internal, "the server could not do this"),
+            ),
+        }
     }
 
     /// Handles a binary frame, which from a client can only be an update.

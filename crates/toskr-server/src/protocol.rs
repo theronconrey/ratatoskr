@@ -229,7 +229,9 @@
 //! right password is refused for a time; and, once signed in, every control
 //! message other than `authenticate` and `close`, on a connection and over
 //! all of an account's connections. A refused `authenticate`, like a failed
-//! one, leaves the connection signed out. Whoever runs the server sets how
+//! one, leaves the connection signed out. Any `authenticate` on a connection
+//! that is signed in closes every wavelet the connection has open, whoever
+//! it then signs in as: what was open was open to the account before. Whoever runs the server sets how
 //! many, here and below.
 //!
 //! Updates are limited too, on a connection and over all of an account's,

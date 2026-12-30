@@ -767,6 +767,23 @@ pub enum StoreError {
     SearchIndex { path: String, reason: String },
 }
 
+/// Makes an empty file that only its owner can read or write, if nothing is
+/// there yet. An empty file is an empty database to SQLite. If it cannot be
+/// made, opening it reports why.
+fn create_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1011,6 +1028,12 @@ impl Store {
     /// [`Store::search_index_path`] names, and is made if it is not there.
     pub fn open(path: impl AsRef<Path>, domain: &str) -> Result<Self> {
         let index = search::index_path(path.as_ref());
+        // The store holds everything written and the password hashes; the
+        // index holds the text again. Both are made readable by their
+        // owner alone, and SQLite gives its journals the same mode. A file
+        // already there keeps the mode whoever runs the server gave it.
+        create_private(path.as_ref());
+        create_private(&index);
         Self::prepare(Connection::open(path)?, domain, Some(&index))
     }
 

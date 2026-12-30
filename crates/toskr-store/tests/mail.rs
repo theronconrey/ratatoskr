@@ -341,3 +341,31 @@ fn mail_that_has_been_sent_or_given_up_keeps_no_content() {
     drop(store);
     cleanup(&path);
 }
+
+#[cfg(unix)]
+#[test]
+fn the_files_of_a_new_store_are_their_owners_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(format!("toskr-store-mode-{}.sqlite", std::process::id()));
+    let index = Store::search_index_path(&path);
+    let cleanup = || {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&index);
+    };
+    cleanup();
+    let store = Store::open(&path, "example.org").unwrap();
+    store
+        .create_account("ada@example.org", "Ada", "correct horse")
+        .unwrap();
+    for file in [&path, &index] {
+        let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", file.display());
+    }
+    drop(store);
+    // A file that is already there keeps the mode it was given.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    drop(Store::open(&path, "example.org").unwrap());
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+    cleanup();
+}

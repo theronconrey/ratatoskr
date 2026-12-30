@@ -19,6 +19,8 @@ toskr-store = { path = "../toskr-store" }
 toskr-wave = { path = "../toskr-wave" }
 
 [dev-dependencies]
+# To damage a store's file by hand in one test, as its own code never would.
+rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "process"] }
 futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }

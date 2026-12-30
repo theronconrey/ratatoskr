@@ -432,6 +432,14 @@ impl Document {
         // What the update says it holds. An honest client is refused here,
         // before anything is applied.
         let meta = LoroDoc::decode_import_blob_meta(bytes, true).map_err(document)?;
+        // A participant sends what they changed, never a whole document:
+        // a snapshot can stand in for history it does not carry, which
+        // the checks below could then not read.
+        if meta.mode.is_snapshot() {
+            return Err(WaveError::Document(
+                "a snapshot is not accepted as an update".to_owned(),
+            ));
+        }
         for (peer, end) in meta.partial_end_vv.iter() {
             if *end > held(peer) && !owns(*peer)? {
                 return Err(WaveError::UnownedWriter { writer: *peer });
@@ -3139,6 +3147,34 @@ mod tests {
         let before = forger.oplog_vv();
         forger.import_json_updates(json.as_str()).unwrap();
         forger.export(ExportMode::updates(&before)).unwrap()
+    }
+
+    #[test]
+    fn a_snapshot_is_not_taken_as_an_update() {
+        let store = store();
+        let mut wave = wave(&store);
+        wave.add_blip(ADA, "Plan").unwrap();
+        let before = wave.content();
+        let head = wave.head().unwrap().seq;
+        let mut bob = replica(&wave, BOB);
+        bob.add_blip("Bob's own").unwrap();
+        let frontiers = bob.doc.oplog_frontiers();
+        for mode in [
+            ExportMode::Snapshot,
+            ExportMode::shallow_snapshot(&frontiers),
+            ExportMode::state_only(Some(&frontiers)),
+        ] {
+            let snapshot = bob.doc.export(mode).unwrap();
+            assert!(matches!(
+                wave.apply_update(BOB, &snapshot),
+                Err(WaveError::Document(_))
+            ));
+        }
+        assert_eq!(wave.content(), before);
+        assert_eq!(wave.head().unwrap().seq, head);
+        // The same change as an update is taken.
+        let update = bob.take_update().unwrap().unwrap();
+        assert!(wave.apply_update(BOB, &update).unwrap().is_some());
     }
 
     #[test]

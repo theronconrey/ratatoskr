@@ -30,6 +30,9 @@ const BOB: &str = "bob@example.org";
 // adding of Ada and of Bob and the first blip, positions 1 to 3. A further
 // conversation and a participant's own wavelet start with one addition.
 const EVE: &str = "eve@example.org";
+/// Creating a wave with this title makes the hub's thread stop on a fault,
+/// in tests only.
+pub(crate) const FAULT_TITLE: &str = "\u{1}stop the hub";
 const PASSWORD: &str = "correct horse";
 const DOMAIN: &str = "example.org";
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -4577,4 +4580,133 @@ async fn unsigned_connections_are_closed() {
     signed_in.expect_silence().await;
     clock.advance(second);
     signed_in.expect_closed().await;
+}
+
+#[tokio::test]
+async fn signing_in_again_closes_what_was_open() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    ada.keep_presence = true;
+    let _ada_doc = ada.open(&server.wave).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    bob.keep_presence = true;
+    let mut bob_doc = bob.open(&server.wave).await;
+
+    // The connection that had the wave open as Ada signs in as Eve, who
+    // takes no part in it. It is sent nothing more of the wave.
+    assert!(matches!(
+        ada.authenticate(EVE, PASSWORD).await,
+        ServerMessage::Authenticated { .. }
+    ));
+    // (Bob is told Ada's connection has left: a presence with nothing in
+    // it.)
+    match bob.next().await {
+        Incoming::Frame(frame) => {
+            assert_eq!(frame.kind, FrameKind::Presence);
+            assert!(frame.payload.is_empty());
+        }
+        other => panic!("expected an empty presence, got {other:?}"),
+    }
+    bob_doc.add_blip("For participants only").unwrap();
+    bob.submit(&server.wave, &mut bob_doc).await.unwrap();
+    ada.expect_silence().await;
+    // Nor does anything it says of itself there reach Bob, under any name.
+    ada.send_frame(&Frame {
+        kind: FrameKind::Presence,
+        id: 7,
+        wave: server.wave.clone(),
+        wavelet: ROOT_WAVELET.to_owned(),
+        header: Vec::new(),
+        payload: b"{}".to_vec(),
+    })
+    .await;
+    assert!(is_error(&ada.next_control().await, ErrorCode::Forbidden));
+    bob.expect_silence().await;
+
+    // The same when the sign-in fails: the connection is nobody's then.
+    let mut again = Client::signed_in(&server, ADA).await;
+    let _doc = again.open(&server.wave).await;
+    assert!(is_error(
+        &again.authenticate(ADA, "not the password").await,
+        ErrorCode::BadCredentials
+    ));
+    match bob.next().await {
+        Incoming::Frame(frame) => assert!(frame.payload.is_empty()),
+        other => panic!("expected an empty presence, got {other:?}"),
+    }
+    bob_doc.add_blip("Again").unwrap();
+    bob.submit(&server.wave, &mut bob_doc).await.unwrap();
+    again.expect_silence().await;
+}
+
+#[tokio::test]
+async fn one_wave_that_cannot_be_read_does_not_take_the_wave_list_away() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let before = ada.waves().await;
+    assert!(!before.is_empty());
+    // Another wave, whose log is then damaged by hand.
+    let id = ada.next_id();
+    ada.send(&ClientMessage::CreateWave {
+        id,
+        title: "Damaged".to_owned(),
+    })
+    .await;
+    let ServerMessage::WaveCreated { wave, .. } = ada.next_control().await else {
+        panic!("expected a new wave");
+    };
+    let mut doc = ada.open(&wave.wave).await;
+    doc.add_blip("About to be unreadable").unwrap();
+    ada.submit(&wave.wave, &mut doc).await.unwrap();
+    {
+        let damage = rusqlite::Connection::open(&server.path).unwrap();
+        let triggers: Vec<String> = damage
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for trigger in triggers {
+            damage
+                .execute_batch(&format!("DROP TRIGGER \"{trigger}\""))
+                .unwrap();
+        }
+        let changed = damage
+            .execute(
+                "UPDATE wavelet_change SET bytes = x'00' WHERE wave_id = ?1 AND kind = 'update'",
+                [&wave.wave],
+            )
+            .unwrap();
+        assert!(changed > 0);
+    }
+    let listed = ada.waves().await;
+    assert_eq!(listed.len(), before.len() + 1);
+    for entry in &before {
+        assert!(
+            listed.contains(entry),
+            "{entry:?} is no longer listed as it was"
+        );
+    }
+    assert!(listed.contains(&("Damaged".to_owned(), 0)));
+}
+
+#[tokio::test]
+async fn a_stopped_hub_is_not_reported_as_a_wrong_password() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let id = ada.next_id();
+    ada.send(&ClientMessage::CreateWave {
+        id,
+        title: FAULT_TITLE.to_owned(),
+    })
+    .await;
+    assert!(is_error(&ada.next_control().await, ErrorCode::Internal));
+    // Outside tests the process ends here. In a test it stays, and must not
+    // tell people their password is wrong.
+    let mut bob = Client::connect(&server).await;
+    assert!(is_error(
+        &bob.authenticate(BOB, PASSWORD).await,
+        ErrorCode::Internal
+    ));
 }
