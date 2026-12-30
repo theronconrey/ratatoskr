@@ -4329,6 +4329,35 @@ mod tests {
     }
 
     #[test]
+    fn only_the_newest_snapshot_of_a_wavelet_is_kept() {
+        let store = store_with_account();
+        let w = store.create_wave("Plan", "ada@example.org").unwrap().id;
+        let other = store.create_wave("Other", "ada@example.org").unwrap().id;
+        store
+            .save_snapshot(&other, ROOT_WAVELET, 1, b"other")
+            .unwrap();
+        for (seq, bytes) in [(1, &b"one"[..]), (2, b"two"), (3, b"three")] {
+            store.save_snapshot(&w, ROOT_WAVELET, seq, bytes).unwrap();
+        }
+        let kept = |wave: &str| -> Vec<i64> {
+            let mut query = store
+                .conn
+                .prepare("SELECT seq FROM wavelet_snapshot WHERE wave_id = ?1 ORDER BY seq")
+                .unwrap();
+            query
+                .query_map([wave], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(kept(&w), [3]);
+        // Another wavelet's is its own.
+        assert_eq!(kept(&other), [1]);
+        let newest = store.latest_snapshot(&w, ROOT_WAVELET).unwrap().unwrap();
+        assert_eq!((newest.seq, newest.bytes.as_slice()), (3, &b"three"[..]));
+    }
+
+    #[test]
     fn a_participant_is_added_with_a_role_in_one_step() {
         let store = store_with_account();
         let w = store.create_wave("Plan", "ada@example.org").unwrap().id;

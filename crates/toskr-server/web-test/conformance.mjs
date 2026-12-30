@@ -403,8 +403,9 @@ check(
     // One emoji for another that shares its first half.
     ["a😀b", "a😁b", { start: 1, removed: 2, inserted: "😁" }],
     ["😀", "😁", { start: 0, removed: 2, inserted: "😁" }],
-    // An emoji put in before one that shares its second half.
-    ["a😀", "a🤀😀", { start: 1, removed: 0, inserted: "🤀" }],
+    // One character for another that shares its second half.
+    ["a\u{1F600}", "a\u{1FA00}", { start: 1, removed: 2, inserted: "\u{1FA00}" }],
+    ["\u{1F600}b", "\u{1FA00}b", { start: 0, removed: 2, inserted: "\u{1FA00}" }],
     ["abc", "abXc", { start: 2, removed: 0, inserted: "X" }],
     ["abc", "ac", { start: 1, removed: 1, inserted: "" }],
     ["aa", "aaa", { start: 2, removed: 0, inserted: "a" }],
