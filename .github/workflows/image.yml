@@ -1,0 +1,66 @@
+name: Image
+
+# Builds the container image, tries it the way the Quadlet unit runs it, and
+# pushes it to GitHub's registry as a private package for the owner's own
+# host. Started by hand: nothing is built or pushed by an ordinary push.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: Build, try and push the image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Build
+        run: podman build -f deploy/Containerfile -t toskr:ci .
+
+      - name: Try it as the unit file runs it
+        run: |
+          set -euo pipefail
+          mkdir data
+          # As deploy/toskr.container has it: a read-only root, no
+          # capabilities, the data directory handed to the container's user.
+          how=(--read-only --cap-drop=ALL --security-opt=no-new-privileges -v "$PWD/data:/data:Z,U")
+          podman run --rm "${how[@]}" toskr:ci --version
+          podman run --rm "${how[@]}" toskr:ci setup --domain example.org --dir /data --listen 0.0.0.0:8080
+          # A second setup must refuse and leave the first alone.
+          if podman run --rm "${how[@]}" toskr:ci setup --domain other.example --dir /data; then
+            echo "setup overwrote a configuration"; exit 1
+          fi
+          grep -q '^domain example.org$' data/toskr.conf || podman unshare cat data/toskr.conf | grep -q '^domain example.org$'
+          podman run --rm "${how[@]}" -e TOSKR_PASSWORD=only-for-this-trial toskr:ci \
+            account add --config /data/toskr.conf ada@example.org Ada
+          podman run -d --name toskr "${how[@]}" -p 8080:8080 toskr:ci
+          answered() { curl -fsS --max-time 5 http://127.0.0.1:8080/ | grep -qi '<title'; }
+          for _ in $(seq 1 30); do answered && break; sleep 1; done
+          answered
+          # Stopped and started again, it serves from the same data.
+          podman restart toskr
+          for _ in $(seq 1 30); do answered && break; sleep 1; done
+          answered
+          podman run --rm "${how[@]}" toskr:ci mail status --config /data/toskr.conf
+          podman logs toskr
+          podman rm -f toskr
+
+      - name: Push as a private package
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          podman push toskr:ci "$image:$GITHUB_SHA"
+          podman push toskr:ci "$image:latest"
+          echo "pushed $image:latest and $image:$GITHUB_SHA"

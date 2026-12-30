@@ -1,0 +1,25 @@
+# Ratatoskr as a container for Fedora Server 45.
+#
+# Built from the repository's root:
+#   podman build -f deploy/Containerfile -t toskr .
+#
+# The image holds one program, toskr, which carries the web client inside
+# it. Everything it keeps is in /data, which is a directory of the host.
+
+FROM registry.fedoraproject.org/fedora:45 AS build
+RUN dnf install -y --setopt=install_weak_deps=False rust cargo gcc && dnf clean all
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --locked -p toskr
+
+FROM registry.fedoraproject.org/fedora-minimal:45
+COPY --from=build /src/target/release/toskr /usr/local/bin/toskr
+# Not root, inside the container or out. The unit file hands the data
+# directory to this user.
+USER 10001:10001
+WORKDIR /data
+VOLUME /data
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/toskr"]
+CMD ["serve", "--config", "/data/toskr.conf"]

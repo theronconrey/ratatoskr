@@ -94,6 +94,12 @@ enum Command {
     RebuildSearch {
         store: StoreAt,
     },
+    /// Write a configuration into a directory that has none.
+    Setup {
+        domain: String,
+        directory: PathBuf,
+        listen: SocketAddr,
+    },
     /// The arguments could not be understood, and why.
     Invalid(String),
 }
@@ -121,6 +127,34 @@ where
                 Err(why) => Command::Invalid(why),
             }
         }),
+        Some("setup") => match parse_raw(words) {
+            Err(why) => Command::Invalid(why),
+            Ok(raw) => match (raw.domain, raw.directory) {
+                (Some(domain), Some(directory))
+                    if raw.rest.is_empty()
+                        && raw.path.is_none()
+                        && !raw.limited
+                        && raw.mail_relay.is_none()
+                        && raw.mail_from.is_none()
+                        && raw.dkim_key.is_none()
+                        && raw.dkim_selector.is_none()
+                        && raw.public_url.is_none()
+                        && raw.mail_per_day.is_none() =>
+                {
+                    match raw.listen.map_or_else(|| DEFAULT_LISTEN.parse(), Ok) {
+                        Ok(listen) => Command::Setup {
+                            domain,
+                            directory,
+                            listen,
+                        },
+                        Err(_) => Command::Invalid("the default address is not valid".to_owned()),
+                    }
+                }
+                _ => Command::Invalid(
+                    "setup needs --domain and --dir, and takes --listen besides".to_owned(),
+                ),
+            },
+        },
         Some("mail") => match words.next() {
             Some("dns") => match parse_raw(words) {
                 Err(why) => Command::Invalid(why),
@@ -229,6 +263,8 @@ struct Raw {
     dkim_selector: Option<String>,
     public_url: Option<String>,
     mail_per_day: Option<u32>,
+    /// Where `setup` writes: the directory that holds the server's data.
+    directory: Option<PathBuf>,
     limits: Limits,
     limited: bool,
     rest: Vec<String>,
@@ -251,6 +287,117 @@ fn number(option: &str, given: &str, most: u32) -> Result<u32, String> {
         .ok()
         .filter(|number| (1..=most).contains(number))
         .ok_or_else(|| format!("{option} needs a whole number from 1 to {most}, not '{given}'"))
+}
+
+/// The name of the configuration file `setup` writes into its directory.
+const CONFIG_FILE: &str = "toskr.conf";
+
+/// Puts the options a configuration file holds in front of those given on
+/// the command line, which therefore win where both name the same thing.
+///
+/// The file has one option to a line: its name without the leading dashes,
+/// a space, and its value. Empty lines and lines starting with `#` are
+/// passed over. `serve` takes every option in the file. The other commands
+/// take from it where the store is and which domain it serves, and leave
+/// the rest, which is not theirs.
+fn with_config(
+    args: Vec<String>,
+    read: impl Fn(&str) -> std::io::Result<String>,
+) -> Result<Vec<String>, String> {
+    let Some(at) = args.iter().position(|word| word == "--config") else {
+        return Ok(args);
+    };
+    let Some(file) = args.get(at + 1) else {
+        return Err("--config needs a value".to_owned());
+    };
+    if args[at + 2..].iter().any(|word| word == "--config") {
+        return Err("--config is given twice".to_owned());
+    }
+    let text =
+        read(file).map_err(|err| format!("could not read the configuration {file}: {err}"))?;
+    let everything = args.first().is_some_and(|command| command == "serve");
+    let mut from_file = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = match line.split_once(char::is_whitespace) {
+            Some((name, value)) if !value.trim().is_empty() => (name, value.trim()),
+            _ => {
+                return Err(format!(
+                    "{file}, line {}: expected an option and its value",
+                    number + 1
+                ));
+            }
+        };
+        if name.starts_with('-') || name == "config" {
+            return Err(format!(
+                "{file}, line {}: '{name}' is not an option's name",
+                number + 1
+            ));
+        }
+        if everything || name == "store" || name == "domain" {
+            from_file.push(format!("--{name}"));
+            from_file.push(value.to_owned());
+        }
+    }
+    // After the words that name the command, before everything else.
+    let command_words = match args.first().map(String::as_str) {
+        Some("serve" | "setup") => 1,
+        _ => 2,
+    }
+    .min(at);
+    let mut expanded = args[..command_words].to_vec();
+    expanded.extend(from_file);
+    expanded.extend(args[command_words..at].iter().cloned());
+    expanded.extend(args[at + 2..].iter().cloned());
+    Ok(expanded)
+}
+
+/// Writes the configuration for a server of `domain` into `directory`,
+/// which is made if it is not there, and which then holds all the server's
+/// data. A directory that already has a configuration is left as it is.
+fn setup(domain: &str, directory: &std::path::Path, listen: SocketAddr) -> Result<(), String> {
+    use std::io::Write as _;
+    let domain = domain.trim().to_lowercase();
+    if domain.is_empty() || domain.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("--domain needs the domain this server serves, such as example.org".to_owned());
+    }
+    std::fs::create_dir_all(directory)
+        .map_err(|err| format!("could not make {}: {err}", directory.display()))?;
+    let file = directory.join(CONFIG_FILE);
+    let store = directory.join("store.sqlite");
+    let text = format!(
+        "# Ratatoskr's configuration, written by `{NAME} setup`.\n\
+         # One option of `{NAME} serve` to a line, without its leading dashes:\n\
+         # `{NAME} --help` lists them. Everything the server keeps is in this\n\
+         # directory.\n\
+         domain {domain}\n\
+         store {}\n\
+         listen {listen}\n",
+        store.display()
+    );
+    let mut made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::AlreadyExists => format!(
+                "{} is already there and is left as it is: change it by hand, or choose another --dir",
+                file.display()
+            ),
+            _ => format!("could not write {}: {err}", file.display()),
+        })?;
+    made.write_all(text.as_bytes())
+        .map_err(|err| format!("could not write {}: {err}", file.display()))?;
+    println!("{NAME}: wrote {}", file.display());
+    println!(
+        "{NAME}: next, an account: {NAME} account add --config {} ADDRESS NAME",
+        file.display()
+    );
+    println!("{NAME}: then: {NAME} serve --config {}", file.display());
+    Ok(())
 }
 
 /// Reads the options and whatever is left over.
@@ -276,6 +423,7 @@ fn parse_raw<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<Raw, String
         );
         match word {
             "--store" => raw.path = Some(PathBuf::from(value("--store")?)),
+            "--dir" => raw.directory = Some(PathBuf::from(value("--dir")?)),
             "--domain" => raw.domain = Some(value("--domain")?),
             "--listen" => {
                 let given = value("--listen")?;
@@ -418,6 +566,7 @@ fn usage() -> String {
     format!(
         "{}\n\n\
          Usage:\n  \
+         {NAME} setup --domain DOMAIN --dir DIRECTORY [--listen ADDRESS:PORT]\n  \
          {NAME} serve --store FILE --domain DOMAIN [--listen ADDRESS:PORT]\n        \
          [--mail-relay URL --mail-from ADDRESS --dkim-key FILE --dkim-selector NAME\n         \
          [--public-url URL] [--mail-per-day N]]\n        \
@@ -430,6 +579,10 @@ fn usage() -> String {
          {NAME} account add --store FILE --domain DOMAIN ADDRESS NAME\n  \
          {NAME} search rebuild --store FILE --domain DOMAIN\n  \
          {NAME} --version | --help\n\n\
+         setup writes a configuration, {CONFIG_FILE}, into a directory that has none;\n\
+         the server then keeps everything in that directory. Any command takes\n\
+         --config FILE in place of --store and --domain, and serve takes all its\n\
+         options from it; what is also given on the command line wins.\n\n\
          serve runs the server: the web client at / and the live protocol at /ws.\n\
          It listens on {DEFAULT_LISTEN} unless told otherwise, and speaks plain HTTP:\n\
          put it behind something that speaks TLS before opening it to a network.\n\n\
@@ -670,7 +823,16 @@ fn rebuild_search(store: &StoreAt) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let done = match parse(std::env::args().skip(1)) {
+    let args = match with_config(std::env::args().skip(1).collect(), |file| {
+        std::fs::read_to_string(file)
+    }) {
+        Ok(args) => args,
+        Err(reason) => {
+            eprintln!("{NAME}: {reason}");
+            return ExitCode::from(2);
+        }
+    };
+    let done = match parse(args) {
         Command::Version => {
             println!("{}", version_line());
             Ok(())
@@ -691,6 +853,11 @@ fn main() -> ExitCode {
             name,
         } => add_account(&store, &address, &name),
         Command::RebuildSearch { store } => rebuild_search(&store),
+        Command::Setup {
+            domain,
+            directory,
+            listen,
+        } => setup(&domain, &directory, listen),
         Command::AccountEmail {
             store,
             address,
@@ -722,6 +889,175 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_configuration_file_supplies_options_that_the_command_line_overrides() {
+        let file = "# a comment\n\ndomain example.org\nstore /data/store.sqlite\n  listen 0.0.0.0:8080  \nrequests-per-minute 90\n";
+        let read = |name: &str| {
+            assert_eq!(name, "/data/toskr.conf");
+            Ok(file.to_owned())
+        };
+        // serve takes everything, and what is given by hand comes later,
+        // so it wins.
+        let served = with_config(
+            args(&[
+                "serve",
+                "--listen",
+                "127.0.0.1:9000",
+                "--config",
+                "/data/toskr.conf",
+            ]),
+            read,
+        )
+        .unwrap();
+        match parse(served) {
+            Command::Serve {
+                store,
+                listen,
+                limits,
+                ..
+            } => {
+                assert_eq!(store.domain, "example.org");
+                assert_eq!(store.path, PathBuf::from("/data/store.sqlite"));
+                assert_eq!(listen, "127.0.0.1:9000".parse().unwrap());
+                assert_eq!(limits.requests_per_minute, 90);
+            }
+            other => panic!("{other:?}"),
+        }
+        // The other commands take the store and the domain, and are not
+        // refused for options that are serve's.
+        let added = with_config(
+            args(&[
+                "account",
+                "add",
+                "--config",
+                "/data/toskr.conf",
+                "ada@example.org",
+                "Ada",
+            ]),
+            read,
+        )
+        .unwrap();
+        assert_eq!(
+            parse(added),
+            Command::AddAccount {
+                store: StoreAt {
+                    path: PathBuf::from("/data/store.sqlite"),
+                    domain: "example.org".to_owned(),
+                },
+                address: "ada@example.org".to_owned(),
+                name: "Ada".to_owned(),
+            }
+        );
+        // Without --config nothing is read and nothing changes.
+        let plain = args(&["mail", "status", "--store", "s", "--domain", "example.org"]);
+        let never = |_: &str| -> std::io::Result<String> { panic!("no file should be read") };
+        assert_eq!(with_config(plain.clone(), never).unwrap(), plain);
+        // What cannot be understood is said, with the line.
+        for (text, why) in [
+            ("domain\n", "line 1: expected an option and its value"),
+            (
+                "domain example.org\n--store x\n",
+                "line 2: '--store' is not an option's name",
+            ),
+            (
+                "config other.conf\n",
+                "line 1: 'config' is not an option's name",
+            ),
+        ] {
+            let err = with_config(args(&["serve", "--config", "f"]), |_: &str| {
+                Ok(text.to_owned())
+            })
+            .unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
+        assert!(with_config(args(&["serve", "--config"]), read).is_err());
+        assert!(with_config(args(&["serve", "--config", "a", "--config", "b"]), read).is_err());
+        let missing = with_config(args(&["serve", "--config", "nowhere"]), |_: &str| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+        assert!(
+            missing.contains("could not read the configuration nowhere"),
+            "{missing}"
+        );
+        // An unknown option in the file is refused by serve as it would be
+        // by hand.
+        let odd = with_config(args(&["serve", "--config", "f"]), |_: &str| {
+            Ok("domain example.org\nstore s\ncolour blue\n".to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            parse(odd),
+            Command::Invalid("unknown option '--colour'".to_owned())
+        );
+    }
+
+    #[test]
+    fn setup_takes_a_domain_and_a_directory() {
+        assert_eq!(
+            parse(args(&[
+                "setup",
+                "--domain",
+                "example.org",
+                "--dir",
+                "/data"
+            ])),
+            Command::Setup {
+                domain: "example.org".to_owned(),
+                directory: PathBuf::from("/data"),
+                listen: DEFAULT_LISTEN.parse().unwrap(),
+            }
+        );
+        assert_eq!(
+            parse(args(&[
+                "setup",
+                "--dir",
+                "/data",
+                "--listen",
+                "0.0.0.0:8080",
+                "--domain",
+                "example.org"
+            ])),
+            Command::Setup {
+                domain: "example.org".to_owned(),
+                directory: PathBuf::from("/data"),
+                listen: "0.0.0.0:8080".parse().unwrap(),
+            }
+        );
+        for bad in [
+            &["setup", "--domain", "example.org"][..],
+            &["setup", "--dir", "/data"][..],
+            &[
+                "setup",
+                "--domain",
+                "example.org",
+                "--dir",
+                "/data",
+                "--store",
+                "x",
+            ][..],
+            &[
+                "setup",
+                "--domain",
+                "example.org",
+                "--dir",
+                "/data",
+                "extra",
+            ][..],
+            &[
+                "setup",
+                "--domain",
+                "example.org",
+                "--dir",
+                "/data",
+                "--requests-per-minute",
+                "3",
+            ][..],
+        ] {
+            assert!(matches!(parse(args(bad)), Command::Invalid(_)), "{bad:?}");
+        }
     }
 
     fn store() -> StoreAt {

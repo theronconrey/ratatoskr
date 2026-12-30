@@ -1,0 +1,36 @@
+# Ratatoskr under systemd, by way of Podman's Quadlet.
+#
+# Copy to /etc/containers/systemd/toskr.container, then:
+#   systemctl daemon-reload && systemctl start toskr
+# docs/operations/install.md has every step, the setup command included.
+
+[Unit]
+Description=Ratatoskr collaboration server
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/theronconrey/ratatoskr:latest
+ContainerName=toskr
+# Everything the server keeps: its configuration, its store and the search
+# index. Z labels it for SELinux; U hands it to the container's user.
+Volume=/var/lib/toskr:/data:Z,U
+# The web client and the live protocol, in plain HTTP: for a private network,
+# or for a reverse proxy on this host to put TLS in front of.
+PublishPort=8080:8080
+Exec=serve --config /data/toskr.conf
+NoNewPrivileges=true
+DropCapability=ALL
+ReadOnly=true
+
+[Service]
+# The image is private: this is where `podman login --authfile` put the
+# token that may pull it.
+Environment=REGISTRY_AUTH_FILE=/etc/containers/toskr-auth.json
+# The server ends itself if it can no longer serve, to be started again.
+Restart=always
+RestartSec=2
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
