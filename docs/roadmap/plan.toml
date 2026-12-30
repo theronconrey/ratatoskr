@@ -1277,6 +1277,24 @@ paths = ["crates", "docs/operations"]
   timeout = 1800
 
   [[goal.check]]
+  id = "updates-limited"
+  desc = "document updates and presence from one connection, and from one account over all its connections, are taken no faster than a set rate; nothing sent within the rate is lost, and what is over it does not grow a wave"
+  run = "set -o pipefail; cargo test -p toskr-server --locked updates_are_limited 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "connections-limited"
+  desc = "no more than a set number of connections are held for one address at a time; one more is refused, and is allowed again when one closes"
+  run = "set -o pipefail; cargo test -p toskr-server --locked connections_are_limited 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "unsigned-connections-closed"
+  desc = "a connection that has not signed in within a set time is closed by the server"
+  run = "set -o pipefail; cargo test -p toskr-server --locked unsigned_connections_are_closed 2>&1 | grep -E 'test result: ok\\. [1-9][0-9]* passed' >/dev/null"
+  timeout = 1800
+
+  [[goal.check]]
   id = "limits-documented"
   desc = "the operator guide says what each limit is and how to change it"
   run = "grep -q -i 'sign-in attempts' docs/operations/limits.md && grep -q -i 'requests' docs/operations/limits.md && grep -q -i 'mail' docs/operations/limits.md"
