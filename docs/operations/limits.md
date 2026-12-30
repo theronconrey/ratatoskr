@@ -11,6 +11,10 @@ at it, and how to change it.
 | The time both are counted over | | 15 minutes | `--sign-in-window MINUTES` |
 | Requests | one connection | 300 a minute | `--requests-per-minute N` |
 | Requests | one account, all its connections together | 4 times the above | the same |
+| Updates: what people write, and where their cursors are | one connection | 1200 a minute | `--updates-per-minute N` |
+| Updates | one account, all its connections together | 4 times the above | the same |
+| Connections at a time | one address | 200 | `--connections-per-address N` |
+| Time to sign in | one connection | 30 seconds | `--sign-in-time SECONDS` |
 | Mail | one recipient | 100 in 24 hours | `--mail-per-day N` |
 
 For example:
@@ -21,12 +25,13 @@ toskr serve --store toskr.sqlite --domain example.org \
 ```
 
 A change takes effect when the server is started again. A limit cannot be
-turned off, only set high: up to 100000, and the window up to a day.
+turned off, only set high: up to 100000, the window up to a day, and the time
+to sign in up to an hour.
 
-The limits on sign-in attempts and requests allow their number at once, and
+The limits on sign-in attempts, requests and updates allow their number at once, and
 then one more at a time, evenly: with 10 in 15 minutes, one more every 90
 seconds. Being refused does not make the wait longer. Their counts are in
-memory only, so restarting the server clears them.
+memory only, as is that of connections, so restarting the server clears them.
 
 ## Behind a reverse proxy
 
@@ -41,7 +46,7 @@ toskr serve ... --trusted-proxy 127.0.0.1
 The server then takes each client's address from the last entry of the
 `X-Forwarded-For` header. The proxy must add the address it was reached from
 to that header. Caddy and Apache's `mod_proxy` do so by themselves; nginx
-needs
+needs this, beside the settings for WebSocket:
 
 ```
 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -51,7 +56,8 @@ With a proxy that does not add it, a client can write the header itself and
 claim any address.
 
 If you do not name the proxy, everyone counts as one address, and ten wrong
-passwords from anyone keep everyone from signing in for a time. The server
+passwords from anyone keep everyone from signing in for a time, and 200
+connections are all there can be. The server
 says so when it starts on a local address without the option. The header is
 not believed from any address but the one you name.
 
@@ -85,7 +91,8 @@ refused does not tell anyone which accounts exist.
 
 Passwords are checked away from the thread that serves the waves, one at a
 time for each processor but one (and at least one at a time). Attempts
-beyond that wait their turn.
+beyond that wait their turn, except those already over a limit, which are
+refused at once.
 
 ## Requests
 
@@ -98,8 +105,53 @@ A request over the limit is not carried out and is answered with
 Signing in counts as one request of the account's. An account that has used
 all of its requests cannot sign in again until it has some.
 
-What people write, and where their cursor is, are not requests and are not
-limited yet.
+## Updates
+
+An update is what the web client sends when something is written. While
+someone types, it sends one for each key, or fewer if the server is slower to
+answer than they are to type; where the cursor is goes separately, and only
+at a pause. Measured in Chrome, fast typing (ten keys a second) sends 10 a
+second, slower typing up to 13 with the cursor, and a key held down 30. The
+limit is 20 a second, after the first 1200, so typing does not reach it.
+
+**An update over the limit is not refused but waits its turn.** The server
+reads nothing more from that connection until then, so what is sent meanwhile
+stays with the sender and not in the server's memory. Nothing that was written
+is lost, and the web client puts everything written while it waits into its
+next update. To the writer it looks like a slow connection: others see the
+text later. Their own requests on that connection wait as well.
+
+A long update counts as several, one for every 4096 bytes, so that a few very
+large ones do not get round the limit. With the limits as set here one
+account can add at most about 19 MB a minute to the store once it has used up
+its first 4800 updates (about 19 MB more). That is bounded, but it is not
+small: nothing limits how much an account may keep in all.
+
+Where a cursor is counts with the updates, and is simply dropped when there
+have been too many: others see that cursor in its old place until it next
+moves.
+
+## Connections
+
+The web client has one connection for each tab. 200 for one address leaves
+room for an office of fifty to a hundred people behind one router. One more is
+refused with HTTP status 429 before it costs the server anything much, and the
+web client says that it could not connect, or, if it was connected before,
+goes on trying. A connection counts until it ends, however it ends.
+
+What it costs: someone who shares an address with you can use up its
+connections and keep you from connecting. They need an account to do so for
+long, since a connection that is not signed in after 30 seconds is closed. If
+more people than that share an address, raise it.
+
+Every 45 seconds the server asks each connection whether it is still there,
+which browsers answer by themselves, and closes one that has not answered by
+the next time. One that takes nothing it is sent for two minutes is closed
+too. So a computer that went away without a word does not count for long.
+
+The limit is on live connections to `/ws`. How many addresses may connect, and
+connections that never send a whole HTTP request, are for the reverse proxy to
+limit.
 
 ## Mail
 

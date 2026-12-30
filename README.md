@@ -51,7 +51,7 @@ changes to their waves: never, as they happen, hourly or daily. Sending
 that mail needs a relay, a signing key and a DNS record:
 `docs/operations/notification-mail.md` has the steps.
 
-The server limits failed sign-ins, requests and mail:
+The server limits failed sign-ins, requests, updates, connections and mail:
 `docs/operations/limits.md` says how much, and how to change it. If the
 server is behind a reverse proxy, name the proxy with `--trusted-proxy`.
 
