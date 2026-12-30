@@ -658,6 +658,16 @@ impl Client {
         }
     }
 
+    /// Waits until something from the server has reached this machine, and
+    /// leaves it there: a ping stays unanswered.
+    async fn arrives(&mut self) {
+        let MaybeTlsStream::Plain(stream) = self.socket.get_mut() else {
+            panic!("the tests use no TLS");
+        };
+        let waited = tokio::time::timeout(PATIENCE, stream.peek(&mut [0])).await;
+        waited.expect("nothing arrived").unwrap();
+    }
+
     /// Waits for the server to ask whether the client is still there. The
     /// next thing the client does sends the answer.
     async fn expect_ping(&mut self) {
@@ -837,10 +847,16 @@ impl Client {
         }
     }
 
-    /// Asserts that the server has nothing more to say for a moment.
+    /// Asserts that the server has nothing more to say for a moment. Its
+    /// asking whether the client is there does not count.
     async fn expect_silence(&mut self) {
-        let waited = tokio::time::timeout(Duration::from_millis(300), self.socket.next()).await;
-        assert!(waited.is_err(), "unexpected message: {waited:?}");
+        let end = tokio::time::Instant::now() + Duration::from_millis(300);
+        while let Ok(heard) = tokio::time::timeout_at(end, self.socket.next()).await {
+            assert!(
+                matches!(heard, Some(Ok(WsMessage::Ping(_)))),
+                "unexpected message: {heard:?}"
+            );
+        }
     }
 }
 
@@ -4357,8 +4373,8 @@ async fn updates_are_limited() {
     assert_eq!(logged(), start + u64::from(LIMIT));
     // Meanwhile she is still sent what others write.
     let bobs_blip = bobs.add_blip("From Bob").unwrap();
-    bob.send_update(&wave, bobs.take_update().unwrap().unwrap())
-        .await;
+    bob.submit(&wave, &mut bobs).await.unwrap();
+    bob.request_close(&wave).await;
     match ada.next().await {
         Incoming::Frame(frame) if frame.kind == FrameKind::Update => {
             adas.import(&frame.payload).unwrap();
@@ -4400,7 +4416,9 @@ async fn updates_are_limited() {
     assert_eq!(logged(), before + 1);
 
     // Presence counts too. One that comes too soon is dropped, and one
-    // that comes later is passed on.
+    // that comes later is passed on. (Ada leaves first, so that the server
+    // finding her connection gone does not send one as well.)
+    ada.request_close(&wave).await;
     let mut watcher = Client::signed_in(&server, BOB).await;
     watcher.open(&wave).await;
     watcher.keep_presence = true;
@@ -4495,7 +4513,8 @@ async fn connections_are_limited() {
     // the server closes it, for not saying hello first:
     let id = third.next_id();
     third.send(&ClientMessage::Waves { id }).await;
-    let fourth = freed(&server).await;
+    // (Its time begins once the server has it, which its hello shows.)
+    let fourth = freed(&server).await.greeted().await;
     assert!(refused().await);
     // it is not signed in in time:
     clock.advance(Limits::default().sign_in_time);
@@ -4504,10 +4523,12 @@ async fn connections_are_limited() {
     drop(fourth);
     assert!(refused().await);
     // or its machine is gone without a word: nothing answers when the
-    // server asks. The one that does answer is kept.
+    // server asks. The one that does answer is kept. (The clock moves on
+    // only when both have been asked.)
     for _ in 0..2 {
         clock.advance(crate::PING_EVERY);
         kept.expect_ping().await;
+        fifth.arrives().await;
         kept.waves().await;
     }
     let _sixth = freed(&server).await;
@@ -4524,7 +4545,7 @@ async fn unsigned_connections_are_closed() {
     })
     .await;
     let mut signed_in = Client::signed_in(&server, ADA).await;
-    let mut silent = Client::connect_raw(&server).await;
+    let mut silent = Client::connect(&server).await;
     let mut busy = Client::connect(&server).await;
     clock.advance(19 * second);
     // Asking for things, or failing to sign in, does not win more time.
