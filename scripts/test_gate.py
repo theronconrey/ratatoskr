@@ -552,10 +552,22 @@ class RunTests(GateTest):
         # Not the 20 seconds of the process that left the group.
         self.assertLess(time.monotonic() - started, 12)
         left = int(pidfile.read_text())
-        for _ in range(20):
+
+        def running() -> bool:
             try:
                 os.kill(left, 0)
             except ProcessLookupError:
+                return False
+            # Killed and not yet collected by whatever became its parent
+            # (in a container, perhaps never) is not running either.
+            try:
+                stat = Path(f"/proc/{left}/stat").read_text()
+            except OSError:
+                return True
+            return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+        for _ in range(20):
+            if not running():
                 break
             time.sleep(0.1)
         else:
