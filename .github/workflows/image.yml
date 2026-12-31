@@ -1,10 +1,20 @@
 name: Image
 
 # Builds the container image, tries it the way the Quadlet unit runs it, and
-# pushes it to GitHub's registry as a private package for the owner's own
-# host. Started by hand: nothing is built or pushed by an ordinary push.
+# pushes it to GitHub's registry. Started by hand: nothing is built or pushed
+# by an ordinary push.
+#
+# Without a version it pushes the tags `edge` and the commit's hash, to try.
+# With one it is a release: the commit must carry the tag `v<version>` and the
+# binary must say it is that version, and it pushes `<version>` and `latest`,
+# which is what the install guide uses.
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release this version, such as 0.1.0 (empty: only a trial image)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -23,10 +33,22 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
+      - name: A release is of a tagged commit
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch --depth 1 origin "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          test "$(git rev-parse "v$VERSION^{commit}")" = "$GITHUB_SHA"
+
       - name: Build
         run: podman build -f deploy/Containerfile --build-arg "TOSKR_BUILD=${GITHUB_SHA::7}" -t toskr:ci .
 
       - name: Try it as the unit file runs it
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           mkdir data
@@ -35,6 +57,10 @@ jobs:
           how=(--read-only --cap-drop=ALL --security-opt=no-new-privileges -v "$PWD/data:/data:Z,U")
           podman run --rm "${how[@]}" toskr:ci --version | tee version
           grep -q "(${GITHUB_SHA::7})" version
+          if [ -n "$VERSION" ]; then grep -qF "toskr $VERSION (" version; fi
+          # It carries its own licence and those of what it is built from.
+          podman run --rm --entrypoint /bin/sh toskr:ci -c \
+            'cd /usr/share/licenses/toskr && test -s LICENSE && test -s NOTICE && test -s THIRD-PARTY-NOTICES.txt'
           podman run --rm "${how[@]}" toskr:ci setup --domain example.org --dir /data --listen 0.0.0.0:8080
           # A second setup must refuse and leave the first alone.
           if podman run --rm "${how[@]}" toskr:ci setup --domain other.example --dir /data; then
@@ -63,13 +89,15 @@ jobs:
           podman logs toskr
           podman rm -f toskr
 
-      - name: Push as a private package
+      - name: Push
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          podman push toskr:ci "$image:$GITHUB_SHA"
-          podman push toskr:ci "$image:latest"
-          echo "pushed $image:latest and $image:$GITHUB_SHA"
+          tags=("$GITHUB_SHA" edge)
+          if [ -n "$VERSION" ]; then tags=("$GITHUB_SHA" "$VERSION" latest); fi
+          for tag in "${tags[@]}"; do podman push toskr:ci "$image:$tag"; done
+          echo "pushed $image: ${tags[*]}"

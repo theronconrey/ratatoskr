@@ -4,6 +4,11 @@ Ratatoskr can tell people by email about changes to their waves. This page
 is for whoever runs the server: what to set up, how to check it works, and
 how to record the check that goal G1.8 needs.
 
+**In 0.1.0 this has not been tried with a real mail provider.** It is tested
+against a mail server of the tests' own, and its signatures against an
+independent verifier. Send yourself a mail, and look at how it was received,
+before you count on it.
+
 ## What you need
 
 - **A domain you control the DNS of.** The mail is signed for the domain of

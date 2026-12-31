@@ -1,5 +1,8 @@
 # Installing on Fedora Server 45
 
+**0.1.0 is an early preview.** Try it with people you trust, on a private
+network, and keep copies of its data. The README lists what is missing.
+
 Ratatoskr runs as one container under systemd, by way of Podman's Quadlet.
 Everything it keeps is in one directory of the host, `/var/lib/toskr`: its
 configuration, its store and its search index. Back that directory up and you
@@ -23,19 +26,15 @@ anything yet.
 
 ## The image
 
-The image is a private package in GitHub's registry,
-`ghcr.io/theronconrey/ratatoskr`. It is built by hand from the repository's
-Actions page (the workflow named Image), or with
-`gh workflow run image.yml`. To pull it, the server needs a token of your
-GitHub account with the `read:packages` scope and nothing else.
+The image is `ghcr.io/theronconrey/ratatoskr`, for x86_64. `latest` is the
+newest release; each release also has a tag of its own, such as `0.1.0`.
 
 ```
-sudo podman login --authfile /etc/containers/toskr-auth.json ghcr.io -u theronconrey
-sudo chmod 600 /etc/containers/toskr-auth.json
-sudo podman pull --authfile /etc/containers/toskr-auth.json ghcr.io/theronconrey/ratatoskr:latest
+sudo podman pull ghcr.io/theronconrey/ratatoskr:latest
 ```
 
-`podman login` asks for the token as the password.
+To build it yourself instead, from a checkout:
+`sudo podman build -f deploy/Containerfile -t ghcr.io/theronconrey/ratatoskr:latest .`
 
 ## Setup
 

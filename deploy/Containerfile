@@ -16,7 +16,12 @@ ARG TOSKR_BUILD=
 RUN TOSKR_BUILD="$TOSKR_BUILD" cargo build --release --locked -p toskr
 
 FROM registry.fedoraproject.org/fedora-minimal:45
+LABEL org.opencontainers.image.title="Ratatoskr" \
+      org.opencontainers.image.description="A collaboration server in Rust with the features of Google Wave (early preview)" \
+      org.opencontainers.image.source="https://github.com/theronconrey/ratatoskr" \
+      org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build /src/target/release/toskr /usr/local/bin/toskr
+COPY LICENSE NOTICE THIRD-PARTY-NOTICES.txt /usr/share/licenses/toskr/
 # Not root, inside the container or out. The unit file hands the data
 # directory to this user.
 USER 10001:10001

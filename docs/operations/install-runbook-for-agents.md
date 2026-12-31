@@ -22,13 +22,12 @@ owner and wait.
 | `DOMAIN` | The domain the server serves, such as `example.org`. It is the part after `@` in every account address. **It cannot be changed after step 4.** | The owner tells you. Confirm it back to them before step 4. |
 | `ADMIN_ADDRESS` | The first account, `someone@DOMAIN`. | The owner tells you. |
 | `ADMIN_NAME` | That person's display name. | The owner tells you. |
-| Registry token | A GitHub token for user `theronconrey` with the `read:packages` scope only. | The owner puts it, as one line, in `/run/toskr-registry-token` (mode 600) on the host. `/run` is kept in memory, so nothing stays on the disk; it is emptied by a reboot. Never ask for it in chat. |
 | Account password | The first account's password, 12 characters or more. | The owner puts it, as one line, in `/run/toskr-admin-password` (mode 600) on the host. Never ask for it in chat. |
 
 ## Rules
 
-- Never print, log, echo or paste the token or the password, and never put
-  either on a command line. Read them from their files as shown.
+- Never print, log, echo or paste the password, and never put it on a command
+  line. Read it from its file as shown.
 - Never run `setup` when `/var/lib/toskr/toskr.conf` exists, and never delete
   or empty `/var/lib/toskr`. If it already holds anything, stop and report;
   if a server is installed there already, you want "To update" below instead.
@@ -94,26 +93,18 @@ Public IPv6 addresses do not matter: the server is not published on them. The
 address must stay the same: tell the owner to reserve it in their router if it
 comes from DHCP.
 
-## Step 2. Log in to the registry and pull the image
+## Step 2. Pull the image
 
 ```
-test -s /run/toskr-registry-token || echo "MISSING: ask the owner for the token file"
-install -d -m 755 /etc/containers
-podman login --authfile /etc/containers/toskr-auth.json \
-    --username theronconrey --password-stdin ghcr.io < /run/toskr-registry-token
-chmod 600 /etc/containers/toskr-auth.json
-rm -f /run/toskr-registry-token
-podman pull --authfile /etc/containers/toskr-auth.json ghcr.io/theronconrey/ratatoskr:latest
+podman pull ghcr.io/theronconrey/ratatoskr:latest
 podman image inspect ghcr.io/theronconrey/ratatoskr:latest --format '{{.Digest}} {{.Created}}'
 podman run --rm ghcr.io/theronconrey/ratatoskr:latest --version
 ```
 
-Check: login says `Login Succeeded!`; the last command prints `toskr` and a
-version. Keep the digest line for your report.
+Check: the last command prints `toskr` and a version. Keep the digest line for your report.
 
-If login or pull is refused (`denied`, `unauthorized`): the token is wrong, has
-expired or lacks `read:packages`. Stop and ask the owner for a new token file.
-Do not try other registries or image names.
+If the pull is refused (`denied`, `unauthorized`), stop and report it. Do not
+ask for a token, and do not try other registries or image names.
 
 ## Step 3. Confirm the domain with the owner
 
@@ -191,7 +182,6 @@ ReadOnly=true
 StopTimeout=20
 
 [Service]
-Environment=REGISTRY_AUTH_FILE=/etc/containers/toskr-auth.json
 Restart=always
 RestartSec=2
 TimeoutStartSec=300
@@ -263,7 +253,7 @@ checks of this step, except the one for `toskr: stopped`, after it comes back.
 
 ## Step 10. Report to the owner
 
-Send the owner, with the token and password nowhere in it:
+Send the owner, with the password nowhere in it:
 
 1. The output of `cat /etc/os-release | head -4`, `uname -r`, `getenforce` and
    `podman --version`.
@@ -301,13 +291,12 @@ Known trouble and the one thing to try for each:
 | `toskr.service` not found after `daemon-reload` | Quadlet rejected the unit file. | Run the dry run from step 6 and report its error line. |
 | The service starts and stops in a loop | The server refuses its configuration or store. | Report the journal. Do not edit `toskr.conf`. |
 | `curl` cannot connect but the service is active | The port is not published. | `podman port toskr` and report. |
-| Pull fails at start with `unauthorized` | The service cannot read the registry login. | Check that `/etc/containers/toskr-auth.json` exists and is mode 600, then start again. |
+| Pull fails with `unauthorized` or `denied` | The image is not public, or an old registry login is in the way. | Report it. Do not ask for a token. |
 
 ## To update a server that is already installed
 
 This replaces the image, and the unit file if it has changed, and keeps the
-data. Do steps 1 to 10 for a first install only. The registry login from the
-first install is still in place.
+data. Do steps 1 to 10 for a first install only.
 
 ```
 sudo -i
@@ -316,7 +305,7 @@ sudo -i
 ```
 IMAGE=ghcr.io/theronconrey/ratatoskr:latest
 podman image inspect "$IMAGE" --format '{{.Digest}} {{.Created}}'
-podman pull --authfile /etc/containers/toskr-auth.json "$IMAGE"
+podman pull "$IMAGE"
 podman image inspect "$IMAGE" --format '{{.Digest}} {{.Created}}'
 systemctl stop toskr.service
 BACKUP=/var/lib/toskr-backup-$(date -u +%Y%m%dT%H%M%SZ)
@@ -328,6 +317,11 @@ again and say so), the service has stopped, and the copy holds
 `toskr.conf`, `store.sqlite` and `store.sqlite.search`. The copy holds
 everything people wrote and the password hashes: leave its permissions as
 they are.
+
+If the unit file has a line `Environment=REGISTRY_AUTH_FILE=...`, it is from
+before the image was public: delete that line, and then
+`/etc/containers/toskr-auth.json`, and tell the owner that the GitHub token
+in it can be revoked.
 
 If you were given a new unit file, write it as in step 6, with the
 `PublishPort` address the old one has. Then:
@@ -359,7 +353,6 @@ systemctl stop toskr.service
 rm -f /etc/containers/systemd/toskr.container
 systemctl daemon-reload
 podman rmi ghcr.io/theronconrey/ratatoskr:latest
-rm -f /etc/containers/toskr-auth.json
 # Destroys every wave and account. Ask the owner again before this line.
 rm -rf /var/lib/toskr
 # Copies made by updates, if any, are in /var/lib/toskr-backup-*.

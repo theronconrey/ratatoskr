@@ -4,23 +4,29 @@
 
 # Ratatoskr
 
-A collaboration and mail server in Rust: the features of Google Wave, built with the simple agent framework and easy interface of Novell's Hula mail server, targeting Fedora Server.
+A collaboration server in Rust with the features of Google Wave and the ease of Novell's Hula mail server: one binary, one setup command, one file of data. It targets Fedora Server.
 
 In Norse myth, Ratatoskr is the squirrel that runs the length of the world tree carrying messages between the eagle at its crown and the serpent at its root.
 
-## Status
+## Status: early preview
 
-Milestone one, in progress. The server stores waves in one SQLite file, syncs them live over WebSocket and serves a web client from its own binary: two people can edit one wave together, with threads, read state and formatting. Playback, search, email and packaging for Fedora are still to come. `docs/roadmap/plan.toml` has the goals, and `python3 scripts/gate.py status` says which are done.
+**0.1.0 is an early preview.** It is for trying out, with people you trust, on your own machine or a private network. It is not ready for the open internet or for anything you cannot afford to lose, and later versions may change anything. What is missing is under [Known limitations](#known-limitations).
 
-Two owner decisions shape everything that follows. Both are provisional: work proceeds on Apache-2.0 and Loro, and the owner confirms or changes them before the first release. Independent reviews are deferred to the same point. Until then nothing is published.
+What works today:
 
-1. **Licence.** AGPL allows building on the Stalwart mail server. A permissive licence means writing the mail session logic in this project on top of permissively licensed crates. See [docs/roadmap/decisions/licence.md](docs/roadmap/decisions/licence.md).
-2. **Editing engine.** A CRDT (Loro is the current recommendation) or a port of Wave's operational transformation. See [docs/roadmap/decisions/editing-engine.md](docs/roadmap/decisions/editing-engine.md).
+- **Waves, live.** Several people edit one wave at once in the browser and see each other's text and cursors as they type.
+- **Threads.** Replies under a message or inline at a point in its text, with bold, italic and links.
+- **Who may do what.** People are added to a wave and removed from it, with full or read-only access.
+- **Playback.** Step through everything that has happened to a wave.
+- **Search and contacts.** Results as you type, across the waves you are in.
+- **Unread state** for each message, and optional notifications by email.
+- **Easy to run.** One container under systemd, SQLite inside, no other services.
 
-## Trying it
+![A wave open in the web client: the list of waves on the left, a conversation with replies on the right](docs/assets/web-client.png)
 
-Nothing is released and nothing here is ready to be opened to a network. To
-try the server on your own machine, with Rust 1.97 or later:
+## Try it on your machine
+
+With Rust 1.97 or later and a C compiler:
 
 ```bash
 cargo build --release -p toskr
@@ -31,34 +37,26 @@ TOSKR_PASSWORD='another' target/release/toskr account add \
 target/release/toskr serve --store toskr.sqlite --domain example.org
 ```
 
-Then open <http://127.0.0.1:8080/> in two browsers, or one browser and a
-private window, sign in as each account, start a wave as one and add the
-other to it. The web client is inside the binary: there is nothing else to
-install. The server speaks plain HTTP and listens on this machine only
-unless told otherwise.
+Open <http://127.0.0.1:8080/> in two browsers, or one browser and a private window. Sign in as each account, start a wave as one and add the other to it.
 
-The History button on an open wave steps back and forward through
-everything that has happened to it, and returns to the wave as it is now.
+## Install it on Fedora Server 45
 
-The box above the list of waves searches your waves as you type, and the
-list under it keeps your contacts. The search index is the file beside the
-store with `.search` added to its name. It holds nothing the store does not:
-delete it while the server is stopped and the server builds it again when it
-starts, or run `toskr search rebuild --store toskr.sqlite --domain example.org`.
+[docs/operations/install.md](docs/operations/install.md) sets it up as a systemd service from the image `ghcr.io/theronconrey/ratatoskr`. To hand the work to an AI agent with a shell on the host, give it [the runbook](docs/operations/install-runbook-for-agents.md): the same steps, with a check after each.
 
-Under Notifications each person chooses whether to be told by email about
-changes to their waves: never, as they happen, hourly or daily. Sending
-that mail needs a relay, a signing key and a DNS record:
-`docs/operations/notification-mail.md` has the steps.
+More for whoever runs it: [limits on use](docs/operations/limits.md) and [notification mail](docs/operations/notification-mail.md).
 
-The server limits failed sign-ins, requests, updates, connections and mail:
-`docs/operations/limits.md` says how much, and how to change it. If the
-server is behind a reverse proxy, name the proxy with `--trusted-proxy`.
+## Known limitations
 
-`crates/toskr-server/web-test/two-browsers.mjs` drives the same check with
-two headless Chrome instances, if you have Node 22 or later and Chrome.
-`playback.mjs` beside it drives the history, and `search.mjs` search and
-contacts.
+- **No TLS.** The server speaks plain HTTP. Anything beyond a private network needs a reverse proxy that adds TLS in front of it.
+- **Accounts are made at the command line.** There is no sign-up, no password change or reset, and no way to delete an account yet.
+- **Notification mail has not been tried with a real provider.** It is tested only against the tests' own mail server.
+- **No participants by email.** Only people with an account on the server can take part in a wave. Email participants are planned for 0.2.0.
+- **Give accounts only to people you trust.** What an account may ask for is limited, but not how much it may store in all, and someone with a program of their own can send changes that damage a conversation they take part in.
+- **No private replies in the web client yet.** The server has them; the page does not.
+- **No attachments, robots, agent interface or federation yet.** They are later milestones in [the plan](docs/roadmap/plan.toml).
+- **The independent review of the code is not finished.** Two rounds are done and nothing rated high is known to be open. Smaller findings are in the plan's backlog.
+- **Back up by stopping.** Copy the data directory while the server is stopped; there is no online backup.
+- **x86_64 only** for the published image, and tried on Fedora Server 45 only.
 
 ## How work is done
 
@@ -73,19 +71,22 @@ python3 scripts/gate.py next        # the next goal to work on
 
 | Path | Contents |
 |---|---|
-| [crates/toskr](crates/toskr) | The server binary |
+| [crates/toskr](crates/toskr) | The binary: setup, accounts, and starting the server |
+| [crates/toskr-server](crates/toskr-server) | The live protocol over WebSocket, and the web client in `web/` |
+| [crates/toskr-wave](crates/toskr-wave) | The wave model: conversations, history, read state, access |
+| [crates/toskr-store](crates/toskr-store) | The SQLite store and the search index |
+| [crates/toskr-mail](crates/toskr-mail) | Notification mail: when, what, signing and delivery |
+| [deploy](deploy) | The container image and the systemd unit |
 | [docs/roadmap/plan.toml](docs/roadmap/plan.toml) | The plan: milestones, goals and their checks |
 | [scripts/gate.py](scripts/gate.py) | The gate tool that records and verifies receipts |
 | [docs/foundations.md](docs/foundations.md) | The foundations report: what the Wave and Hula code does, the Fedora 45 target, the Rust ecosystem, and the decisions to make first |
 | [docs/feature-checklist.csv](docs/feature-checklist.csv) | 53 features of Google's hosted Wave service, with a proposed build phase, whether open-source Wave had each one, and code to lean on |
-| [docs/research/](docs/research/) | The five sets of research notes behind the report, with sources |
+| [docs/research/](docs/research/) | The research notes, with sources |
 
-The checklist's "Code to leverage" column assumes a CRDT core and permissively licensed mail crates. It needs revising if either open decision goes the other way.
-
-## Goals
+## Where it is going
 
 - Wave's live threaded documents, with history playback and robots as participants
-- Email from the first release: notifications, and participants who are plain email addresses
+- Email throughout: notifications, and participants who are plain email addresses
 - AI agents as first-class participants, reached through MCP and an event stream
 - Hula's ease of operation: one binary, one setup command, no external database
 
@@ -93,4 +94,11 @@ The checklist's "Code to leverage" column assumes a CRDT core and permissively l
 
 - The original Hula and Bongo C source has not been located. The `bongo-project/bongo` repository on GitHub now holds a 2026 Go rewrite.
 - Whether open-source Wave in a Box included history playback is unconfirmed.
-- Fedora's SELinux and firewalld guidance could not be read from Fedora's documentation and needs checking on a real host.
+
+## Contributing, security, licence
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) says how to propose a change.
+- [SECURITY.md](SECURITY.md) says how to report a vulnerability in private.
+- Ratatoskr is under the [Apache License 2.0](LICENSE). The software it is built from has its own licences, in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+
+Most of the code was written by AI agents (Anthropic's Claude) under the owner's direction, through the gate described above; the commit history shows it. Google Wave, Apache Wave, Hula and Bongo are references for its design. None of their code is used, and none of them is connected with this project.

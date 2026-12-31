@@ -30,9 +30,6 @@ ReadOnly=true
 StopTimeout=20
 
 [Service]
-# The image is private: this is where `podman login --authfile` put the
-# token that may pull it.
-Environment=REGISTRY_AUTH_FILE=/etc/containers/toskr-auth.json
 # The server ends itself if it can no longer serve, to be started again.
 Restart=always
 RestartSec=2
