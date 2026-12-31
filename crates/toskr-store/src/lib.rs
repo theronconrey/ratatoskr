@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use argon2::Argon2;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 mod contacts;
@@ -1042,7 +1042,11 @@ impl Store {
         Self::prepare(Connection::open_in_memory()?, domain, None)
     }
 
-    fn prepare(conn: Connection, domain: &str, index: Option<&Path>) -> Result<Self> {
+    fn prepare(mut conn: Connection, domain: &str, index: Option<&Path>) -> Result<Self> {
+        // Whoever begins a change waits its turn at the start. Begun as a
+        // reader and turned writer halfway, it would fail at once if
+        // another program, such as `toskr account add`, was writing.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
         let domain = normalize_domain(domain)?;
         let found = read_schema_version(&conn)?;
         // Before anything is changed: bringing an older store up to date

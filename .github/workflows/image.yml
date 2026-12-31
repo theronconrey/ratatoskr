@@ -46,11 +46,19 @@ jobs:
           answered() { curl -fsS --max-time 5 http://127.0.0.1:8080/ | grep -qi '<title'; }
           for _ in $(seq 1 30); do answered && break; sleep 1; done
           answered
-          # Stopped and started again, it serves from the same data.
-          podman restart toskr
+          # Other commands on a running server go into its own container. In
+          # one of their own they would relabel its files away from it.
+          podman exec toskr toskr mail status --config /data/toskr.conf
+          echo only-for-this-trial | podman exec -i toskr toskr \
+            account add --config /data/toskr.conf bob@example.org Bob
+          # Asked to stop, it stops by itself: it is not killed.
+          podman stop -t 9 toskr
+          test "$(podman inspect --format '{{.State.ExitCode}}' toskr)" = 0
+          podman logs toskr | grep -q '^toskr: stopped$'
+          # Started again, it serves from the same data.
+          podman start toskr
           for _ in $(seq 1 30); do answered && break; sleep 1; done
           answered
-          podman run --rm "${how[@]}" toskr:ci mail status --config /data/toskr.conf
           podman logs toskr
           podman rm -f toskr
 

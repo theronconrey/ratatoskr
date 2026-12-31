@@ -5,10 +5,8 @@ Everything it keeps is in one directory of the host, `/var/lib/toskr`: its
 configuration, its store and its search index. Back that directory up and you
 have backed up the server.
 
-These steps have been tried in the hosted build, which runs the image the way
-the unit file does. They have not yet been run on a Fedora Server 45 host:
-that is the check `fedora-host` of goal G1.10, and what goes wrong there
-should be changed here.
+These steps were first run on a Fedora Server 45 host, with SELinux
+enforcing, on 2026-12-31, and corrected from what was found there.
 
 To hand the install to an agent with a shell on the host, give it
 [install-runbook-for-agents.md](install-runbook-for-agents.md), which has the
@@ -63,12 +61,37 @@ sudo podman run --rm -it -v /var/lib/toskr:/data:Z,U ghcr.io/theronconrey/ratato
 ```
 
 It reads the password as one line from the terminal. The address must be on
-the server's domain. Run it again for each person.
+the server's domain.
+
+This form, with a container of its own, is **only for before the server is
+started**. Once it runs, use the running container instead, for this and for
+every other `toskr` command:
+
+```
+sudo podman exec -it toskr toskr account add --config /data/toskr.conf them@example.org "Their Name"
+```
+
+A second container started with `-v /var/lib/toskr:/data:Z,U` takes the files'
+SELinux label for itself, and the running server can then not read its own
+store until it is restarted. It looks healthy meanwhile, and its log says
+`database is locked`.
 
 ## The unit
 
 Copy `deploy/toskr.container` from the repository to
-`/etc/containers/systemd/toskr.container`, then:
+`/etc/containers/systemd/toskr.container`. As it stands only the host itself
+can reach the server. To reach it from other machines on a private network,
+change its `PublishPort` line to the host's own private address, for example:
+
+```
+PublishPort=192.168.0.10:8080:8080
+```
+
+That line is what decides who can reach the server. The firewall does not:
+Podman passes a published port on before firewalld's list of open ports is
+looked at, so neither opening nor closing 8080 there changes anything. The
+address has to stay the host's: give it a fixed one, or a reservation in the
+router. Then:
 
 ```
 sudo systemctl daemon-reload
@@ -80,18 +103,11 @@ Quadlet turns the file into `toskr.service`. Because the file has an
 `[Install]` section, the service also starts at boot; there is no
 `systemctl enable` to run. The server speaks plain HTTP on port 8080.
 
-To reach it from other machines on a private network:
-
-```
-sudo firewall-cmd --permanent --add-port=8080/tcp
-sudo firewall-cmd --reload
-```
-
-Then open `http://<the server's address>:8080/` and sign in.
+Open `http://<the address you published it on>:8080/` and sign in.
 
 Plain HTTP is for a private network only. Before the server is reachable from
 the internet it needs TLS in front of it: a reverse proxy on the host, the
-port published on `127.0.0.1` only (`PublishPort=127.0.0.1:8080:8080`), and
+port published on `127.0.0.1` only, as the unit file has it, and
 `trusted-proxy <the proxy's address>` in `toskr.conf`, as
 [limits.md](limits.md) explains.
 
@@ -102,11 +118,18 @@ port published on `127.0.0.1` only (`PublishPort=127.0.0.1:8080:8080`), and
 | see what it says | `journalctl -u toskr` |
 | restart it | `sudo systemctl restart toskr` |
 | take a new image | pull as above, then restart |
-| see the mail queue | the `account add` line above with `mail status --config /data/toskr.conf` |
-| back it up | stop it, copy `/var/lib/toskr`, start it |
+| add a person | `sudo podman exec -it toskr toskr account add --config /data/toskr.conf ADDRESS NAME` |
+| see the mail queue | `sudo podman exec toskr toskr mail status --config /data/toskr.conf` |
+| back it up | `sudo systemctl stop toskr`, copy `/var/lib/toskr`, start it |
 
-The server ends itself if it can no longer serve, and systemd starts it
-again.
+Asked to stop, the server finishes what it is doing, closes its store and
+says `toskr: stopped` in its log.
+
+If the server stops on a fault, systemd starts it again. If it runs but
+cannot read or write its store, it stays up and tries again at each request:
+people see that the server has a problem, what they have written stays on
+their page, and the log says `store error`. If that does not pass by itself,
+restart it.
 
 ## Mail
 

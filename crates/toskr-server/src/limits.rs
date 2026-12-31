@@ -397,13 +397,19 @@ impl Guard {
         })
     }
 
-    /// Records that an attempt did not fail after all.
-    pub(crate) fn succeeded(&self, attempt: &Attempt) {
-        let now = (self.clock)();
+    /// Records that an attempt came to nothing through no fault of whoever
+    /// made it: it is not counted as a failure, nor as having signed in.
+    pub(crate) fn not_made(&self, attempt: &Attempt) {
         self.failed_by_address.give_back(attempt.from);
         if attempt.counted {
             self.failed_by_account.give_back(attempt.account.as_str());
         }
+    }
+
+    /// Records that an attempt did not fail after all.
+    pub(crate) fn succeeded(&self, attempt: &Attempt) {
+        let now = (self.clock)();
+        self.not_made(attempt);
         let _ = self.known.take((&attempt.account, attempt.from), now);
         let _ = self.per_account.take(attempt.account.as_str(), now);
     }

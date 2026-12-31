@@ -25,7 +25,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use toskr_mail::{MailConfig, Timing, Transport};
 use toskr_store::{Head, NotifyMode, Role, Store};
 use toskr_wave::HistoryEvent;
@@ -44,13 +44,59 @@ use crate::protocol::{
 
 /// Serves `store` to clients connecting to `listener` until the task is
 /// dropped or the listener fails. No notification mail is sent.
-pub async fn serve(listener: TcpListener, store: Store, limits: &Limits) -> std::io::Result<()> {
-    serve_hub(listener, Hub::start(store, limits)?).await
+///
+/// When `stop` resolves the server stops in order: it takes no more
+/// connections, lets each one finish the request it is on, finishes
+/// everything already asked of the store, and closes the store. What a
+/// client had not yet been answered for it sends again when it reconnects.
+pub async fn serve(
+    listener: TcpListener,
+    store: Store,
+    limits: &Limits,
+    stop: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    serve_hub(listener, Hub::start(store, limits)?, stop).await
 }
 
-async fn serve_hub(listener: TcpListener, hub: Hub) -> std::io::Result<()> {
-    let service = router(hub).into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, service).await
+/// How long connections, and a mail on its way, may take to finish once the
+/// server is stopping. Whatever manages the server allows it only so long
+/// in all: Podman kills it after ten seconds.
+const STOP_TIME: Duration = Duration::from_secs(5);
+
+async fn serve_hub(
+    listener: TcpListener,
+    hub: Hub,
+    stop: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let service = router(hub.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let mut told = hub.stopping.subscribe();
+    let serving = axum::serve(listener, service)
+        .with_graceful_shutdown(async move {
+            asked(&mut told).await;
+        })
+        .into_future();
+    tokio::pin!(serving);
+    let served = tokio::select! {
+        served = &mut serving => served,
+        () = stop => {
+            hub.stopping.send_replace(true);
+            // First the connections and the mail agent, so that nobody is
+            // refused what the store could still have taken.
+            let _ = tokio::time::timeout(STOP_TIME, async {
+                let _ = serving.await;
+                hub.stopping.closed().await;
+            })
+            .await;
+            Ok(())
+        }
+    };
+    hub.stop().await;
+    served
+}
+
+/// Resolves once the server is stopping.
+async fn asked(stopping: &mut watch::Receiver<bool>) {
+    let _ = stopping.wait_for(|stopping| *stopping).await;
 }
 
 /// How a server sends notification mail.
@@ -76,6 +122,7 @@ pub async fn serve_with_mail<T>(
     store: Store,
     mail: MailSetup<T>,
     limits: &Limits,
+    stop: impl Future<Output = ()>,
 ) -> std::io::Result<()>
 where
     T: Transport + Send + Sync + 'static,
@@ -89,7 +136,7 @@ where
         limits,
     )?;
     let agent = tokio::spawn(mail_rounds(hub.clone(), mail.transport, mail.every));
-    let served = serve_hub(listener, hub).await;
+    let served = serve_hub(listener, hub, stop).await;
     agent.abort();
     served
 }
@@ -105,14 +152,24 @@ fn unix_now() -> i64 {
 /// The mail agent's loop. The hub decides and records, on the thread that
 /// owns the store; the sending, which waits on the network, happens here.
 async fn mail_rounds<T: Transport>(hub: Hub, transport: T, every: Duration) {
+    let mut stopping = hub.stopping.subscribe();
     let mut rounds = tokio::time::interval(every);
     rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        rounds.tick().await;
+        tokio::select! {
+            biased;
+            () = asked(&mut stopping) => return,
+            _ = rounds.tick() => {}
+        }
         if let Err(err) = hub.notify(unix_now()).await {
             eprintln!("toskr-server: notification mail could not be made: {err}");
         }
         for mail in hub.due_mail(unix_now(), MAIL_ROUND).await {
+            // One being handed over is finished and recorded, so that it is
+            // not sent again; the rest keep until the server is back.
+            if *stopping.borrow() {
+                return;
+            }
             let outcome = transport.send(&mail).await;
             if let Err(err) = &outcome {
                 eprintln!(
@@ -215,6 +272,7 @@ async fn connection(mut socket: WebSocket, hub: Hub, place: Place) {
     // nothing is read, so what the client sends meanwhile stays with the
     // network, which holds only so much, and then with the client.
     let mut held: Option<(Message, Instant)> = None;
+    let mut stopping = session.hub.stopping.subscribe();
     let mut ping_at = now() + PING_EVERY;
     let mut pinged = false;
 
@@ -222,6 +280,8 @@ async fn connection(mut socket: WebSocket, hub: Hub, place: Place) {
         let signed_in = session.user.is_some();
         let take_at = held.as_ref().map_or(ping_at, |(_, at)| *at);
         let message = tokio::select! {
+            // What was read has been answered by now.
+            () = asked(&mut stopping) => break,
             incoming = socket.recv(), if held.is_none() => {
                 let Some(Ok(message)) = incoming else { break };
                 pinged = false;

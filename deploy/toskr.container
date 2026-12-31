@@ -15,13 +15,19 @@ ContainerName=toskr
 # Everything the server keeps: its configuration, its store and the search
 # index. Z labels it for SELinux; U hands it to the container's user.
 Volume=/var/lib/toskr:/data:Z,U
-# The web client and the live protocol, in plain HTTP: for a private network,
-# or for a reverse proxy on this host to put TLS in front of.
-PublishPort=8080:8080
+# The web client and the live protocol, in plain HTTP. As it stands, only this
+# host can reach them, which is right for a reverse proxy here that adds TLS.
+# For a private network, put this host's own private address in place of
+# 127.0.0.1. This line, and not the firewall, decides who can reach the
+# server: Podman lets a published port past firewalld's list of open ports.
+PublishPort=127.0.0.1:8080:8080
 Exec=serve --config /data/toskr.conf
 NoNewPrivileges=true
 DropCapability=ALL
 ReadOnly=true
+# Asked to stop, the server finishes what it is doing and closes its store,
+# in a few seconds at most.
+StopTimeout=20
 
 [Service]
 # The image is private: this is where `podman login --authfile` put the

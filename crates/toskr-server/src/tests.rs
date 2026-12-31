@@ -35,7 +35,7 @@ const EVE: &str = "eve@example.org";
 pub(crate) const FAULT_TITLE: &str = "\u{1}stop the hub";
 const PASSWORD: &str = "correct horse";
 const DOMAIN: &str = "example.org";
-const PATIENCE: Duration = Duration::from_secs(10);
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A running server over a store file that is removed afterwards.
 struct TestServer {
@@ -51,6 +51,8 @@ struct TestServer {
     /// handed over.
     mail: Arc<Mutex<Vec<QueuedMail>>>,
     task: tokio::task::JoinHandle<()>,
+    /// Asks the server to stop.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// A transport that keeps the mail it is given.
@@ -125,6 +127,13 @@ impl TestServer {
         let address = listener.local_addr().unwrap();
         let mail = Arc::new(Mutex::new(Vec::new()));
         let kept = Kept(Arc::clone(&mail));
+        let (stop_it, asked) = tokio::sync::oneshot::channel::<()>();
+        let stop = async move {
+            // A test that lets go of the sender has not asked.
+            if asked.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
         let task = tokio::spawn(async move {
             if with_mail {
                 let setup = crate::MailSetup {
@@ -147,12 +156,12 @@ impl TestServer {
                     transport: kept,
                     every: Duration::from_millis(40),
                 };
-                crate::serve_with_mail(listener, store, setup, &Limits::default())
+                crate::serve_with_mail(listener, store, setup, &Limits::default(), stop)
                     .await
                     .unwrap();
             } else {
                 let hub = Hub::start_guarded(store, None, guard).unwrap();
-                crate::serve_hub(listener, hub).await.unwrap();
+                crate::serve_hub(listener, hub, stop).await.unwrap();
             }
         });
         Self {
@@ -163,6 +172,7 @@ impl TestServer {
             private,
             mail,
             task,
+            stop: Some(stop_it),
         }
     }
 
@@ -3622,7 +3632,7 @@ async fn search_index_deleted_while_stopped_is_rebuilt_when_the_server_starts() 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        crate::serve(listener, store, &Limits::default())
+        crate::serve(listener, store, &Limits::default(), std::future::pending())
             .await
             .unwrap();
     });
@@ -3634,6 +3644,7 @@ async fn search_index_deleted_while_stopped_is_rebuilt_when_the_server_starts() 
         private: String::new(),
         mail: Arc::default(),
         task,
+        stop: None,
     };
     let mut ada = Client::signed_in(&server, ADA).await;
     assert_eq!(ada.finds("lisbon").await, [wave.as_str()]);
@@ -4709,4 +4720,126 @@ async fn a_stopped_hub_is_not_reported_as_a_wrong_password() {
         &bob.authenticate(BOB, PASSWORD).await,
         ErrorCode::Internal
     ));
+}
+
+#[tokio::test]
+async fn a_store_that_cannot_be_read_is_not_reported_as_a_wrong_password() {
+    let (server, _clock) = TestServer::start_limited(Limits {
+        sign_ins_per_address: 1,
+        ..Limits::default()
+    })
+    .await;
+    // Nothing can be read while another connection has the file to itself,
+    // as when the system refuses the server its own files.
+    let other = rusqlite::Connection::open(&server.path).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    // Twice, where one failure is all that is allowed: it is not counted.
+    for _ in 0..2 {
+        let mut ada = Client::connect(&server).await;
+        assert!(is_error(
+            &ada.authenticate(ADA, PASSWORD).await,
+            ErrorCode::Internal
+        ));
+    }
+    other.execute_batch("ROLLBACK").unwrap();
+    let mut ada = Client::signed_in(&server, ADA).await;
+    // What is no address at all is still a wrong address or password.
+    assert!(is_error(
+        &ada.authenticate("not an address", PASSWORD).await,
+        ErrorCode::BadCredentials
+    ));
+}
+
+#[tokio::test]
+async fn a_server_asked_to_stop_finishes_and_closes_the_store() {
+    let mut server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut document = ada.open(&server.wave).await;
+    document.add_blip("Just before the end").unwrap();
+    ada.submit(&server.wave, &mut document).await.unwrap();
+    // A connection that is open and idle does not hold it up.
+    let _idle = Client::connect(&server).await;
+    server.stop.take().unwrap().send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), &mut server.task)
+        .await
+        .expect("the server did not stop")
+        .unwrap();
+    // It takes no more connections, and lets go of the store: another can
+    // have the file to itself, with everything in it.
+    assert!(
+        tokio::net::TcpStream::connect(server.address)
+            .await
+            .is_err()
+    );
+    let other = rusqlite::Connection::open(&server.path).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE; ROLLBACK").unwrap();
+    drop(other);
+    server.assert_log_matches(&document);
+}
+
+#[tokio::test]
+async fn a_change_being_saved_when_the_server_is_asked_to_stop_is_answered() {
+    let mut server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut document = ada.open(&server.wave).await;
+    document.add_blip("On its way").unwrap();
+    // The store is busy, so that the change is still being saved when the
+    // server is asked to stop.
+    let other = rusqlite::Connection::open(&server.path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let stop = server.stop.take().unwrap();
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        stop.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        other.execute_batch("ROLLBACK").unwrap();
+    });
+    ada.submit(&server.wave, &mut document).await.unwrap();
+    ending.join().unwrap();
+    tokio::time::timeout(Duration::from_secs(4), &mut server.task)
+        .await
+        .expect("the server did not stop")
+        .unwrap();
+    server.assert_log_matches(&document);
+}
+
+#[tokio::test]
+async fn a_passing_store_fault_takes_no_open_wave_away() {
+    let server = TestServer::start().await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let mut document = ada.open(&server.wave).await;
+    let mut bob = Client::signed_in(&server, BOB).await;
+    let _bob_doc = bob.open(&server.wave).await;
+    document.add_blip("Written during the fault").unwrap();
+    let update = document.take_update().unwrap().unwrap();
+    let frame = |id| Frame {
+        kind: FrameKind::Update,
+        id,
+        wave: server.wave.clone(),
+        wavelet: ROOT_WAVELET.to_owned(),
+        header: Vec::new(),
+        payload: update.clone(),
+    };
+
+    let other = rusqlite::Connection::open(&server.path).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    // The server could not do it, which is not the same as Ada not being
+    // allowed to: a client told that would give the wave and the text up.
+    let id = ada.next_id();
+    ada.send_frame(&frame(id)).await;
+    assert!(is_error(&ada.next_control().await, ErrorCode::Internal));
+    other.execute_batch("ROLLBACK").unwrap();
+
+    // The same change is then taken, and Bob, who has the wave open
+    // still, is sent it.
+    let id = ada.next_id();
+    ada.send_frame(&frame(id)).await;
+    assert!(matches!(
+        ada.next_control().await,
+        ServerMessage::Submitted { logged: true, .. }
+    ));
+    match bob.next().await {
+        Incoming::Frame(frame) => assert_eq!(frame.payload, update),
+        other => panic!("expected the change, got {other:?}"),
+    }
 }

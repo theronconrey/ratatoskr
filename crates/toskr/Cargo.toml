@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 toskr-server = { path = "../toskr-server" }
 toskr-mail = { path = "../toskr-mail" }
 toskr-store = { path = "../toskr-store" }

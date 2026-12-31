@@ -95,8 +95,8 @@ export class Browser {
     return result.result.value;
   }
 
-  async until(expression, what) {
-    const deadline = Date.now() + 15000;
+  async until(expression, what, patience = 15000) {
+    const deadline = Date.now() + patience;
     for (;;) {
       if (await this.value(expression)) return;
       if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);

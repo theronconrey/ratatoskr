@@ -149,6 +149,31 @@ fn setup_writes_config_and_the_server_runs_from_it() {
         .to_owned();
     assert_eq!(get(&address, "/"), 200);
 
+    // Asked to stop, it stops by itself and says that it did: neither
+    // killed nor failed, which is what a service manager goes by.
+    #[cfg(unix)]
+    {
+        let mut server = running.server.take().unwrap();
+        let asked = std::time::Instant::now();
+        let told = Command::new("sh")
+            .args(["-c", &format!("kill -TERM {}", server.id())])
+            .status()
+            .unwrap();
+        assert!(told.success());
+        let status = loop {
+            if let Some(status) = server.try_wait().unwrap() {
+                break status;
+            }
+            if asked.elapsed() > Duration::from_secs(8) {
+                let _ = server.kill();
+                let _ = server.wait();
+                panic!("the server did not stop when asked to");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(0), "{status:?}");
+    }
+
     // A configuration that is not there is said to be so.
     let lost = toskr(&[
         "serve",

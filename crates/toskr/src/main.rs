@@ -5,7 +5,7 @@
 //! account in a store. `toskr search rebuild` builds the search index
 //! again from a store. The one-command setup for Fedora comes with G1.10.
 
-use std::io::BufRead;
+use std::io::{BufRead, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -359,7 +359,6 @@ fn with_config(
 /// which is made if it is not there, and which then holds all the server's
 /// data. A directory that already has a configuration is left as it is.
 fn setup(domain: &str, directory: &std::path::Path, listen: SocketAddr) -> Result<(), String> {
-    use std::io::Write as _;
     let domain = domain.trim().to_lowercase();
     if domain.is_empty() || domain.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("--domain needs the domain this server serves, such as example.org".to_owned());
@@ -723,22 +722,51 @@ fn serve(
         Some(args) => Some(mail_setup(&store.domain, args)?),
         None => None,
     };
-    let store = open(store)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|err| format!("could not start: {err}"))?;
     runtime.block_on(async {
+        // Before anything slow: until this is done, a request to stop is
+        // ignored where the server is a container's first process.
+        let stop = asked_to_stop().map_err(|err| format!("could not start: {err}"))?;
+        let store = open(store)?;
         let listener = tokio::net::TcpListener::bind(listen)
             .await
             .map_err(|err| format!("could not listen on {listen}: {err}"))?;
         let bound = listener.local_addr().map_err(|err| err.to_string())?;
         println!("{NAME}: serving on http://{bound}/");
         match mail {
-            Some(mail) => toskr_server::serve_with_mail(listener, store, mail, limits).await,
-            None => toskr_server::serve(listener, store, limits).await,
+            Some(mail) => toskr_server::serve_with_mail(listener, store, mail, limits, stop).await,
+            None => toskr_server::serve(listener, store, limits, stop).await,
         }
-        .map_err(|err| format!("the server stopped: {err}"))
+        .map_err(|err| format!("the server stopped: {err}"))?;
+        // Whoever read what this prints may have gone first.
+        let _ = writeln!(std::io::stdout(), "{NAME}: stopped");
+        Ok(())
+    })
+}
+
+/// Resolves when the server is asked to stop: by a service manager or
+/// container (SIGTERM), or from the keyboard (SIGINT).
+#[cfg(unix)]
+fn asked_to_stop() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn asked_to_stop() -> std::io::Result<impl Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
     })
 }
 

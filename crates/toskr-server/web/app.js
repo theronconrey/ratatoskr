@@ -512,6 +512,15 @@ async function openWave(wave, previous) {
       closeOnServer({ wave });
       return;
     }
+    if (previous && state.open === previous && serverTrouble(error)) {
+      // It was open before the connection was lost, and what was written
+      // meanwhile is only here: it stays on screen until it can be sent.
+      $("wave-problem").textContent = NOT_SAVED;
+      setTimeout(() => {
+        if (state.connection === connection && state.open === previous) openWave(wave, previous);
+      }, TRY_AGAIN);
+      return;
+    }
     closePlayback();
     // Neither the wave that was open before nor whatever part of this one
     // did open is in front of the user now.
@@ -631,14 +640,31 @@ async function changeParticipants(change) {
   }
 }
 
-// Sends what has changed in the open conversation. If the server refuses
-// it, the replica here holds something the server does not, so the wave is
-// fetched again.
+// How long to wait before trying again what the server could not do.
+const TRY_AGAIN = 3000;
+
+// Whether the server failed at something rather than refusing it: the same
+// request may well succeed later.
+function serverTrouble(error) {
+  return error instanceof ServerError && error.code === "internal";
+}
+
+const NOT_SAVED =
+  "The server has a problem and your latest changes are not saved yet. Keep this page open: they are sent again until they are.";
+
+// Sends what has changed in the open conversation. If the server cannot
+// take it now, what was written stays on screen and is sent again. If the
+// server refuses it, the replica here holds something the server never
+// will, so the wave is fetched again, and the refusal is shown.
 function pushRoot() {
   const open = state.open;
   if (!open) return;
   open.root.push().then(
     () => {
+      if (open.unsaved) {
+        open.unsaved = false;
+        if (state.open === open) $("wave-problem").textContent = "";
+      }
       // The history bar, if open, takes in what was just logged.
       if (state.open === open) extendPlayback();
       // And a search on screen is asked again, now that this is in it.
@@ -646,9 +672,19 @@ function pushRoot() {
     },
     (error) => {
       if (state.open !== open) return;
-      if (error instanceof ServerError) {
-        $("wave-problem").textContent = `Your change was not accepted: ${error.message}`;
-        openWave(open.wave, null);
+      if (serverTrouble(error)) {
+        open.unsaved = true;
+        $("wave-problem").textContent = NOT_SAVED;
+        clearTimeout(open.retry);
+        open.retry = setTimeout(() => {
+          if (state.open === open) pushRoot();
+        }, TRY_AGAIN);
+      } else if (error instanceof ServerError) {
+        openWave(open.wave, null).then(() => {
+          if (state.open?.wave === open.wave) {
+            $("wave-problem").textContent = `Your change was not accepted: ${error.message}`;
+          }
+        });
       }
     },
   );
@@ -1375,7 +1411,9 @@ $("sign-in-form").addEventListener("submit", async (event) => {
     $("sign-in-problem").textContent =
       error instanceof ServerError && error.code === "bad-credentials"
         ? "The address or password is wrong."
-        : error.message;
+        : serverTrouble(error)
+          ? "The server has a problem and could not check your password. Try again in a moment."
+          : error.message;
   }
 });
 

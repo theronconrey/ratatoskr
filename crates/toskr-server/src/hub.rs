@@ -19,7 +19,7 @@ use std::thread;
 use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use toskr_mail::{MailConfig, Outcome, Timing};
 use toskr_store::{
     CONVERSATION_PREFIX, NotificationSetting, NotifyMode, PasswordCheck, QueuedMail,
@@ -217,9 +217,11 @@ struct Credentials {
 }
 
 enum Command {
+    /// Do nothing after this: whatever was asked before it has been done.
+    Stop,
     Credentials {
         address: String,
-        reply: oneshot::Sender<Option<Credentials>>,
+        reply: oneshot::Sender<Result<Option<Credentials>, Refusal>>,
     },
     Open {
         conn: ConnId,
@@ -321,6 +323,11 @@ pub struct Hub {
     commands: Sender<Command>,
     next_conn: Arc<AtomicU64>,
     pub(crate) guard: Arc<Guard>,
+    /// Turns true when the server is to stop. Whatever has to finish first
+    /// holds a receiver of it until it has.
+    pub(crate) stopping: Arc<watch::Sender<bool>>,
+    /// Closed when the hub's thread has ended and the store is closed.
+    ended: watch::Receiver<()>,
 }
 
 impl Hub {
@@ -346,17 +353,31 @@ impl Hub {
         guard: Guard,
     ) -> std::io::Result<Self> {
         let (commands, inbox) = channel();
+        let (running, ended) = watch::channel(());
         thread::Builder::new()
             .name("toskr-hub".to_owned())
             .spawn(move || {
+                // Let go of last, after the store.
+                let _running = running;
                 let _end = EndWithHub;
                 run(&store, &inbox, mail.as_ref());
+                drop(store);
             })?;
         Ok(Self {
             commands,
             next_conn: Arc::new(AtomicU64::new(1)),
             guard: Arc::new(guard),
+            stopping: Arc::new(watch::Sender::new(false)),
+            ended,
         })
+    }
+
+    /// Stops the hub once it has done everything already asked of it, and
+    /// waits until the store is closed.
+    pub(crate) async fn stop(&self) {
+        self.send(Command::Stop);
+        // Nothing is ever sent: this waits for the thread to end.
+        while self.ended.clone().changed().await.is_ok() {}
     }
 
     pub(crate) fn new_connection(&self) -> ConnId {
@@ -386,10 +407,14 @@ impl Hub {
         let (reply, answer) = oneshot::channel();
         self.send(Command::Credentials { address, reply });
         let account = match answer.await {
-            Ok(Some(account)) => account,
-            Ok(None) => return SignIn::Wrong,
-            // The hub has stopped: that is not a wrong password.
-            Err(_) => return SignIn::Unavailable,
+            Ok(Ok(Some(account))) => account,
+            Ok(Ok(None)) => return SignIn::Wrong,
+            // The store could not be read, or the hub has stopped. That is
+            // not a wrong password, and does not count as one.
+            Ok(Err(_)) | Err(_) => {
+                self.guard.not_made(&attempt);
+                return SignIn::Unavailable;
+            }
         };
         let Credentials {
             check,
@@ -692,6 +717,7 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
     let mut open_wavelets: OpenWavelets<'_> = HashMap::new();
     while let Ok(command) = inbox.recv() {
         match command {
+            Command::Stop => break,
             Command::Credentials { address, reply } => {
                 let _ = reply.send(credentials(store, &address));
             }
@@ -904,14 +930,26 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
 }
 
 /// What signing in to the account at `address` needs, if there is one.
-fn credentials(store: &Store, address: &str) -> Option<Credentials> {
-    let check = store.password_check(address).ok().flatten()?;
-    let account = store.account(address).ok().flatten()?;
-    Some(Credentials {
-        check,
-        address: account.address,
-        name: account.display_name,
-    })
+/// Refused only if the store could not be read.
+fn credentials(store: &Store, address: &str) -> Result<Option<Credentials>, Refusal> {
+    // What cannot be an address is no account's.
+    let found = |err: StoreError| match err {
+        StoreError::InvalidAddress(_) => Ok(None),
+        err => Err(internal(err)),
+    };
+    let check = match store.password_check(address) {
+        Ok(Some(check)) => check,
+        Ok(None) => return Ok(None),
+        Err(err) => return found(err),
+    };
+    Ok(store
+        .account(address)
+        .map_err(internal)?
+        .map(|account| Credentials {
+            check,
+            address: account.address,
+            name: account.display_name,
+        }))
 }
 
 /// Counts a participant's unread blips in a wave, from the store: the
@@ -998,7 +1036,7 @@ fn presence(
     payload: Vec<u8>,
 ) -> Result<(), Refusal> {
     let open = open_wavelets.get_mut(name).ok_or(Refusal::Forbidden)?;
-    prune(store, name, open);
+    prune(store, name, open)?;
     let address = open
         .subscribers
         .iter()
@@ -1016,11 +1054,21 @@ fn presence(
 /// those who have been removed from it, or, for a participant's own
 /// wavelet, who no longer take part in the wave. The store is asked, so a
 /// removal counts however it was made.
-fn prune(store: &Store, name: &WaveletName, open: &mut OpenWavelet<'_>) {
-    // If the store cannot say, they are dropped too: sending a wave's
-    // changes to someone who may have been shut out is the worse mistake.
+///
+/// If the store cannot say, nobody is dropped and this fails, and the
+/// caller must then send them nothing. They are asked about again before
+/// anything is sent, so nobody shut out meanwhile is sent a wave's changes,
+/// and nobody who was not loses a wave they had open to a passing fault.
+fn prune(store: &Store, name: &WaveletName, open: &mut OpenWavelet<'_>) -> Result<(), Refusal> {
+    let mut shut_out = Vec::new();
+    for subscriber in &open.subscribers {
+        if !may_open(store, &subscriber.address, name)? {
+            shut_out.push(subscriber.conn);
+        }
+    }
     open.subscribers
-        .retain(|subscriber| may_open(store, &subscriber.address, name).unwrap_or(false));
+        .retain(|subscriber| !shut_out.contains(&subscriber.conn));
+    Ok(())
 }
 
 /// Changes who takes part in a conversation, and drops at once the
@@ -1078,7 +1126,11 @@ fn membership<'s>(
         if open_name.wave == name.wave
             && (open_name == name || open_name.wavelet.starts_with(USER_DATA_PREFIX))
         {
-            prune(store, open_name, open);
+            // The change is made. Should this fail, whoever it shut out is
+            // dropped before anything more is sent.
+            if let Err(Refusal::Internal(err)) = prune(store, open_name, open) {
+                eprintln!("toskr-server: could not see who may still read a wave: {err}");
+            }
         }
     }
     open_wavelets.retain(|_, open| !open.subscribers.is_empty());
@@ -1293,7 +1345,7 @@ fn submit(
     // Whoever has been shut out since they opened the wavelet is dropped
     // before anything is accepted from them or passed on to them.
     if let Some(open) = open_wavelets.get_mut(name) {
-        prune(store, name, open);
+        prune(store, name, open)?;
     }
     let open = open_wavelets
         .get_mut(name)
