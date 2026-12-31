@@ -66,6 +66,11 @@ pub const ACCOUNT_SHARE: u32 = 4;
 /// The bytes of an update that count as one update.
 pub const UPDATE_UNIT: usize = 4096;
 
+/// The time spent on the waves' one thread that counts as one more request.
+/// At the default of 300 requests a minute for a connection, and four times
+/// that for an account, no account can have more than two fifths of it.
+const REQUEST_TIME: Duration = Duration::from_millis(20);
+
 /// The longest to sleep before looking at the clock again. The tests move
 /// theirs.
 const LOOK_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 60_000 });
@@ -210,6 +215,7 @@ pub(crate) struct Guard {
     known: Counted,
     per_connection: Rate,
     per_account: Counted,
+    pub(crate) request_time: Duration,
     updates_per_connection: Rate,
     updates_per_account: Counted,
     connections_per_address: u32,
@@ -245,6 +251,7 @@ impl Guard {
                 limits.requests_per_minute.saturating_mul(ACCOUNT_SHARE),
                 minute,
             ),
+            request_time: REQUEST_TIME,
             updates_per_connection: Rate::new(limits.updates_per_minute, minute),
             updates_per_account: Counted::new(
                 limits.updates_per_minute.saturating_mul(ACCOUNT_SHARE),
@@ -291,6 +298,16 @@ impl Guard {
         let now = (self.clock)();
         connection.take(self.per_connection, now)?;
         self.per_account.take(account, now)
+    }
+
+    /// Counts what a request turned out to cost, so that a few that are slow
+    /// to answer use up as much as many that are not.
+    pub(crate) fn spent(&self, account: &str, time: Duration) {
+        let more = time.as_nanos() / self.request_time.as_nanos().max(1);
+        if more > 0 {
+            let more = u32::try_from(more).unwrap_or(u32::MAX);
+            self.per_account.book(account, (self.clock)(), more);
+        }
     }
 
     /// Counts an update of `bytes` bytes from `account` on a connection,

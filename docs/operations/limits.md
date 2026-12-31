@@ -102,6 +102,15 @@ changing who takes part, contacts and settings. Closing a wave does not.
 A request over the limit is not carried out and is answered with
 `rate-limited` and the time to wait. The connection stays open.
 
+A request that is slow to answer counts for more. Opening a wave, reading its
+history or unread messages, and searching use one more of the account's
+requests for every 20 ms they take, so a few costly ones cannot hold up
+everybody else any more than many cheap ones can. The list of waves is
+limited in another way: the unread counts in it are worked out again only
+for waves that have changed, and at most a tenth of the time goes into that
+for one account, after the first second. A wave whose turn has not come is
+listed with the count it had, or none if it was never counted.
+
 Signing in counts as one request of the account's. An account that has used
 all of its requests cannot sign in again until it has some.
 

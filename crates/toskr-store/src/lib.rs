@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use argon2::Argon2;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 mod contacts;
@@ -768,12 +768,24 @@ pub enum StoreError {
 }
 
 /// Makes an empty file that only its owner can read or write, if nothing is
-/// there yet. An empty file is an empty database to SQLite. If it cannot be
-/// made, opening it reports why.
+/// there yet, following links to where it belongs. An empty file is an empty
+/// database to SQLite. If it cannot be made, opening it reports why.
 fn create_private(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut path = path.to_path_buf();
+        // As many links as Linux itself follows.
+        for _ in 0..40 {
+            if path.exists() {
+                return;
+            }
+            // Nothing there, yet perhaps a link to where nothing is.
+            let Ok(target) = std::fs::read_link(&path) else {
+                break;
+            };
+            path = path.parent().unwrap_or(Path::new("")).join(target);
+        }
         let _ = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1034,7 +1046,14 @@ impl Store {
         // already there keeps the mode whoever runs the server gave it.
         create_private(path.as_ref());
         create_private(&index);
-        Self::prepare(Connection::open(path)?, domain, Some(&index))
+        // The path is a path, whatever it looks like: SQLite would take one
+        // that starts with `file:` as an address and open another file.
+        let flags = OpenFlags::default() & !OpenFlags::SQLITE_OPEN_URI;
+        Self::prepare(
+            Connection::open_with_flags(path, flags)?,
+            domain,
+            Some(&index),
+        )
     }
 
     /// Opens a store that lives only in memory, for tests and trials.
@@ -1384,6 +1403,20 @@ impl Store {
             .prepare("SELECT id FROM wavelet WHERE wave_id = ?1 ORDER BY id <> 'conv+root', id")?;
         let rows = query.query_map(params![wave_id], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
+    /// How much has ever been logged in a wave: the last position of each of
+    /// its logs, added up. Logs only grow, so two equal answers mean that
+    /// nothing in the wave has changed in between.
+    pub fn wave_position(&self, wave_id: &str) -> Result<u64> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM((SELECT MAX(c.seq) FROM wavelet_change c
+                                  WHERE c.wave_id = w.wave_id AND c.wavelet_id = w.id)), 0)
+             FROM wavelet w WHERE w.wave_id = ?1",
+            params![wave_id],
+            |row| row.get(0),
+        )?;
+        Ok(seq_from_sql(total))
     }
 
     /// Inserts a wavelet row. Returns whether it was new.

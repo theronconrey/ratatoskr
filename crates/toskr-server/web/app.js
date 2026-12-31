@@ -486,8 +486,8 @@ function leaveWave() {
 // opened. A reconnection opens what was open, wherever the address points.
 function movedOn(wave, previous) {
   if (previous) return false;
-  const routed = routedWave();
-  return routed !== null && routed !== wave;
+  // Another wave, or back to the list.
+  return routedWave() !== wave;
 }
 
 // Opens a wave: its main conversation, and this participant's own wavelet

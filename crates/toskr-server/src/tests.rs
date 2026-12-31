@@ -87,6 +87,8 @@ impl TestServer {
             trusted_proxy: Some([127, 0, 0, 1].into()),
             ..limits
         });
+        // Requests are counted here, not how long this machine takes.
+        guard.request_time = Duration::from_secs(3600);
         let (start, moved) = (Instant::now(), Arc::clone(&clock.0));
         guard.clock = Box::new(move || start + *moved.lock().unwrap());
         (guard, clock)
@@ -4919,4 +4921,26 @@ async fn stopping_waits_for_what_a_connection_is_doing() {
     drop(connection);
     serving.await.unwrap().unwrap();
     assert!(hub.has_ended());
+}
+
+#[tokio::test]
+async fn requests_that_are_slow_to_answer_count_for_more() {
+    let (mut guard, _clock) = TestServer::limited(Limits {
+        requests_per_minute: 25,
+        ..Limits::default()
+    });
+    // Anything at all takes longer than this: one request uses up what the
+    // account has.
+    guard.request_time = Duration::from_nanos(1);
+    let server = TestServer::start_inner(false, guard).await;
+    let mut ada = Client::signed_in(&server, ADA).await;
+    let _document = ada.open(&server.wave).await;
+    // What is counted by its number alone does not add to it, nor does one
+    // account's use count against another.
+    let mut bob = Client::signed_in(&server, BOB).await;
+    bob.waves().await;
+    bob.waves().await;
+    let id = ada.next_id();
+    ada.send(&ClientMessage::Waves { id }).await;
+    assert!(is_error(&ada.next_control().await, ErrorCode::RateLimited));
 }

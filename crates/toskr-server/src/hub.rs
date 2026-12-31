@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, watch};
@@ -25,7 +25,7 @@ use toskr_store::{
     CONVERSATION_PREFIX, NotificationSetting, NotifyMode, PasswordCheck, QueuedMail,
 };
 use toskr_store::{
-    Contact, Head, MAX_SEARCH_HITS, Role, SearchHit, Store, StoreError, USER_DATA_PREFIX,
+    Contact, Head, MAX_SEARCH_HITS, Role, SearchHit, Store, StoreError, USER_DATA_PREFIX, WaveMeta,
 };
 use toskr_wave::{HistoryEntry, Wave, WaveError, Wavelet};
 
@@ -174,6 +174,21 @@ pub(crate) struct Past {
 pub(crate) struct Submitted {
     pub logged: bool,
     pub head: Head,
+}
+
+impl Command {
+    /// Whose request it is, if it is one whose cost grows with what is in a
+    /// wave. (The wave list bounds its own: see [`waves`].)
+    fn asked_by(&self) -> Option<&str> {
+        match self {
+            Self::Open { address, .. }
+            | Self::Unread { address, .. }
+            | Self::History { address, .. }
+            | Self::HistoryAt { address, .. }
+            | Self::Search { address, .. } => Some(address),
+            _ => None,
+        }
+    }
 }
 
 /// Ends the process if the hub's thread stops on a fault. Without the hub
@@ -352,6 +367,8 @@ impl Hub {
         mail: Option<MailAgent>,
         guard: Guard,
     ) -> std::io::Result<Self> {
+        let guard = Arc::new(guard);
+        let spending = Arc::clone(&guard);
         let (commands, inbox) = channel();
         let (running, ended) = watch::channel(());
         thread::Builder::new()
@@ -360,13 +377,13 @@ impl Hub {
                 // Let go of last, after the store.
                 let _running = running;
                 let _end = EndWithHub;
-                run(&store, &inbox, mail.as_ref());
+                run(&store, &inbox, mail.as_ref(), &spending);
                 drop(store);
             })?;
         Ok(Self {
             commands,
             next_conn: Arc::new(AtomicU64::new(1)),
-            guard: Arc::new(guard),
+            guard,
             stopping: Arc::new(watch::Sender::new(false)),
             ended,
         })
@@ -712,7 +729,7 @@ struct Subscriber {
 
 type OpenWavelets<'s> = HashMap<WaveletName, OpenWavelet<'s>>;
 
-fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
+fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>, guard: &Guard) {
     // The search index holds nothing the store does not. Whatever it lacks,
     // because its file was deleted or a change was never indexed, is put
     // back before anything is served.
@@ -724,7 +741,10 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
         }
     }
     let mut open_wavelets: OpenWavelets<'_> = HashMap::new();
+    let mut counts = UnreadCounts::default();
     while let Ok(command) = inbox.recv() {
+        let asked_by = command.asked_by().map(str::to_owned);
+        let began = Instant::now();
         match command {
             Command::Stop => break,
             Command::Credentials { address, reply } => {
@@ -798,7 +818,7 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
                 ));
             }
             Command::Waves { address, reply } => {
-                let _ = reply.send(waves(store, &address));
+                let _ = reply.send(waves(store, &mut counts, &address, Instant::now()));
             }
             Command::CreateWave {
                 address,
@@ -935,6 +955,9 @@ fn run(store: &Store, inbox: &Receiver<Command>, mail: Option<&MailAgent>) {
                 });
             }
         }
+        if let Some(account) = asked_by {
+            guard.spent(&account, began.elapsed());
+        }
     }
 }
 
@@ -976,29 +999,100 @@ fn unread(store: &Store, address: &str, wave: &str) -> Result<UnreadBlips, Refus
 }
 
 /// The waves a participant takes part in, each with its unread count.
-fn waves(store: &Store, address: &str) -> Result<Vec<WaveSummary>, Refusal> {
-    store
-        .waves_of(address)
-        .map_err(internal)?
+///
+/// Counting takes the longest, and the waves are whatever anybody has added
+/// the participant to. So a count is kept for as long as its wave does not
+/// change, and only so much time goes into counting again: a wave that is
+/// not reached is listed with the count it had, or none, and has its turn at
+/// a later listing. The most recently changed come first.
+fn waves(
+    store: &Store,
+    counts: &mut UnreadCounts,
+    address: &str,
+    now: Instant,
+) -> Result<Vec<WaveSummary>, Refusal> {
+    let listed = store.waves_of(address).map_err(internal)?;
+    let counted = counts.of(address, now);
+    let mut before = std::mem::take(&mut counted.waves);
+    listed
         .into_iter()
         .map(|wave| {
-            // A wave that cannot be read is still listed, so that one of
-            // them does not take the whole list away; it counts nothing
-            // unread, and the fault is in the server's log.
-            let unread = Wave::open(store, &wave.id)
-                .and_then(|open| open.unread_count(address))
-                .unwrap_or_else(|err| {
+            let position = store.wave_position(&wave.id).map_err(internal)?;
+            let known = before.remove(&wave.id);
+            if let Some((at, unread)) = known
+                && (at == position || counted.time.is_zero())
+            {
+                counted.waves.insert(wave.id.clone(), (at, unread));
+                return Ok(summary(wave, unread));
+            }
+            if counted.time.is_zero() {
+                return Ok(summary(wave, 0));
+            }
+            let began = Instant::now();
+            let read = Wave::open(store, &wave.id).and_then(|open| open.unread_count(address));
+            counted.time = counted.time.saturating_sub(began.elapsed());
+            let unread = match read {
+                Ok(unread) => {
+                    counted.waves.insert(wave.id.clone(), (position, unread));
+                    unread
+                }
+                // A wave that cannot be read is still listed, so that one
+                // of them does not take the whole list away; it counts
+                // nothing unread, and the fault is in the server's log.
+                Err(err) => {
                     eprintln!("toskr-server: wave {} could not be read: {err}", wave.id);
                     0
-                });
-            Ok(WaveSummary {
-                unread,
-                id: wave.id,
-                title: wave.title,
-                updated_at: wave.updated_at,
-            })
+                }
+            };
+            Ok(summary(wave, unread))
         })
         .collect()
+}
+
+fn summary(wave: WaveMeta, unread: u64) -> WaveSummary {
+    WaveSummary {
+        unread,
+        id: wave.id,
+        title: wave.title,
+        updated_at: wave.updated_at,
+    }
+}
+
+/// The unread counts last worked out for the wave lists.
+#[derive(Default)]
+struct UnreadCounts {
+    accounts: HashMap<String, AccountCounts>,
+}
+
+struct AccountCounts {
+    /// Wave id to the wave's position when it was counted, and the count.
+    waves: HashMap<String, (u64, u64)>,
+    /// The time that may still go into counting for this account.
+    time: Duration,
+    at: Instant,
+}
+
+/// The most time that goes into one account's counts at once, and what part
+/// of the time after that.
+const COUNTING_TIME: Duration = Duration::from_secs(1);
+const COUNTING_SHARE: u32 = 10;
+
+impl UnreadCounts {
+    /// An account's counts, with the time that has come free since.
+    fn of(&mut self, address: &str, now: Instant) -> &mut AccountCounts {
+        let counts = self
+            .accounts
+            .entry(address.to_owned())
+            .or_insert_with(|| AccountCounts {
+                waves: HashMap::new(),
+                time: COUNTING_TIME,
+                at: now,
+            });
+        let free = now.saturating_duration_since(counts.at) / COUNTING_SHARE;
+        counts.time = (counts.time + free).min(COUNTING_TIME);
+        counts.at = now;
+        counts
+    }
 }
 
 /// The longest title a wave can be given, in bytes.
@@ -1397,4 +1491,67 @@ fn submit(
         subscriber.conn == conn || subscriber.updates.send(Arc::clone(&frame)).is_ok()
     });
     Ok(Submitted { logged: true, head })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADA: &str = "ada@example.org";
+    const BOB: &str = "bob@example.org";
+
+    fn unread(listed: &[WaveSummary], title: &str) -> u64 {
+        listed
+            .iter()
+            .find(|wave| wave.title == title)
+            .unwrap()
+            .unread
+    }
+
+    #[test]
+    fn counting_unread_messages_takes_a_bounded_part_of_the_time() {
+        let store = Store::open_in_memory("example.org").unwrap();
+        for (address, name) in [(ADA, "Ada"), (BOB, "Bob")] {
+            store
+                .create_account(address, name, "correct horse")
+                .unwrap();
+        }
+        let made: Vec<Wave<'_>> = ["One", "Two"]
+            .map(|title| {
+                let wave = Wave::create(&store, title, ADA).unwrap();
+                let mut root = wave.root().unwrap();
+                root.add_participant(ADA, BOB).unwrap();
+                root.add_blip(ADA, "News").unwrap();
+                wave
+            })
+            .into_iter()
+            .collect();
+        let start = Instant::now();
+        let mut counts = UnreadCounts::default();
+        let mut list = |after: Duration, spend: bool| {
+            if spend {
+                counts.of(BOB, start + after).time = Duration::ZERO;
+            }
+            waves(&store, &mut counts, BOB, start + after).unwrap()
+        };
+        // With no time to count in, the waves are listed all the same.
+        let listed = list(Duration::ZERO, true);
+        assert_eq!((unread(&listed, "One"), unread(&listed, "Two")), (0, 0));
+        // Time comes free as it passes, and then they are counted.
+        let listed = list(Duration::from_secs(60), false);
+        assert_eq!((unread(&listed, "One"), unread(&listed, "Two")), (1, 1));
+        // A wave that has changed keeps its count until there is time.
+        made[0].root().unwrap().add_blip(ADA, "More").unwrap();
+        let listed = list(Duration::from_secs(60), true);
+        assert_eq!((unread(&listed, "One"), unread(&listed, "Two")), (1, 1));
+        let listed = list(Duration::from_secs(120), false);
+        assert_eq!((unread(&listed, "One"), unread(&listed, "Two")), (2, 1));
+        // Reading is a change too, and one that has not changed costs
+        // nothing to list: its count is there with no time left.
+        made[0].mark_read(BOB).unwrap();
+        let listed = list(Duration::from_secs(180), false);
+        assert_eq!((unread(&listed, "One"), unread(&listed, "Two")), (0, 1));
+        let listed = list(Duration::from_secs(180), true);
+        assert_eq!((unread(&listed, "One"), unread(&listed, "Two")), (0, 1));
+    }
 }

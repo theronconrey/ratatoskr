@@ -369,3 +369,25 @@ fn the_files_of_a_new_store_are_their_owners_alone() {
     assert_eq!(mode, 0o640);
     cleanup();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_store_is_private_whatever_its_path_looks_like() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = std::env::temp_dir().join(format!("toskr-store-paths-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir(&directory).unwrap();
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    // A name that SQLite could take for an address is a name.
+    let odd = directory.join("file:odd.sqlite");
+    drop(Store::open(&odd, "example.org").unwrap());
+    assert_eq!(mode(&odd), 0o600);
+    assert!(std::fs::metadata(&odd).unwrap().len() > 0);
+    // A link to a file that is not there yet.
+    let link = directory.join("link.sqlite");
+    std::os::unix::fs::symlink("real.sqlite", &link).unwrap();
+    drop(Store::open(&link, "example.org").unwrap());
+    assert_eq!(mode(&directory.join("real.sqlite")), 0o600);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
