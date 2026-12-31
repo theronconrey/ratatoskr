@@ -117,7 +117,7 @@ port published on `127.0.0.1` only, as the unit file has it, and
 |---|---|
 | see what it says | `journalctl -u toskr` |
 | restart it | `sudo systemctl restart toskr` |
-| take a new image | pull as above, then restart |
+| take a new image | pull as above, stop, copy `/var/lib/toskr`, start: "To update" in [the runbook](install-runbook-for-agents.md) has each step |
 | add a person | `sudo podman exec -it toskr toskr account add --config /data/toskr.conf ADDRESS NAME` |
 | see the mail queue | `sudo podman exec toskr toskr mail status --config /data/toskr.conf` |
 | back it up | `sudo systemctl stop toskr`, copy `/var/lib/toskr`, start it |

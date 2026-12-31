@@ -30,7 +30,8 @@ owner and wait.
 - Never print, log, echo or paste the token or the password, and never put
   either on a command line. Read them from their files as shown.
 - Never run `setup` when `/var/lib/toskr/toskr.conf` exists, and never delete
-  or empty `/var/lib/toskr`. If it already holds anything, stop and report.
+  or empty `/var/lib/toskr`. If it already holds anything, stop and report;
+  if a server is installed there already, you want "To update" below instead.
 - Do not disable or relax SELinux, and do not turn off the firewall.
 - The server speaks plain HTTP. Publish it on the host's private address only,
   never on every address and never on a public one. The unit file decides
@@ -248,11 +249,14 @@ systemctl is-active toskr.service
 journalctl -u toskr.service -n 40 --no-pager | grep -E 'toskr: stopped|SIGKILL|Failed with result'
 curl -fsS --max-time 10 http://HOST_ADDRESS:8080/ | grep -i -c '<title>'
 podman exec toskr toskr mail status --config /data/toskr.conf
-ausearch -m avc -ts recent 2>/dev/null | grep -c toskr
+ausearch --input-logs -m avc -ts recent </dev/null 2>/dev/null | grep -c toskr
 ```
 
 Check: `active`; a line `toskr: stopped`, and none with `SIGKILL` or `Failed
-with result`; `1`; the zero mail counts; and `0` SELinux denials.
+with result`; `1`; the zero mail counts; and `0` SELinux denials. Keep
+`--input-logs` and `</dev/null` as they are: without them `ausearch` reads
+the script it is part of when the steps are sent over `ssh`, finds nothing,
+and says `0` whatever has happened.
 
 Do not reboot the host unless the owner asks you to. If they do, repeat the
 checks of this step, except the one for `toskr: stopped`, after it comes back.
@@ -286,7 +290,7 @@ systemctl status toskr.service --no-pager | head -20
 journalctl -u toskr.service -n 60 --no-pager
 podman ps -a --filter name=toskr
 ls -lZ /var/lib/toskr
-ausearch -m avc -ts recent 2>/dev/null | tail -20
+ausearch --input-logs -m avc -ts recent </dev/null 2>/dev/null | tail -20
 ```
 
 Known trouble and the one thing to try for each:
@@ -298,6 +302,52 @@ Known trouble and the one thing to try for each:
 | The service starts and stops in a loop | The server refuses its configuration or store. | Report the journal. Do not edit `toskr.conf`. |
 | `curl` cannot connect but the service is active | The port is not published. | `podman port toskr` and report. |
 | Pull fails at start with `unauthorized` | The service cannot read the registry login. | Check that `/etc/containers/toskr-auth.json` exists and is mode 600, then start again. |
+
+## To update a server that is already installed
+
+This replaces the image, and the unit file if it has changed, and keeps the
+data. Do steps 1 to 10 for a first install only. The registry login from the
+first install is still in place.
+
+```
+sudo -i
+```
+
+```
+IMAGE=ghcr.io/theronconrey/ratatoskr:latest
+podman image inspect "$IMAGE" --format '{{.Digest}} {{.Created}}'
+podman pull --authfile /etc/containers/toskr-auth.json "$IMAGE"
+podman image inspect "$IMAGE" --format '{{.Digest}} {{.Created}}'
+systemctl stop toskr.service
+BACKUP=/var/lib/toskr-backup-$(date -u +%Y%m%dT%H%M%SZ)
+cp -a /var/lib/toskr "$BACKUP" && ls -l "$BACKUP"
+```
+
+Check: the digest changed (if not, there is nothing newer: start the service
+again and say so), the service has stopped, and the copy holds
+`toskr.conf`, `store.sqlite` and `store.sqlite.search`. The copy holds
+everything people wrote and the password hashes: leave its permissions as
+they are.
+
+If you were given a new unit file, write it as in step 6, with the
+`PublishPort` address the old one has. Then:
+
+```
+systemctl daemon-reload
+systemctl start toskr.service
+```
+
+Then do the checks of steps 7, 8 and 9. Mail counts need not be zero on a
+server in use. Report both digests, the name of the copy, and the checks, and
+ask the owner to see that a wave they know is there with its text.
+
+To go back, only if the owner asks: a newer version may have changed the
+store in a way an older one refuses, so the old image needs the old data, and
+whatever was written since the update is lost. Stop the service, move
+`/var/lib/toskr` aside (do not delete it), copy the backup to
+`/var/lib/toskr` with `cp -a`, put `ghcr.io/theronconrey/ratatoskr@` and the
+old digest in the unit file's `Image=` line, then `systemctl daemon-reload`
+and start.
 
 ## To undo everything
 
@@ -312,4 +362,5 @@ podman rmi ghcr.io/theronconrey/ratatoskr:latest
 rm -f /etc/containers/toskr-auth.json
 # Destroys every wave and account. Ask the owner again before this line.
 rm -rf /var/lib/toskr
+# Copies made by updates, if any, are in /var/lib/toskr-backup-*.
 ```
