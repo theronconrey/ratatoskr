@@ -16,7 +16,7 @@
 
 [meta]
 version = 1
-updated = "2026-12-30"  # G1.10 moved ahead of the email-participant goals
+updated = "2026-12-31"  # R.6: 0.1.0 as an early preview; email participants are 0.2.0
 context = "docs/foundations.md"
 
 # ============================================================== milestones
@@ -49,7 +49,8 @@ status = "planned"
 
 # Owner override, 2026-12-17: to keep moving, independent reviews and the
 # owner's sign-off on the licence and the editing engine are deferred to this
-# milestone. Nothing is released until it is closed.
+# milestone. Nothing is released until it is closed, with one exception the
+# owner made on 2026-12-31: 0.1.0, an early preview, whose exit goal is R.6.
 [[milestone]]
 id = "MR"
 title = "Release readiness: deferred reviews and decision sign-off"
@@ -1315,11 +1316,63 @@ paths = ["crates", "docs/operations", "Cargo.toml", "Cargo.lock"]
   timeout = 3600
 
 [[goal]]
+id = "R.6"
+milestone = "MR"
+title = "0.1.0 early preview ready to publish"
+outcome = "What works today can be published as 0.1.0, labelled an early preview: the licence and the notices of what it is built from are in the repository and the image, the documents say what is missing or untested, nothing private is in the history, and the owner has said to publish it. Email participants (G1.9a to G1.9d) are left for 0.2.0. Added with the owner's approval on 2026-12-31."
+depends = ["R.1", "R.2"]
+paths = ["README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt", "Cargo.toml", "Cargo.lock", "crates", "deploy", "docs/operations", "scripts/third_party.py", ".github/workflows/image.yml"]
+
+  [[goal.check]]
+  id = "version"
+  desc = "the binary says it is 0.1.0 and the changelog has an entry for it"
+  run = "cargo run -q -p toskr --locked -- --version | grep -Eq '^toskr 0\\.1\\.0( |$)' && grep -Eq '^## 0\\.1\\.0' CHANGELOG.md"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "licence"
+  desc = "LICENSE is the unaltered Apache-2.0 text and every crate of the workspace declares it"
+  run = "echo 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30  LICENSE' | sha256sum -c --quiet && test \"$(grep -l '^license.workspace = true' crates/*/Cargo.toml | wc -l)\" = \"$(ls crates/*/Cargo.toml | wc -l)\" && grep -q '^license = \"Apache-2.0\"' Cargo.toml"
+
+  [[goal.check]]
+  id = "notices"
+  desc = "the notices list exactly the crates the binary is built from, with their licences, and the image carries them"
+  run = "python3 scripts/third_party.py --check && grep -q 'THIRD-PARTY-NOTICES.txt' deploy/Containerfile"
+  timeout = 1800
+
+  [[goal.check]]
+  id = "documents"
+  desc = "the README says it is an early preview and links the known limitations, and there are ways to contribute and to report a vulnerability"
+  run = "grep -qi 'early preview' README.md && grep -q '^## Known limitations' README.md && grep -qi 'real provider' README.md && test -s CONTRIBUTING.md && test -s SECURITY.md"
+
+  [[goal.check]]
+  id = "suite"
+  desc = "formatting, clippy and all tests pass"
+  run = "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  timeout = 3600
+
+  [[goal.check]]
+  id = "nothing-private"
+  kind = "manual"
+  desc = "every commit reachable from main was searched for credentials, private keys, personal addresses and the owner's host; what was found and why it may stay is written down"
+
+  [[goal.check]]
+  id = "image"
+  kind = "manual"
+  desc = "the image was built and tried by the hosted workflow from the commit to be released, or one that differs from it only in receipts"
+
+  [[goal.check]]
+  id = "owner"
+  kind = "manual"
+  by = "owner"
+  desc = "the owner says, in their own words, to publish 0.1.0"
+
+[[goal]]
 id = "R.GATE"
 milestone = "MR"
 title = "Release readiness exit gate"
 outcome = "Every goal of release readiness is closed, and every closed goal of every milestone still passes its checks at one commit. Added with the owner's approval on 2026-12-30."
-depends = ["R.1", "R.2", "R.3", "R.4", "R.5"]
+depends = ["R.1", "R.2", "R.3", "R.4", "R.5", "R.6"]
 paths = ["crates", "Cargo.toml", "Cargo.lock", "scripts", "docs/roadmap/plan.toml"]
 
   [[goal.check]]

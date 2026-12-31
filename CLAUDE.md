@@ -31,19 +31,21 @@ milestone `MR` (release readiness) closes:
 
 - Goals are marked `review = "none"`. Command checks and manual checks still
   apply in full.
-- Work proceeds on **Apache-2.0** and **Loro** as provisional choices. Do not
-  add AGPL or other copyleft dependencies.
-- Nothing is published or released. One exception, allowed by the owner on
-  2026-12-30: a private container image in GitHub's registry, built by hand,
-  for the owner's own host.
+- The licence is **Apache-2.0** and the engine **Loro**: the owner decided both
+  on 2026-12-31. Do not add AGPL or other copyleft dependencies.
+- Nothing is published or released, with one exception the owner made on
+  2026-12-31: **0.1.0, an early preview**, with its image public in GitHub's
+  registry. Goal `R.6` is its exit gate and needs the owner's word to publish.
+  Email participants (`G1.9a` to `G1.9d`) are for 0.2.0.
 
 The deferred work is goals `R.1` to `R.4` in `docs/roadmap/plan.toml`. The same
-milestone holds `R.5` (limits on work and mail) and its exit gate `R.GATE`.
+milestone holds `R.5` (limits on work and mail), `R.6` (the 0.1.0 preview) and
+its exit gate `R.GATE`.
 
 ## Owner decisions
 
 `docs/roadmap/decisions/` holds the choices only the owner makes. Do not mark
-one decided, add a `LICENSE` file, or attest an `owner` check on the owner's
+one decided, change the `LICENSE`, or attest an `owner` check on the owner's
 behalf. Record a recommendation and ask.
 
 ## Background

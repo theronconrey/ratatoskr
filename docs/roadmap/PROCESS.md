@@ -172,8 +172,14 @@ independent reviews and the owner's sign-off on the licence and the editing
 engine are deferred. Goals carry `review = "none"`, the two decisions are
 `provisional`, and the deferred work is collected in milestone `MR` (goals
 `R.1` to `R.4`, with `R.5` for limits and the exit gate `R.GATE`), which must
-close before anything is released. Command checks
-and manual checks are not relaxed.
+close before anything is released, with the one exception below. Command
+checks and manual checks are not relaxed.
+
+On 2026-12-31 the owner chose to publish what works as **0.1.0, an early
+preview**, before that milestone closes, and to leave email participants
+(`G1.9a` to `G1.9d`) for 0.2.0. Goal `R.6` is its exit gate and holds its own
+checks. The reviews that are not finished (`R.3`, `R.4`) stay open and must
+close before any release that is not labelled a preview.
 
 To end the override, remove `review = "none"` from goals not yet closed.
 
@@ -207,7 +213,8 @@ the one for the last commit of that goal.
 - Never rewrite gated history: no squash merges, no rebasing pushed work, no
   force-pushes. A receipt counts only while HEAD descends from its commit.
 - Releases are annotated tags on `main`, made after a milestone gate closes
-  and the version is bumped.
+  and the version is bumped. A preview is tagged after its own exit goal
+  closes (`R.6` for 0.1.0).
 
 ## Commands
 
