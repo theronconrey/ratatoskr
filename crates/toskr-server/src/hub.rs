@@ -372,6 +372,12 @@ impl Hub {
         })
     }
 
+    /// Whether the hub's thread has ended and the store is closed.
+    #[cfg(test)]
+    pub(crate) fn has_ended(&self) -> bool {
+        self.ended.has_changed().is_err()
+    }
+
     /// Stops the hub once it has done everything already asked of it, and
     /// waits until the store is closed.
     pub(crate) async fn stop(&self) {

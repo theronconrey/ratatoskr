@@ -4843,3 +4843,61 @@ async fn a_passing_store_fault_takes_no_open_wave_away() {
         other => panic!("expected the change, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn stopping_waits_for_connections_and_for_the_store() {
+    // Only for its store file; the server under test is started below.
+    let made = TestServer::start().await;
+    let hub = Hub::start_guarded(made.store(), None, Guard::new(&Limits::default())).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, asked) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(crate::serve_hub(listener, hub.clone(), async move {
+        let _ = asked.await;
+    }));
+    let (_idle, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
+        .await
+        .unwrap();
+
+    // The store is busy, and something other than a connection waits on it.
+    let other = rusqlite::Connection::open(&made.path).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let asking = hub.clone();
+    let asker = tokio::spawn(async move {
+        asking
+            .authenticate([127, 0, 0, 1].into(), ADA.to_owned(), PASSWORD.to_owned())
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!serving.is_finished(), "it stopped with the store in use");
+    // The connections are let go of first, while the store can still
+    // answer them.
+    assert_eq!(hub.stopping.receiver_count(), 0);
+    assert!(!hub.has_ended());
+    other.execute_batch("ROLLBACK").unwrap();
+    serving.await.unwrap().unwrap();
+    assert!(hub.has_ended());
+    // What was asked before the end was answered.
+    assert!(matches!(
+        asker.await.unwrap(),
+        crate::hub::SignIn::Done { .. }
+    ));
+}
+
+#[tokio::test]
+async fn stopping_waits_for_what_a_connection_is_doing() {
+    let made = TestServer::start().await;
+    let hub = Hub::start_guarded(made.store(), None, Guard::new(&Limits::default())).unwrap();
+    // As a connection does for as long as it lasts.
+    let connection = hub.stopping.subscribe();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let serving = tokio::spawn(crate::serve_hub(listener, hub.clone(), async {}));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(*connection.borrow());
+    assert!(!hub.has_ended(), "the store was closed under a connection");
+    drop(connection);
+    serving.await.unwrap().unwrap();
+    assert!(hub.has_ended());
+}
