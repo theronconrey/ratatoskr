@@ -14,13 +14,13 @@
 //! by a newer version of the server is refused instead of being read wrongly.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::Argon2;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 mod contacts;
@@ -767,6 +767,17 @@ pub enum StoreError {
     SearchIndex { path: String, reason: String },
 }
 
+/// The path in a form that SQLite takes for a path. One that starts with
+/// `file:` it would take for an address, and open another file than the one
+/// named; the SQLite built in here does so whatever flags it is given.
+fn plain(path: &Path) -> PathBuf {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"file:") {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Makes an empty file that only its owner can read or write, if nothing is
 /// there yet, following links to where it belongs. An empty file is an empty
 /// database to SQLite. If it cannot be made, opening it reports why.
@@ -1039,21 +1050,15 @@ impl Store {
     /// The search index is kept beside it, in the file
     /// [`Store::search_index_path`] names, and is made if it is not there.
     pub fn open(path: impl AsRef<Path>, domain: &str) -> Result<Self> {
-        let index = search::index_path(path.as_ref());
+        let path = plain(path.as_ref());
+        let index = search::index_path(&path);
         // The store holds everything written and the password hashes; the
         // index holds the text again. Both are made readable by their
         // owner alone, and SQLite gives its journals the same mode. A file
         // already there keeps the mode whoever runs the server gave it.
-        create_private(path.as_ref());
+        create_private(&path);
         create_private(&index);
-        // The path is a path, whatever it looks like: SQLite would take one
-        // that starts with `file:` as an address and open another file.
-        let flags = OpenFlags::default() & !OpenFlags::SQLITE_OPEN_URI;
-        Self::prepare(
-            Connection::open_with_flags(path, flags)?,
-            domain,
-            Some(&index),
-        )
+        Self::prepare(Connection::open(&path)?, domain, Some(&index))
     }
 
     /// Opens a store that lives only in memory, for tests and trials.
@@ -2522,7 +2527,6 @@ fn hash_password(password: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;

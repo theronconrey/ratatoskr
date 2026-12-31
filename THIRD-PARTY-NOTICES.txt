@@ -21,10 +21,12 @@ The Rust Project Contributors, with the parts it is made of under their own
 permissive licences. https://github.com/rust-lang/rust/blob/master/COPYRIGHT
 
 loro-crdt 1.21.3, the engine of the web client, is Loro compiled to
-WebAssembly, carried in the binary as published. It is under the MIT licence,
-copyright its authors, and is built from the same Loro crates as are listed
-here, the two under the MPL-2.0 among them, and from wasm-bindgen (MIT OR
-Apache-2.0). https://www.npmjs.com/package/loro-crdt/v/1.21.3
+WebAssembly by its authors, and is carried in the binary as they published it,
+under the MIT licence. Their build holds the Rust crates it depends on: most
+are listed here, imbl and imbl-sized-chunks among them, and some, such as
+wasm-bindgen (MIT OR Apache-2.0), are not. Its full list is the Cargo.lock of
+its source, https://github.com/loro-dev/loro.
+https://www.npmjs.com/package/loro-crdt/v/1.21.3
 
 CRATES (156)
 
@@ -535,7 +537,7 @@ For: append-only-bytes 0.1.12, arref 0.1.0, generic-btree 0.10.9
 
 MIT License
 
-Copyright (c) zxch3n <remch183@outlook.com>
+(This crate ships no licence text. Its manifest names as authors: zxch3n <remch183@outlook.com>)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2588,7 +2590,7 @@ For: loro-internal 1.21.3
 
 MIT License
 
-Copyright (c) Zixuan Chen, Liang Zhao
+(This crate ships no licence text. Its manifest names as authors: Zixuan Chen, Liang Zhao)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -3597,7 +3599,7 @@ For: serde_columnar 0.3.14
 
 MIT License
 
-Copyright (c) leonzhao <leeeon233@gmail.com>, zxch3n <remch183@outlook.com>
+(This crate ships no licence text. Its manifest names as authors: leonzhao <leeeon233@gmail.com>, zxch3n <remch183@outlook.com>)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -4294,7 +4296,7 @@ For: wide 0.7.33
 
 MIT License
 
-Copyright (c) Lokathor <zefria@gmail.com>
+(This crate ships no licence text. Its manifest names as authors: Lokathor <zefria@gmail.com>)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

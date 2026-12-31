@@ -48,12 +48,14 @@ More for whoever runs it: [limits on use](docs/operations/limits.md) and [notifi
 ## Known limitations
 
 - **No TLS.** The server speaks plain HTTP. Anything beyond a private network needs a reverse proxy that adds TLS in front of it.
+- **Passwords cross the network in the clear** without that proxy, each time a page signs in or reconnects. The server accepts any password, however short: choose long ones.
 - **Accounts are made at the command line.** There is no sign-up, no password change or reset, and no way to delete an account yet.
+- **Nothing is deleted for good.** A deleted message stays in the wave's history, a wave itself cannot be deleted, and someone added to a wave can play back everything said before they came.
+- **The data on disk is not encrypted.** The data directory, and every copy of it, holds everything written and the password hashes. Keep it readable by its owner alone.
 - **Notification mail has not been tried with a real provider.** It is tested only against the tests' own mail server.
 - **No participants by email.** Only people with an account on the server can take part in a wave. Email participants are planned for 0.2.0.
 - **Give accounts only to people you trust.** What an account may ask for is limited, but not how much it may store in all, and someone with a program of their own can send changes that damage a conversation they take part in.
-- **No private replies in the web client yet.** The server has them; the page does not.
-- **No attachments, robots, agent interface or federation yet.** They are later milestones in [the plan](docs/roadmap/plan.toml).
+- **No private replies, attachments, robots, agent interface or federation yet.** They are later milestones in [the plan](docs/roadmap/plan.toml).
 - **The independent review of the code is not finished.** Two rounds are done and nothing rated high is known to be open. Smaller findings are in the plan's backlog.
 - **Back up by stopping.** Copy the data directory while the server is stopped; there is no online backup.
 - **x86_64 only** for the published image, and tried on Fedora Server 45 only.

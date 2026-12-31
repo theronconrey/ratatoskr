@@ -109,7 +109,8 @@ everybody else any more than many cheap ones can. The list of waves is
 limited in another way: the unread counts in it are worked out again only
 for waves that have changed, and at most a tenth of the time goes into that
 for one account, after the first second. A wave whose turn has not come is
-listed with the count it had, or none if it was never counted.
+listed with the count it had, and one never counted yet as if it had nothing
+unread, until a later listing gets to it.
 
 Signing in counts as one request of the account's. An account that has used
 all of its requests cannot sign in again until it has some.

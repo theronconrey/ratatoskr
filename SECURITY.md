@@ -6,6 +6,10 @@ Please report it in private, through GitHub: open this repository's
 **Security** tab and choose **Report a vulnerability**. Do not open a public
 issue for it.
 
+If that button is not there, open an issue that says only that you have a
+vulnerability to report, with no detail, and you will be told where to send
+it.
+
 Say which version you used (`toskr --version`), what an attacker needs to
 have, and what they gain. Steps that show it are the most useful part.
 

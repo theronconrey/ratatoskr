@@ -319,8 +319,9 @@ everything people wrote and the password hashes: leave its permissions as
 they are.
 
 If the unit file has a line `Environment=REGISTRY_AUTH_FILE=...`, it is from
-before the image was public: delete that line, and then
-`/etc/containers/toskr-auth.json`, and tell the owner that the GitHub token
+before the image was public. Delete that line first, then run `systemctl
+daemon-reload`, and only then delete `/etc/containers/toskr-auth.json`: with
+the line still there and the file gone, the service may not start. Tell the owner that the GitHub token
 in it can be revoked.
 
 If you were given a new unit file, write it as in step 6, with the

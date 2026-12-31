@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (not yet published)
+## 0.1.0
 
 The first version anyone else can try: an **early preview**, for trying out on
 your own machine or a private network.
@@ -20,8 +20,8 @@ What is in it:
 - One container for Fedora Server 45, run by systemd through Quadlet, with a
   setup command and guides for people and for agents.
 
-What is not: TLS in the server itself, password changes, private replies in the
-web client, participants by email, attachments, robots and federation. The README's "Known limitations"
+What is not: TLS in the server itself, password changes, private replies,
+participants by email, attachments, robots and federation. The README's "Known limitations"
 has the list.
 
 Stores made by this version will be upgraded by later ones, but not the other

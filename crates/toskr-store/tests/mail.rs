@@ -379,11 +379,20 @@ fn a_store_is_private_whatever_its_path_looks_like() {
     std::fs::create_dir(&directory).unwrap();
     let mode =
         |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    // A name that SQLite could take for an address is a name.
-    let odd = directory.join("file:odd.sqlite");
+    // A name that SQLite would take for an address is a name. It does so
+    // only where nothing stands before it, so this one is made right here.
+    let odd = format!("file:toskr-test-{}.sqlite", std::process::id());
+    let index = format!("{odd}.search");
     drop(Store::open(&odd, "example.org").unwrap());
-    assert_eq!(mode(&odd), 0o600);
-    assert!(std::fs::metadata(&odd).unwrap().len() > 0);
+    let made = [&odd, &index].map(|name| {
+        let path = std::path::Path::new(name);
+        let found = (mode(path), std::fs::metadata(path).unwrap().len() > 0);
+        std::fs::remove_file(path).unwrap();
+        found
+    });
+    let other = odd.trim_start_matches("file:");
+    assert!(!std::path::Path::new(other).exists());
+    assert_eq!(made, [(0o600, true); 2]);
     // A link to a file that is not there yet.
     let link = directory.join("link.sqlite");
     std::os::unix::fs::symlink("real.sqlite", &link).unwrap();

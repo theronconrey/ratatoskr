@@ -517,7 +517,7 @@ async function openWave(wave, previous) {
       // stays on screen with whatever is unsent, for the next connection.
       return;
     }
-    if (previous && state.open === previous && serverTrouble(error)) {
+    if (previous && state.open === previous && (serverTrouble(error) || error.code === "rate-limited")) {
       // It was open before the connection was lost, and what was written
       // meanwhile is only here: it stays on screen until it can be sent.
       $("wave-problem").textContent = NOT_SAVED;

@@ -11,6 +11,7 @@ library and the engine vendored for the browser. It refuses a licence that is
 not on the list below, so a new one is looked at by a person first.
 """
 
+import hashlib
 import json
 import re
 import subprocess
@@ -74,11 +75,13 @@ The Rust standard library is linked in, under MIT OR Apache-2.0, copyright
 The Rust Project Contributors, with the parts it is made of under their own
 permissive licences. https://github.com/rust-lang/rust/blob/master/COPYRIGHT
 
-loro-crdt 1.21.3, the engine of the web client, is Loro compiled to
-WebAssembly, carried in the binary as published. It is under the MIT licence,
-copyright its authors, and is built from the same Loro crates as are listed
-here, the two under the MPL-2.0 among them, and from wasm-bindgen (MIT OR
-Apache-2.0). https://www.npmjs.com/package/loro-crdt/v/1.21.3
+loro-crdt {engine}, the engine of the web client, is Loro compiled to
+WebAssembly by its authors, and is carried in the binary as they published it,
+under the MIT licence. Their build holds the Rust crates it depends on: most
+are listed here, imbl and imbl-sized-chunks among them, and some, such as
+wasm-bindgen (MIT OR Apache-2.0), are not. Its full list is the Cargo.lock of
+its source, https://github.com/loro-dev/loro.
+https://www.npmjs.com/package/loro-crdt/v/{engine}
 """
 
 
@@ -130,11 +133,24 @@ def texts_of(package):
         if any("permission is hereby granted" in " ".join(t.lower().split()) for t in mit.values()):
             return list(mit.values())
         by = ", ".join(package["authors"]) or f"the authors of {package['name']}"
-        return [f"MIT License\n\nCopyright (c) {by}\n\n{MIT}"]
+        return [f"MIT License\n\n(This crate ships no licence text. Its manifest names as authors: {by})\n\n{MIT}"]
     if not texts:
         sys.exit(f"{package['name']} {package['version']} ({expression}) ships no licence text: "
                  "find it and add it to scripts/third_party.py")
     return list(texts.values())
+
+
+def vendored_engine():
+    """The version of the vendored engine, once its files are found unchanged."""
+    directory = ROOT / VENDORED
+    for line in (directory / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, name = line.split(maxsplit=1)
+        if hashlib.sha256((directory / name.lstrip("*")).read_bytes()).hexdigest() != digest:
+            sys.exit(f"{VENDORED}/{name} is not the file SHA256SUMS lists")
+    said = re.search(r"version\s+(\d+\.\d+\.\d+)", (directory / "README.md").read_text(encoding="utf-8"))
+    if not said:
+        sys.exit(f"{VENDORED}/README.md does not say which version it is")
+    return said.group(1)
 
 
 def tidy(text):
@@ -145,6 +161,12 @@ def tidy(text):
 def build():
     metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1"))
     wanted = linked()
+    engine = vendored_engine()
+    ours = set(metadata["workspace_members"])
+    for package in metadata["packages"]:
+        if package["source"] is None and package["id"] not in ours:
+            sys.exit(f"{package['name']} is a crate from a path outside the workspace: "
+                     "add its notice to scripts/third_party.py")
     packages = sorted(
         (p for p in metadata["packages"]
          if p["source"] and (p["name"], p["version"]) in wanted),
@@ -168,9 +190,9 @@ def build():
             key = " ".join(text.split())
             groups.setdefault(key, (text, []))[1].append(f"{name} {version}")
     vendored = tidy((ROOT / VENDORED / "LICENSE").read_text(encoding="utf-8"))
-    groups.setdefault(" ".join(vendored.split()), (vendored, []))[1].append("loro-crdt 1.21.3")
+    groups.setdefault(" ".join(vendored.split()), (vendored, []))[1].append(f"loro-crdt {engine}")
     rule = "=" * 78
-    out = [HEAD, EXTRA, f"CRATES ({len(rows)})\n", "\n".join(rows), "\nLICENCE TEXTS\n"]
+    out = [HEAD, EXTRA.replace("{engine}", engine), f"CRATES ({len(rows)})\n", "\n".join(rows), "\nLICENCE TEXTS\n"]
     for text, users in groups.values():
         out.append(f"{rule}\nFor: {', '.join(users)}\n{rule}\n\n{text}\n")
     return "\n".join(out)

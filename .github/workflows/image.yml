@@ -32,6 +32,11 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Only main is built
+        run: test "$GITHUB_REF" = refs/heads/main
 
       - name: A release is of a tagged commit
         if: inputs.version != ''
@@ -40,7 +45,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          git fetch --depth 1 origin "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          git fetch --force origin "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          test "$(git cat-file -t "v$VERSION")" = tag
           test "$(git rev-parse "v$VERSION^{commit}")" = "$GITHUB_SHA"
 
       - name: Build
@@ -98,6 +104,13 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           tags=("$GITHUB_SHA" edge)
-          if [ -n "$VERSION" ]; then tags=("$GITHUB_SHA" "$VERSION" latest); fi
+          if [ -n "$VERSION" ]; then
+            # What a version's tag stands for never changes.
+            published=$(podman search --list-tags --limit 10000 --format '{{.Tag}}' "$image")
+            if grep -qxF "$VERSION" <<<"$published"; then
+              echo "$VERSION is already published"; exit 1
+            fi
+            tags=("$GITHUB_SHA" "$VERSION" latest)
+          fi
           for tag in "${tags[@]}"; do podman push toskr:ci "$image:$tag"; done
           echo "pushed $image: ${tags[*]}"
