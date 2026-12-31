@@ -205,8 +205,8 @@ pub(crate) enum SignIn {
     /// attempt is allowed after this long.
     Limited(Duration),
     /// The server could not look the account up. Nothing is known about the
-    /// password.
-    Unavailable,
+    /// password. The reason is for the server's log.
+    Unavailable(Refusal),
 }
 
 /// What signing in to an account needs from the store.
@@ -417,9 +417,12 @@ impl Hub {
             Ok(Ok(None)) => return SignIn::Wrong,
             // The store could not be read, or the hub has stopped. That is
             // not a wrong password, and does not count as one.
-            Ok(Err(_)) | Err(_) => {
+            failed => {
                 self.guard.not_made(&attempt);
-                return SignIn::Unavailable;
+                return SignIn::Unavailable(match failed {
+                    Ok(Err(refusal)) => refusal,
+                    _ => stopped(),
+                });
             }
         };
         let Credentials {

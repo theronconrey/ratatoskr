@@ -11,7 +11,9 @@ RUN dnf install -y --setopt=install_weak_deps=False rust cargo gcc && dnf clean 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --locked -p toskr
+# Which commit this is, for `toskr --version`.
+ARG TOSKR_BUILD=
+RUN TOSKR_BUILD="$TOSKR_BUILD" cargo build --release --locked -p toskr
 
 FROM registry.fedoraproject.org/fedora-minimal:45
 COPY --from=build /src/target/release/toskr /usr/local/bin/toskr

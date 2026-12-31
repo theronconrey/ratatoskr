@@ -556,8 +556,12 @@ fn parse_options<'a>(words: impl Iterator<Item = &'a str>) -> Result<Options, St
     })
 }
 
+/// The version, and the commit if whoever built this said which.
 fn version_line() -> String {
-    format!("{NAME} {VERSION}")
+    match option_env!("TOSKR_BUILD") {
+        Some(build) if !build.is_empty() => format!("{NAME} {VERSION} ({build})"),
+        _ => format!("{NAME} {VERSION}"),
+    }
 }
 
 fn usage() -> String {

@@ -4724,6 +4724,7 @@ async fn a_stopped_hub_is_not_reported_as_a_wrong_password() {
 
 #[tokio::test]
 async fn a_store_that_cannot_be_read_is_not_reported_as_a_wrong_password() {
+    let spare = TestServer::start().await;
     let (server, _clock) = TestServer::start_limited(Limits {
         sign_ins_per_address: 1,
         ..Limits::default()
@@ -4740,6 +4741,24 @@ async fn a_store_that_cannot_be_read_is_not_reported_as_a_wrong_password() {
             &ada.authenticate(ADA, PASSWORD).await,
             ErrorCode::Internal
         ));
+    }
+    // Whoever runs the server is told why, in its log.
+    let hub = Hub::start_guarded(
+        Store::open(&spare.path, DOMAIN).unwrap(),
+        None,
+        Guard::new(&Limits::default()),
+    )
+    .unwrap();
+    let spared = rusqlite::Connection::open(&spare.path).unwrap();
+    spared.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    match hub
+        .authenticate([127, 0, 0, 1].into(), ADA.to_owned(), PASSWORD.to_owned())
+        .await
+    {
+        crate::hub::SignIn::Unavailable(crate::hub::Refusal::Internal(reason)) => {
+            assert!(reason.contains("database is locked"), "{reason}");
+        }
+        _ => panic!("expected the sign-in to say why the store could not be read"),
     }
     other.execute_batch("ROLLBACK").unwrap();
     let mut ada = Client::signed_in(&server, ADA).await;

@@ -512,6 +512,11 @@ async function openWave(wave, previous) {
       closeOnServer({ wave });
       return;
     }
+    if (previous && state.open === previous && !(error instanceof ServerError)) {
+      // The connection was lost again before the wave was open again. It
+      // stays on screen with whatever is unsent, for the next connection.
+      return;
+    }
     if (previous && state.open === previous && serverTrouble(error)) {
       // It was open before the connection was lost, and what was written
       // meanwhile is only here: it stays on screen until it can be sent.
@@ -546,25 +551,36 @@ async function openWave(wave, previous) {
   closePlayback();
   // Another wave that was open is left: the server is told so.
   if (state.open && state.open.wave !== wave) closeOnServer(state.open);
-  state.open = {
-    wave,
+  const now = {
     root,
     own,
     unread: new Set(unread.blips[ROOT] ?? []),
     // Other connections' positions: connection number to
     // { address, blip, at }.
     presence: new Map(),
-    // Blip id to { element, text, editor, since }.
-    blips: new Map(),
-    replying: null,
-    // Set while the history bar is open: see the playback section.
-    playback: null,
   };
+  // After a reconnection the replicas are the same ones, caught up, so what
+  // is on screen stays: the cursor where somebody is typing, and a reply
+  // half written, are not taken away.
+  const kept = previous !== null && previous !== undefined && state.open === previous;
+  if (kept) {
+    Object.assign(previous, now);
+  } else {
+    state.open = {
+      wave,
+      ...now,
+      // Blip id to { element, text, editor, since }.
+      blips: new Map(),
+      replying: null,
+      // Set while the history bar is open: see the playback section.
+      playback: null,
+    };
+  }
   $("no-wave").hidden = true;
   $("open-wave").hidden = false;
   const known = state.waves.find((entry) => entry.wave === wave);
   $("wave-title").textContent = known ? known.title : wave;
-  $("conversation").replaceChildren();
+  if (!kept) $("conversation").replaceChildren();
   drawParticipants();
   drawConversation();
   drawWaves();

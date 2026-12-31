@@ -1055,9 +1055,8 @@ impl Session {
             SignIn::Limited(wait) => {
                 Answer::one(About::request(id).limited("sign-in attempts", wait))
             }
-            SignIn::Unavailable => Answer::one(
-                About::request(id).refuse(ErrorCode::Internal, "the server could not do this"),
-            ),
+            // Said in the log too, like any other failure of the server.
+            SignIn::Unavailable(refusal) => Answer::one(About::request(id).refused(refusal)),
         }
     }
 
