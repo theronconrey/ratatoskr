@@ -14,7 +14,7 @@
 //! by a newer version of the server is refused instead of being read wrongly.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::Argon2;
@@ -759,23 +759,20 @@ pub enum StoreError {
     ContactAddressTooLong(usize),
     /// The account already has as many contacts as it can keep.
     TooManyContacts(usize),
-    /// The store was opened by a path under which the search index kept
-    /// beside it would be the store's own file. Nothing was changed.
+    /// The path is one that SQLite would read as an address, or under which
+    /// the search index kept beside the store would be the store's own
+    /// file. Nothing was changed.
     StorePathNotPlain(String),
     /// The search index beside the store cannot be used. It holds nothing
     /// that is not in the store, so its file can be deleted.
     SearchIndex { path: String, reason: String },
 }
 
-/// The path in a form that SQLite takes for a path. One that starts with
-/// `file:` it would take for an address, and open another file than the one
-/// named; the SQLite built in here does so whatever flags it is given.
-fn plain(path: &Path) -> PathBuf {
-    if path.as_os_str().as_encoded_bytes().starts_with(b"file:") {
-        Path::new(".").join(path)
-    } else {
-        path.to_path_buf()
-    }
+/// Whether SQLite would take the path for an address and open another file
+/// than the one it names. The SQLite built in here does so whatever flags
+/// it is given.
+fn is_address(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().starts_with(b"file:")
 }
 
 /// Makes an empty file that only its owner can read or write, if nothing is
@@ -866,8 +863,9 @@ impl fmt::Display for StoreError {
             }
             Self::StorePathNotPlain(path) => write!(
                 f,
-                "the search index's path, {path}, names the store itself: give the store as a \
-                 plain file path"
+                "{path} is not a plain file path, or names both the store and its search \
+                 index: give the store as a plain path, with ./ before a name that starts \
+                 with file:"
             ),
             Self::SearchIndex { path, reason } => write!(
                 f,
@@ -1050,15 +1048,19 @@ impl Store {
     /// The search index is kept beside it, in the file
     /// [`Store::search_index_path`] names, and is made if it is not there.
     pub fn open(path: impl AsRef<Path>, domain: &str) -> Result<Self> {
-        let path = plain(path.as_ref());
-        let index = search::index_path(&path);
+        let path = path.as_ref();
+        let index = search::index_path(path);
+        // Refused before any file is made under a name nobody meant.
+        if is_address(path) {
+            return Err(StoreError::StorePathNotPlain(path.display().to_string()));
+        }
         // The store holds everything written and the password hashes; the
         // index holds the text again. Both are made readable by their
         // owner alone, and SQLite gives its journals the same mode. A file
         // already there keeps the mode whoever runs the server gave it.
-        create_private(&path);
+        create_private(path);
         create_private(&index);
-        Self::prepare(Connection::open(&path)?, domain, Some(&index))
+        Self::prepare(Connection::open(path)?, domain, Some(&index))
     }
 
     /// Opens a store that lives only in memory, for tests and trials.
@@ -2530,6 +2532,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
+    use std::path::PathBuf;
 
     const DOMAIN: &str = "example.org";
 
