@@ -164,7 +164,9 @@ check(bob.presence.length === 0, "presence does not come back to its sender");
 // own wavelet.
 let unread = await ada.connection.unread(wave);
 check(same([...unread.blips[ROOT]].sort(), [first, reply, more, inline].sort()), "Ada's unread");
-check((await ada.connection.waves())[0].unread === 4, "the wave list counts them");
+// (Found by its id: waves changed in the same second come in any order.)
+const entry = (await ada.connection.waves()).find((listed) => listed.wave === wave);
+check(entry?.unread === 4, "the wave list counts them");
 ada.own.conversation.markBlipRead(ROOT, first, ada.root.seq);
 await ada.own.push();
 unread = await ada.connection.unread(wave);

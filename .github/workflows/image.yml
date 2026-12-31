@@ -44,7 +44,7 @@ jobs:
           podman run --rm "${how[@]}" -e TOSKR_PASSWORD=only-for-this-trial toskr:ci \
             account add --config /data/toskr.conf ada@example.org Ada
           podman run -d --name toskr "${how[@]}" -p 8080:8080 toskr:ci
-          answered() { curl -fsS --max-time 5 http://127.0.0.1:8080/ | grep -qi '<title'; }
+          answered() { local page; page=$(curl -fsS --max-time 5 http://127.0.0.1:8080/) && grep -qi '<title' <<<"$page"; }
           for _ in $(seq 1 30); do answered && break; sleep 1; done
           answered
           # Other commands on a running server go into its own container. In
@@ -55,7 +55,7 @@ jobs:
           # Asked to stop, it stops by itself: it is not killed.
           podman stop -t 9 toskr
           test "$(podman inspect --format '{{.State.ExitCode}}' toskr)" = 0
-          podman logs toskr | grep -q '^toskr: stopped$'
+          podman logs toskr > log 2>&1; grep -q '^toskr: stopped$' log
           # Started again, it serves from the same data.
           podman start toskr
           for _ in $(seq 1 30); do answered && break; sleep 1; done
