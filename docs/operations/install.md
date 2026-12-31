@@ -10,6 +10,10 @@ the unit file does. They have not yet been run on a Fedora Server 45 host:
 that is the check `fedora-host` of goal G1.10, and what goes wrong there
 should be changed here.
 
+To hand the install to an agent with a shell on the host, give it
+[install-runbook-for-agents.md](install-runbook-for-agents.md), which has the
+same steps with a check after each and says what it must be given.
+
 ## Before you start: the domain
 
 `setup` takes the domain the server serves. It is the part after the `@` in
