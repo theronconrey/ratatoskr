@@ -1,6 +1,6 @@
 # Editing engine
 
-Status: provisional
+Status: decided
 
 Owner decision, needed by goal G0.5. Sources are in
 [`docs/foundations.md`](../../foundations.md) and
@@ -72,3 +72,7 @@ from the engine, stable anchors for inline replies, and updates that can be
 relayed between servers without transformation. A CRDT also merges and cannot
 reject, so anything that must be refused has to be refused before import.
 
+**2026-12-31, decided: Loro.** The owner confirmed it before the 0.1.0
+preview, with the notes above on record: live editing, playback, search and
+notifications all run on it, and replacing it would mean building most of
+milestone one again.

@@ -3,6 +3,7 @@ name = "toskr-mail"
 description = "Ratatoskr's mail agent: notification mail, DKIM-signed, queued and handed to a relay"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 repository.workspace = true
 publish.workspace = true
 

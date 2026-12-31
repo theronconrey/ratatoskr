@@ -3,6 +3,7 @@ name = "toskr-wave"
 description = "Ratatoskr's wave model: participants, blips and threads over a shared document"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 repository.workspace = true
 publish.workspace = true
 

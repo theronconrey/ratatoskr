@@ -1,6 +1,6 @@
 # Project licence
 
-Status: provisional
+Status: decided
 
 Owner decision, needed by goal G0.4. Nothing here is legal advice.
 
@@ -37,3 +37,15 @@ marked `Status: decided`, and the follow-up steps are done then.
 Until then the repository carries no `LICENSE` file and no `license` field in
 `Cargo.toml`, and it must not be published or released. Do not add
 dependencies under AGPL or another copyleft licence while this is provisional.
+
+**2026-12-31, decided: Apache-2.0.** Asked which licence the public repository
+should carry, with Apache-2.0, AGPL-3.0 and MIT OR Apache-2.0 before them, the
+owner chose Apache-2.0: anyone may use, change and sell it, must keep the
+notices, and is given the contributors' patent rights. The repository now
+carries the licence text in `LICENSE`, the crates declare it, and
+`THIRD-PARTY-NOTICES.txt` holds the licences of everything built into the
+binary.
+
+The rule on dependencies stays: permissive licences only. `imbl` and
+`imbl-sized-chunks`, which come with Loro under the MPL-2.0, are the one
+exception, and are named in the notices with where their source is.

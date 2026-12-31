@@ -3,6 +3,7 @@ name = "toskr-store"
 description = "Ratatoskr's store: accounts and wave metadata in one SQLite file"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 repository.workspace = true
 publish.workspace = true
 

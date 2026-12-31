@@ -9,22 +9,23 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 repository = "https://github.com/theronconrey/ratatoskr"
 publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# Licences are checked by hand until the dependency licence check in the
-# backlog exists: permissive only while the project licence is provisional.
+# Permissive licences only (docs/roadmap/decisions/licence.md). After any
+# change here, run scripts/third_party.py, which writes the notices.
 [workspace.dependencies]
 # HTTP and WebSocket server. MIT.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 # Test-only: stream helpers for the WebSocket test client. MIT OR Apache-2.0.
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-# The shared-document engine (provisional, see docs/roadmap/decisions). MIT.
+# The shared-document engine (see docs/roadmap/decisions). MIT.
 # Two of its dependencies, imbl and imbl-sized-chunks, are MPL-2.0.
 loro = "1"
 # Test-only: an independent DKIM verifier, to check the signatures

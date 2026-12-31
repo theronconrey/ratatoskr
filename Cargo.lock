@@ -2853,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "toskr"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "tokio",
  "toskr-mail",
@@ -2864,7 +2864,7 @@ dependencies = [
 
 [[package]]
 name = "toskr-mail"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "mail-auth",
  "mail-builder 2.1.0",
@@ -2879,7 +2879,7 @@ dependencies = [
 
 [[package]]
 name = "toskr-server"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2895,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "toskr-store"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "argon2",
  "rusqlite",
@@ -2905,7 +2905,7 @@ dependencies = [
 
 [[package]]
 name = "toskr-wave"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "loro",
  "rusqlite",
