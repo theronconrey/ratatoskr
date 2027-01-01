@@ -56,7 +56,7 @@ More for whoever runs it: [limits on use](docs/operations/limits.md) and [notifi
 - **No participants by email.** Only people with an account on the server can take part in a wave. Email participants are planned for 0.2.0.
 - **Give accounts only to people you trust.** What an account may ask for is limited, but not how much it may store in all, and someone with a program of their own can send changes that damage a conversation they take part in.
 - **No private replies, attachments, robots, agent interface or federation yet.** They are later milestones in [the plan](docs/roadmap/plan.toml).
-- **The independent review of the code is not finished.** Two rounds are done and nothing rated high is known to be open. Smaller findings are in the plan's backlog.
+- **Reviewed by AI agents, not yet by people.** An agent that did not write the code has reviewed it in three rounds. Nothing it rated medium or higher is known to be open; the smaller findings are in the plan's backlog.
 - **Back up by stopping.** Copy the data directory while the server is stopped; there is no online backup.
 - **x86_64 only** for the published image, and tried on Fedora Server 45 only.
 
