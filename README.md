@@ -4,7 +4,8 @@
 
 # Ratatoskr
 
-A collaboration server in Rust with the features of Google Wave and the ease of Novell's Hula mail server: one binary, one setup command, one file of data. It targets Fedora Server.
+The goal is a collaboration server in Rust with the features of Google Wave and the ease of Novell's Hula mail server: one binary, one setup command, one file of data. It targets Fedora Server. Multi user, multi agent.
+
 
 In Norse myth, Ratatoskr is the squirrel that runs the length of the world tree carrying messages between the eagle at its crown and the serpent at its root.
 
